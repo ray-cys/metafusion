@@ -30,6 +30,15 @@ from modules.utils import analyze_image_content
 HOUR = 3600 * 10**9
 MAX_PROBES = 4
 BUDGET_SECONDS = 5
+HISTORY_LIMIT = 2048
+
+
+def readback_scope(server, library, root):
+    return [str(server), str(library), str((Path(root) / ".metafusion").resolve())]
+
+
+def queue_key(scope):
+    return "kometa_readback:" + json.dumps(scope)
 
 
 def changes_by_library(config):
@@ -234,6 +243,7 @@ async def verify_changed(config, sections, inventories, session, logger):
     queues = {}
     due = []
     dirty = set()
+    observations = defaultdict(list)
     counts = Counter()
     try:
         changed = changes_by_library(config)
@@ -241,12 +251,8 @@ async def verify_changed(config, sections, inventories, session, logger):
             name = section.title
             if name not in inventories or not getattr(section, "uuid", None):
                 continue
-            scope = [
-                str(section._server.machineIdentifier),
-                str(section.uuid),
-                str((Path(settings["path"]) / ".metafusion").resolve()),
-            ]
-            key = "kometa_readback:" + json.dumps(scope)
+            scope = readback_scope(section._server.machineIdentifier, section.uuid, settings["path"])
+            key = queue_key(scope)
             pending = load_application_record(key) or {}
             queues[key] = (pending, scope, name)
             if upgrade_queue(pending):
@@ -325,6 +331,13 @@ async def verify_changed(config, sections, inventories, session, logger):
                 else:
                     attempts = min(5, schedule["attempts"] + 1)
                     schedule.update(attempts=attempts, due=now + min(24, 2**attempts) * HOUR)
+                checked = time.time_ns()
+                observations[key].append({
+                    "rating": rating, "output": output, "written": schedule["written"],
+                    "checked": checked, "outcome": status,
+                })
+                if status != "confirmed":
+                    schedule.update(last_checked=checked, last_outcome=status)
                 if not entry or status != "confirmed":
                     config.setdefault("_native_observations", []).append(
                         (
@@ -338,7 +351,13 @@ async def verify_changed(config, sections, inventories, session, logger):
             if not entry:
                 del pending[rating]
         for key in dirty:
-            save_application_record(key, queues[key][0])
+            related = {}
+            if observations[key]:
+                history_key = key + ":history"
+                history = load_application_record(history_key) or {}
+                events = history.get("events", []) + observations[key]
+                related[history_key] = {"events": events[-HISTORY_LIMIT:]}
+            save_application_record(key, queues[key][0], related=related)
         end = time.time_ns()
         pending_count = due_count = 0
         oldest = end

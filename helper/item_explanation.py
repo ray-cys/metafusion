@@ -1,9 +1,11 @@
 """Unified read-only explanation for one or more Plex items."""
 
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from helper.application_followup import queue_key, readback_scope, upgrade_queue
 from helper.build_info import build_info
 from helper.config import (
     BASE_CONFIG_DIR,
@@ -23,6 +25,7 @@ from helper.reporting import retain_diagnostic_reports, write_diagnostic_report
 from helper.state_db import (
     STATE_DATABASE,
     MediaStateStore,
+    load_application_pair,
     load_item_retries,
     load_metadata_provenance,
 )
@@ -143,6 +146,43 @@ def _selection_record(item, meta, config):
         "retry_status": retries[0].get("status") if retries else None,
         "retry_failure_class": retries[0].get("failure_class") if retries else None,
     }
+
+
+def _utc_ns(value):
+    return datetime.fromtimestamp(value / 10**9, timezone.utc).isoformat() if value else None
+
+
+def _readback_record(meta, config):
+    settings = config.get("settings", {})
+    result = {"status": "no_records", "pending": [], "history": []}
+    if settings.get("mode", "kometa") != "kometa":
+        return {**result, "status": "not_applicable"}
+    if not all((meta.get("server_id"), meta.get("library_uuid"), settings.get("path"), meta.get("ratingKey"))):
+        return {**result, "status": "scope_unavailable"}
+    key = queue_key(readback_scope(meta["server_id"], meta["library_uuid"], settings["path"]))
+    rating = str(meta["ratingKey"])
+    queue, history = load_application_pair(key, key + ":history", path=STATE_DATABASE)
+    pending = queue.get(rating, {})
+    wrapper = {rating: pending}
+    upgrade_queue(wrapper)  # Normalize pre-field queues in memory only.
+    now = time.time_ns()
+    for output, schedule in sorted(wrapper[rating].items()):
+        result["pending"].append({
+            "output": output, "written_at": _utc_ns(schedule["written"]),
+            "age_minutes": max(0, (now - schedule["written"]) // (60 * 10**9)),
+            "last_checked_at": _utc_ns(schedule.get("last_checked")),
+            "last_outcome": schedule.get("last_outcome"),
+            "next_eligible_at": _utc_ns(schedule["due"]),
+        })
+    for event in reversed(history.get("events", [])):
+        if event["rating"] == rating:
+            result["history"].append({
+                "output": event["output"], "written_at": _utc_ns(event["written"]),
+                "checked_at": _utc_ns(event["checked"]), "outcome": event["outcome"],
+            })
+    if result["pending"] or result["history"]:
+        result["status"] = "recorded"
+    return result
 
 
 async def explain_item(
@@ -286,6 +326,18 @@ def write_item_explanation_report(records, *, base_dir=None, retention=10):
                 f"action={_display(field.get('action'))} | "
                 f"policy={_display(field.get('policy'))}"
             )
+        readback = record.get("kometa_readback") or {}
+        lines.append(f"Kometa verification in Plex: {readback.get('status', 'scope_unavailable')}")
+        for row in readback.get("pending", []):
+            lines.append(
+                f"- Pending {row['output']} | Written {row['written_at']} ({row['age_minutes']} min ago)"
+                f" | Last check: {_display(row['last_checked_at'])} ({_display(row['last_outcome'])})"
+                f" | Next eligible: {row['next_eligible_at']}"
+            )
+        for row in readback.get("history", []):
+            lines.append(
+                f"- {row['checked_at']} | {row['outcome']} | {row['output']} | Written {row['written_at']}"
+            )
         metadata_destination = identity.get("metadata_destination") or {}
         lines.append(
             f"Metadata destination: {_display(metadata_destination.get('path'))} "
@@ -354,15 +406,19 @@ async def run_item_explanation(
             if rating_key not in requested:
                 continue
             found.add(rating_key)
-            results.append(
-                await explain_item(
-                    item,
-                    config,
-                    session=session,
-                    identity_counts=identity_counts,
-                    edition_counts=edition_counts,
-                )
+            result = await explain_item(
+                item, config, session=session,
+                identity_counts=identity_counts, edition_counts=edition_counts,
             )
+            result["kometa_readback"] = _readback_record(
+                {
+                    "server_id": getattr(getattr(section, "_server", None), "machineIdentifier", None),
+                    "library_uuid": getattr(section, "uuid", None),
+                    "ratingKey": rating_key,
+                },
+                config,
+            )
+            results.append(result)
     for rating_key in sorted(requested - found):
         results.append(
             {

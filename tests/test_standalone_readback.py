@@ -122,7 +122,7 @@ def test_global_budget_restart_and_backoff(tmp_path, monkeypatch):
     monkeypatch.setattr(
         follow,
         "save_application_record",
-        lambda key, value: store.update({key: copy.deepcopy(value)}),
+        lambda key, value, related: store.update(copy.deepcopy({key: value, **related})),
     )
     clock = [100 * follow.HOUR]
     monkeypatch.setattr(follow.time, "time_ns", lambda: clock[0])
@@ -179,7 +179,7 @@ def test_global_budget_restart_and_backoff(tmp_path, monkeypatch):
     config["_findings_inventory"] = {("s", "A"): set()}
     run()
     assert config["_native_observations"][-1][2] == "no_longer_in_library"
-    key = next(k for k in store if json.loads(k.split(":", 1)[1])[1] == "B")
+    key = next(k for k in store if not k.endswith(":history") and json.loads(k.split(":", 1)[1])[1] == "B")
     store[key] = {"0": {"outputs": ["metadata"], "written": clock[0] - 4 * follow.HOUR}}
     inspect.return_value = ["metadata:item/title"]
     run()
@@ -221,7 +221,7 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     monkeypatch.setattr(
         follow,
         "save_application_record",
-        lambda k, v: state_db.save_application_record(k, v, path=db),
+        lambda k, v, related: state_db.save_application_record(k, v, path=db, related=related),
     )
     monkeypatch.setattr(
         follow, "load_application_record", lambda k: state_db.load_application_record(k, path=db)
@@ -295,9 +295,30 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
         return config["_readback_summary"]
 
     run()
+    from helper import item_explanation as explain
+
+    monkeypatch.setattr(explain, "STATE_DATABASE", db)
+    meta = {"server_id": "s", "library_uuid": "TV", "ratingKey": "1"}
+    def diagnostic():
+        return explain._readback_record(meta, config)
+
+    assert state_db.load_application_pair("q", "h", path=tmp_path / "absent") == ({}, {})
+    assert not (tmp_path / "absent").exists()
+    assert len(diagnostic()["pending"]) == 2
+    assert diagnostic()["history"] == []
+    assert explain._readback_record({}, config)["status"] == "scope_unavailable"
+    assert explain._readback_record(meta, {"settings": {"mode": "plex"}})["status"] == "not_applicable"
+    assert explain._readback_record({**meta, "library_uuid": "Movies"}, config)["status"] == "no_records"
     config.update(_metadata_provenance_records=[], _artwork_evaluations=[])
     clock[0] += follow.HOUR
     summary = run()
+    pending = diagnostic()["pending"][0]
+    assert pending["last_outcome"] == "different" and pending["last_checked_at"]
+    assert pending["age_minutes"] == 60
+    assert pending["next_eligible_at"] > pending["last_checked_at"]
+    report = explain.write_item_explanation_report([{"kometa_readback": diagnostic()}], base_dir=tmp_path)
+    assert "Pending metadata:item/summary" in report.read_text()
+    assert "confirmed" in report.read_text()
     assert session.calls.count("/library/metadata/4") == 1  # Both fields see the same outage.
     assert "Confirmed: 1 | Different in Plex: 1 | Unverifiable: 2" in summary
     assert "Pending outputs: 3 | Oldest pending age: 60 min" in summary
@@ -326,6 +347,20 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     clock[0] += 2 * follow.HOUR
     summary = run()
     assert "Confirmed: 1" in summary and "Pending outputs: 0" in summary
+    result = diagnostic()
+    assert result["pending"] == []
+    assert [e["outcome"] for e in result["history"] if e["output"] == str(path)] == [
+        "confirmed", "unverifiable", "confirmed"
+    ]
+    monkeypatch.setattr(follow, "HISTORY_LIMIT", 1)
+    config["_artwork_evaluations"] = [
+        {"action": "upgraded", "library": "TV", "plex_rating_key": "1", "destination": str(path)}
+    ]
+    run()
+    config["_artwork_evaluations"] = []
+    clock[0] += follow.HOUR
+    summary = run()
+    assert len(diagnostic()["history"]) == 1
     lines = []
     log_final_summary(
         SimpleNamespace(info=lines.append),

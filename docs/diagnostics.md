@@ -296,6 +296,23 @@ The command does not perform a live multi-provider artwork candidate audit.
 Use `--library-audit` when candidate scores, rejected alternatives, or provider
 fallback stages are the question.
 
+#### When Kometa changes have reached Plex
+
+Look under **Kometa verification in Plex** for each pending field or artwork path,
+its write time and age, the last recorded check, and the next eligible check.
+Times are UTC. A due time means a later eligible job may check the output.
+The history lists observations newest first, including confirmations after an
+output leaves the queue. Compare the write time when the same poster was replaced twice.
+
+`confirmed` means Plex exposed the expected value or image. `different` means
+Plex exposed a different value or selection. `unverifiable` means the check
+could not establish a result. A blank last check means no observation was recorded
+for that write. MetaFusion retains the most recent 2,048 output observations per
+Plex server, library and Kometa output root. Older confirmations and checks from
+before this feature cannot be reconstructed. `no_records` is not proof that all
+artwork was applied. This section reads only SQLite and triggers no new check.
+In Plex mode it shows `not_applicable`. Other sections still use live providers.
+
 ### Sanitized replay capture
 
 ```bash

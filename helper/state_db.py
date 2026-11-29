@@ -1086,14 +1086,32 @@ def load_application_record(key, *, path=None):
         connection.close()
 
 
-def save_application_record(key, value, *, path=None):
-    """Atomically replace one JSON object in durable application state."""
+def load_application_pair(key, related_key, *, path=None):
+    """Read a queue and its journal from one SQLite snapshot."""
+    connection = _connect(path, writable=False)
+    if connection is None:
+        return {}, {}
+    try:
+        rows = connection.execute(
+            "SELECT state_key, state_value FROM application_state WHERE state_key IN (?, ?)",
+            (key, related_key),
+        )
+        records = {name: _json_load(raw, f"application state {name!r}") for name, raw in rows}
+        return records.get(key, {}), records.get(related_key, {})
+    finally:
+        connection.close()
+
+
+def save_application_record(key, value, *, path=None, related=None):
+    """Commit a primary JSON record and any related records in one transaction."""
     if not isinstance(value, dict):
         raise TypeError("application state records must be dictionaries")
     connection = _connect(path, writable=True)
     try:
         with connection:
             _set_state_value(connection, str(key), _json_dump(value))
+            for other_key, record in (related or {}).items():
+                _set_state_value(connection, other_key, _json_dump(record))
         return True
     finally:
         connection.close()
