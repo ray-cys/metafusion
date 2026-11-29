@@ -99,6 +99,7 @@ from helper.logging import (
     log_section,
     redact_secrets,
 )
+from helper.managed_poster_repair import due_repairs
 from helper.mapping_diagnostics import run_mapping_diagnosis
 from helper.movie_rebinding import movie_rebind_context
 from helper.output_management import (
@@ -1603,6 +1604,10 @@ async def metafusion_main(config, logger):
                             if candidate["library_name"] == section.title
                         )
                         key = (scope["server_id"], scope["library_uuid"])
+                        if not (targeted or explain_selection or execution.get("library_audit") or feature_flags.get("dry_run")):
+                            repairs = due_repairs((config.get("settings", {}).get("mode", "kometa").lower(), *key), path=STATE_DATABASE)
+                            library_config["_managed_repairs"] = repairs
+                            config.setdefault("_managed_repair_batches", {})[section.title] = repairs
                         section_full_scan = scan_decisions.get(key, True)
                         if execution.get("full_scan"):
                             scope["scan_reason"] = "requested full scan"
@@ -1959,6 +1964,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_findings_started"] = datetime.now(timezone.utc).isoformat()
     config["_coverage_inventory"] = {}
     config["_coverage_items"] = {}
+    config["_managed_repair_batches"] = {}
     config["_findings_scopes"] = {}
     config["_findings_inventory"] = {}
     config["_formula1_drop_accepted"] = False

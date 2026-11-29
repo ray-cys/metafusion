@@ -910,6 +910,12 @@ def plan_items(
             if refine_change:
                 reasons.update(set(gap_work) & enabled_work_reasons(media_type, feature_flags))
                 selection_causes.add("tmdb_gap_field_change")
+        repair_outputs = (config or {}).get("_managed_repairs", {}).get(rating_key, {})
+        lanes = {output.split()[0] for output in repair_outputs} & enabled_work_reasons(media_type, feature_flags)
+        if lanes:
+            reasons.update("repair_only_" + lane for lane in lanes - reasons)
+            reasons.update(lanes)
+            selection_causes.add("managed_poster_missing")
         if reasons:
             planned.append(
                 PlannedItem(

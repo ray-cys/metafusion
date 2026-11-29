@@ -1,12 +1,12 @@
 """Account for configured core outputs using Plex inventory and compact local evidence."""
 
 import json
-import stat
+import time
 from bisect import bisect
 from collections import Counter, defaultdict
-from pathlib import Path
 
 from helper.config import get_feature_flags
+from helper.managed_poster_repair import file_state, queue_key, read_queue
 from helper.metadata_provenance import value_fingerprint
 
 EMPTY = {None, value_fingerprint(""), value_fingerprint([])}
@@ -103,9 +103,9 @@ def collect_coverage(db, config):
             )
         }
         managed = {
-            r[0]
+            (r[0], f"season {r[2]} poster" if r[1] == "season" else r[1], r[3])
             for r in db.execute(
-                "SELECT a.destination FROM asset_ownership a JOIN media_state m USING(cache_key) "
+                "SELECT m.rating_key,a.asset_type,a.season_number,a.destination FROM asset_ownership a JOIN media_state m USING(cache_key) "
                 "WHERE m.server_id=? AND m.library_uuid=?",
                 args[1:],
             )
@@ -169,7 +169,7 @@ def collect_coverage(db, config):
                     state, path = "policy_protected", None
                 fresh = output in observation.get("posters", {})
                 rows.append((rating, output, state, fresh))
-                if path in managed:
+                if (rating, output, path) in managed:
                     sample.append((rating, output, path))
             stored[rating] = (saved, before)
         cursor_key = "coverage_sample:" + json.dumps(args)
@@ -179,16 +179,31 @@ def collect_coverage(db, config):
         sample.sort()
         start = bisect(sample, tuple(json.loads(cursor[0]))) if cursor else 0
         batch = (sample[start:] + sample[:start])[:8]
+        queue = read_queue(db, args)
+        original = dict(queue)
+        attempted = config.get("_managed_repair_batches", {}).get(library, {})
+        eligible = set(sample)
+        for key, entry in original.items():
+            target = (entry["rating"], entry["output"], entry["path"])
+            if target not in managed or (target[0] in stored and target not in eligible) or (
+                args[1:] in config.get("_findings_inventory", {}) and target[0] not in stored
+            ):
+                del queue[key]
+        revisits = [(rating, output, path) for rating, outputs in attempted.items()
+                    for output, path in outputs.items() if (rating, output, path) in eligible]
         sampled = {}
-        for rating, output, path in batch:
-            try:
-                info = Path(path).lstat()
-                present = stat.S_ISREG(info.st_mode) and info.st_size > 0
-            except FileNotFoundError:
-                present = False
-            except OSError:
-                present = None
-            state = "verified" if present else "local_missing" if present is False else "deferred"
+        for rating, output, path in dict.fromkeys(batch + revisits):
+            observed = file_state(path)
+            present = observed == "verified"
+            state = "local_missing" if observed in {"missing", "empty"} else observed
+            key = json.dumps([rating, output])
+            if observed == "missing":
+                entry = dict(queue.get(key, {"rating": rating, "output": output, "path": path, "due": 0}))
+                if attempted.get(rating, {}).get(output) == path:
+                    entry["due"] = time.time() + 86400
+                queue[key] = entry
+            else:
+                queue.pop(key, None)
             sampled[rating, output] = state
             stored[rating][0]["posters"][output] = [state, path]
             subject = {
@@ -199,6 +214,9 @@ def collect_coverage(db, config):
             config.setdefault("_native_observations", []).append(
                 (subject, "managed_file/" + output, state, bool(present), {"destination": path})
             )
+        if queue != original:
+            db.execute("INSERT OR REPLACE INTO application_state VALUES(?,?,CURRENT_TIMESTAMP)",
+                       (queue_key(args), json.dumps(queue)))
         if batch:
             db.execute(
                 "INSERT OR REPLACE INTO application_state VALUES(?,?,CURRENT_TIMESTAMP)",
