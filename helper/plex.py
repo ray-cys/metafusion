@@ -844,6 +844,7 @@ async def get_plex_metadata(
     season_path_errors = {}
     seasons = []
     episodes = []
+    child_inventory_complete = True
     if library_type in ("show", "tv") or hasattr(item, "episodes"):
         try:
             if item_key in _episode_cache:
@@ -894,6 +895,7 @@ async def get_plex_metadata(
                     "ambiguous artwork destination"
                 )
         except Exception as e:
+            child_inventory_complete = False
             log_plex_event(
                 "plex_failed_extract_show_path",
                 title=title,
@@ -933,6 +935,7 @@ async def get_plex_metadata(
                 if season_thumb and season_number not in plex_season_artwork:
                     plex_season_artwork[season_number] = str(season_thumb)
         except Exception as e:
+            child_inventory_complete = False
             log_plex_event("plex_failed_extract_seasons_episodes", title=title, year=year, error=e)
         missing_explicit_artwork = plex_seasons - set(plex_season_artwork)
         if hasattr(item, "seasons") and (not plex_seasons or missing_explicit_artwork):
@@ -963,6 +966,7 @@ async def get_plex_metadata(
                             str(season_thumb),
                         )
             except Exception as e:
+                child_inventory_complete = False
                 log_plex_event(
                     "plex_failed_extract_seasons",
                     title=title,
@@ -1001,6 +1005,7 @@ async def get_plex_metadata(
         "season_dirs": season_dirs,
         "season_path_errors": season_path_errors,
         "seasons_episodes": seasons_episodes,
+        "child_inventory_complete": child_inventory_complete,
         "plex_seasons": sorted(plex_seasons),
         "plex_artwork": {
             "poster": getattr(item, "thumb", None),

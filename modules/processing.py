@@ -546,7 +546,7 @@ async def process_item(
         )
         deferred_actions.extend(
             stats.get(name)
-            for name in ("poster_action", "background_action")
+            for name in ("metadata_action", "poster_action", "background_action")
             if stats.get(name) == "deferred"
         )
         deferred_actions.extend(
@@ -563,7 +563,7 @@ async def process_item(
         meta,
     )
     stats["plex_metadata_writes"] = plex_result.get("writes", 0)
-    if effective_flags.get("plex_metadata", False):
+    if effective_flags.get("plex_metadata", False) and stats.get("metadata_action") not in {"deferred", "failed"}:
         stats["metadata_action"] = (
             "failed"
             if plex_result.get("failures")
@@ -581,7 +581,7 @@ async def process_item(
             if hasattr(updated_at, "isoformat")
             else (str(updated_at) if updated_at is not None else None)
         )
-    if effective_flags.get("plex_metadata", False) and not effective_flags.get(
+    if effective_flags.get("plex_metadata", False) and stats.get("metadata_action") not in {"deferred", "failed"} and not effective_flags.get(
         "dry_run", False
     ):
         normalized_type = "tv" if library_type == "show" else library_type
@@ -603,7 +603,7 @@ async def process_item(
         stats["_retry_error"] = (
             "Plex metadata writes deferred by the per-run safety limit"
             if plex_result.get("deferred")
-            else "Artwork deferred because of disk pressure"
+            else "Output deferred; see provider and storage findings for this item"
         )
     if failed_actions:
         new_gaps = (
@@ -636,7 +636,7 @@ async def process_item(
     )
     if (
         coverage_value is not None
-        and stats.get("metadata_action") not in {"failed", "not_due"}
+        and stats.get("metadata_action") not in {"failed", "deferred", "not_due"}
         and not effective_flags.get("dry_run", False)
     ):
         normalized_type = "tv" if library_type == "show" else library_type
@@ -652,6 +652,7 @@ async def process_item(
         )
         cached_entry = load_cache().get(item_cache_key, cached_entry)
     storage_files = []
+    poster_evidence = {}
     artwork_file_counts = Counter()
     artwork_current_providers = Counter()
     if not effective_flags.get("dry_run", False):
@@ -692,6 +693,12 @@ async def process_item(
                     )
                 )
         for asset_type, season_number, action, path in storage_targets:
+            output = f"season {season_number} poster" if asset_type == "season" else asset_type
+            if asset_type != "background" and action != "not_due":
+                state = "source_missing" if action == "missing" else "policy_protected" if action in {
+                    "policy_missing", "policy_preserved"
+                } else "deferred"
+                poster_evidence[output] = [state, str(path) if path else None]
             artwork_file_counts["expected"] += 1
             if path is None:
                 artwork_file_counts["absent"] += 1
@@ -701,6 +708,8 @@ async def process_item(
                     artwork_file_counts["absent"] += 1
                     continue
                 size = path.stat().st_size
+                if output in poster_evidence and size and action not in {"failed", "deferred"}:
+                    poster_evidence[output][0] = "policy_protected" if action in {"preserved", "policy_preserved"} else "verified"
                 storage_files.append(
                     {
                         "asset_type": asset_type,
@@ -726,6 +735,17 @@ async def process_item(
             except OSError:
                 artwork_file_counts["absent"] += 1
                 continue
+    if "_coverage_items" in config:
+        child_inventory = meta.get("seasons_episodes")
+        children = None if child_inventory is None or not meta.get("child_inventory_complete", True) else {
+            str(n): list(child_inventory.get(n, child_inventory.get(str(n), [])))
+            for n in set(meta.get("plex_seasons") or []) | set(child_inventory)
+        }
+        config["_coverage_items"][library_name, str(meta.get("ratingKey"))] = {
+            "children": children, "posters": poster_evidence, "exceptions": sorted(exception_scopes),
+            "excluded_seasons": sorted(item_config.get("_excluded_seasons", ())),
+            "metadata_deferred": stats.get("metadata_action") in {"failed", "deferred"},
+        }
     stats["storage_files"] = storage_files
     stats["artwork_file_counts"] = dict(artwork_file_counts)
     stats["artwork_current_providers"] = dict(artwork_current_providers)

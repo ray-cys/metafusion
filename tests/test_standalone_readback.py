@@ -122,7 +122,7 @@ def test_global_budget_restart_and_backoff(tmp_path, monkeypatch):
     monkeypatch.setattr(
         follow,
         "save_application_record",
-        lambda key, value, related: store.update(copy.deepcopy({key: value, **related})),
+        lambda key, value, related, readback_events: store.update(copy.deepcopy({key: value, **related})),
     )
     clock = [100 * follow.HOUR]
     monkeypatch.setattr(follow.time, "time_ns", lambda: clock[0])
@@ -221,7 +221,7 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     monkeypatch.setattr(
         follow,
         "save_application_record",
-        lambda k, v, related: state_db.save_application_record(k, v, path=db, related=related),
+        lambda k, v, related, readback_events: state_db.save_application_record(k, v, path=db, related=related, readback_events=readback_events),
     )
     monkeypatch.setattr(
         follow, "load_application_record", lambda k: state_db.load_application_record(k, path=db)
@@ -318,8 +318,11 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     config.update(_metadata_provenance_records=[], _artwork_evaluations=[])
     clock[0] += follow.HOUR
     summary = run()
+    config["_native_observations"] = []  # Process restarted before publishing.
     findings = findings_snapshot()
     observed = findings["run"]["plex_readback"]
+    assert len({r["sequence"] for r in observed}) == 4
+    assert findings_snapshot()["run"]["plex_readback"] == []
     assert len(observed) == 4
     assert {row["observed"] for row in observed} == {"confirmed", "different", "unverifiable"}
     assert all(row["checked_at"] and row["written_at"] for row in observed)

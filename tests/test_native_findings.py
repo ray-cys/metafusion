@@ -236,3 +236,19 @@ def test_confirmed_season_removal_requires_matching_scope_and_season(tmp_path):
     )
     assert [r["season_number"] for r in p["open"]] == [11]
     assert p["recently_resolved"][0]["resolution"] == "season_removed"
+
+
+def test_job_logs_scoped_coverage(tmp_path, monkeypatch, caplog):
+    from test_phase26_orchestration_matrix import _patch_job_services
+
+    import metafusion
+
+    _patch_job_services(monkeypatch, tmp_path)
+    def publish(config, *_args, **_kwargs):
+        config["_coverage_summary"] = {"Movies": {"fields": {"verified": 1}, "posters": {"never_checked": 1},
+                                                  "unknown_child_inventories": 0, "managed_files_sampled": 0}}
+        return dict.fromkeys(("new", "persistent", "resolved", "not_rechecked"), 0)
+    monkeypatch.setattr(metafusion, "publish_findings", publish)
+    with caplog.at_level(logging.INFO):
+        assert metafusion.run_metafusion_job({"settings": {"mode": "kometa"}}, logging.getLogger("findings"))
+    assert "[Coverage] Movies" in caplog.text and "never_checked" in caplog.text

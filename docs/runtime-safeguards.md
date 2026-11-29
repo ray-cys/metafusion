@@ -233,3 +233,9 @@ Each successful, untargeted, writable full scan records the Plex rating keys and
 Run `metafusion --library-audit` to see the missing titles and their Plex IDs. If the removal was intentional, run `metafusion --accept-inventory-drop TOKEN` with the token from that audit. This starts a full run and accepts only that exact change in that library. Normal cleanup ownership and grace rules still apply.
 
 MetaFusion does not wait for a shared Kometa output lock during startup or shutdown.
+
+### Partial responses and artwork downloads
+
+When a TMDb detail response omits or malforms its requested credits, external IDs, certification or image lists, MetaFusion requests the affected section once with the original locale settings. A valid empty list needs no extra request. If recovery fails, a previous valid section may be used for the same TMDb ID. An incomplete response does not replace the good cached detail. An outstanding credits, certification or external-ID failure defers metadata for that item while artwork can continue independently.
+
+A missing poster can try one other eligible image from the same provider after an image-specific failure such as a removed or undecodable image. The download sequence has a five-attempt ceiling. A provider outage takes the ordinary retry path. The alternate-download path only applies while the destination is missing.

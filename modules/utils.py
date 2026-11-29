@@ -1186,7 +1186,8 @@ async def download_poster(
                 session=session,
                 retries=retries,
             )
-            status = None
+            lookup_status = config.get("_lookup_outcomes", {}).get(url)
+            status = {"source_empty": 404, "invalid_image": 422}.get(lookup_status)
             request_error = None
         else:
             response_content, status, request_error = await _download_external_artwork(
@@ -1218,6 +1219,10 @@ async def download_poster(
         )
         if result is True or result == "ALREADY_UP_TO_DATE":
             return True, status or 200, error
+        if str(error).lower().startswith(("cannot identify image", "broken data stream", "image file is truncated",
+                                         "unsupported artwork", "poster aspect", "background aspect",
+                                         "downloaded artwork", "artwork was rejected")):
+            status = 422
         return False, status, error or "File not saved after download"
     except Exception as error:
         return False, getattr(error, "status", None), str(error)

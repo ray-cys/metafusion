@@ -426,7 +426,7 @@ def test_download_rejects_empty_corrupt_and_failed_atomic_writes(monkeypatch, tm
         utils.download_poster({}, "/poster.jpg", output, session=object())
     )
     assert success is False
-    assert status is None
+    assert status == 422
     assert error
     assert not output.exists()
 

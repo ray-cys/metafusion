@@ -674,6 +674,7 @@ def test_process_item_applies_exceptions_retry_class_and_storage(monkeypatch, tm
         "_artwork_gaps": [
             {"category": "path_invalid", "detail": "mapping required"}
         ],
+        "_coverage_items": {},
         "_item_exceptions_by_rating_key": {
             "1": [
                 {"output_type": "background"},
@@ -698,6 +699,7 @@ def test_process_item_applies_exceptions_retry_class_and_storage(monkeypatch, tm
             work_reasons={"metadata", "poster", "background", "season"},
         )
     )
+    assert config["_coverage_items"]["Movies", "1"]["metadata_deferred"]
     assert received["background"] is False
     assert stats["_incremental_success"] is False
     assert stats["_retry_failure_class"] == "permanent"

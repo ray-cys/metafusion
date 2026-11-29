@@ -369,7 +369,7 @@ async def verify_changed(config, sections, inventories, session, logger):
                 history = load_application_record(history_key) or {}
                 events = history.get("events", []) + observations[key]
                 related[history_key] = {"events": events[-HISTORY_LIMIT:]}
-            save_application_record(key, queues[key][0], related=related)
+            save_application_record(key, queues[key][0], related=related, readback_events=finding_events[key])
             config.setdefault("_native_observations", []).extend(finding_events[key])
         end = time.time_ns()
         pending_count = due_count = 0

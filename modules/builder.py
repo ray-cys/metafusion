@@ -225,11 +225,13 @@ async def _select_artwork_with_fallback(
         None if "tmdb" in excluded else _best_candidate(config, tmdb_pool, asset_type)
     )
     unfiltered_response = None
+    looked_up_unfiltered = False
     if (
         "tmdb" not in excluded
         and not artwork_candidate_acceptable(config, tmdb_best, asset_type=asset_type)
         and config.get("tmdb", {}).get("artwork_allow_any_language", True)
     ):
+        looked_up_unfiltered = True
         unfiltered_response = await tmdb_unfiltered_images(
             config,
             media_type,
@@ -406,7 +408,7 @@ async def _select_artwork_with_fallback(
         return selected
     if destination_missing:
         relaxed_tmdb_pool = [] if "tmdb" in excluded else list(tmdb_pool)
-        if "tmdb" not in excluded and unfiltered_response is None:
+        if "tmdb" not in excluded and not looked_up_unfiltered:
             unfiltered_response = await tmdb_unfiltered_images(
                 config,
                 media_type,
@@ -482,6 +484,18 @@ async def _select_artwork_with_fallback(
             if attempts_out is not None:
                 attempts_out.extend(attempts)
             return selected
+    outcomes = config.get("_lookup_outcomes", {})
+    endpoint = f"{media_type}/{tmdb_id}"
+    if season_number is not None:
+        endpoint += f"/season/{season_number}"
+    if "provider_unavailable" in (outcomes.get(endpoint), outcomes.get(endpoint + "/images")):
+        attempts[0]["status"] = "provider_unavailable"
+    fanart_id = tvdb_id if media_type == "tv" else tmdb_id
+    fanart_status = outcomes.get(f"fanart/{'tv' if media_type == 'tv' else 'movies'}/{fanart_id}")
+    if fanart_status or not fanart_id:
+        attempts[1]["status"] = fanart_status or "identity_unresolved"
+    if fanart_all_pool and not fanart_pool:
+        attempts[1].update(status="policy_rejected", candidates=len(fanart_all_pool))
     if attempts_out is not None:
         attempts_out.extend(attempts)
     return None
@@ -508,7 +522,9 @@ async def _download_with_missing_failover(
     candidate = initial_candidate
     failed_providers = set()
     failure_details: list[dict[str, Any]] = []
-    for _attempt in range(3):
+    tried = set()
+    alternate_providers = set()
+    for _attempt in range(5):
         provider = _candidate_provider(candidate)
         success, status, error = await download_poster(
             config,
@@ -535,9 +551,22 @@ async def _download_with_missing_failover(
                 "error": str(error or "download failed"),
             }
         )
-        failed_providers.add(provider)
         if destination.exists():
             break
+        tried.add((provider, candidate.get("file_path")))
+        if status in {404, 410, 422} and provider not in alternate_providers:
+            pool = [
+                image for image in candidate.get("candidate_pool", [])
+                if (provider, image.get("file_path")) not in tried
+                and _artwork_language_allowed(config, image)
+                and artwork_candidate_acceptable(config, image, asset_type=asset_type)
+            ]
+            alternate = _best_candidate(config, pool, asset_type)
+            if alternate:
+                alternate_providers.add(provider)
+                candidate = {**alternate, "provider": provider}
+                continue
+        failed_providers.add(provider)
         candidate = await _select_artwork_with_fallback(
             config,
             meta,
@@ -688,6 +717,14 @@ def _record_artwork_gap(
         and asset_parts[1].lstrip("-").isdigit()
         else None
     )
+    if category in {"artwork_missing", "artwork_preserved"} and attempts:
+        statuses = {attempt.get("status") for attempt in attempts}
+        if "provider_unavailable" in statuses:
+            category, detail = "provider_unavailable", "Artwork lookup incomplete; retry pending"
+        elif category == "artwork_missing" and "policy_rejected" in statuses:
+            category, detail = "no_eligible_candidate", "Available images did not meet artwork policy"
+        elif category == "artwork_missing" and "identity_unresolved" in statuses:
+            category, detail = "identity_unresolved", "A required provider identifier is unavailable"
     gaps.append(
         item_report_record({
             "library": config.get("_library_name"),
@@ -705,6 +742,20 @@ def _record_artwork_gap(
             **({"destination": str(destination)} if destination else {}),
         }, identity, season_number=season_number)
     )
+
+
+def _metadata_sections_ready(config, kind, identifier, meta, title):
+    sections = ("release_dates" if kind == "movie" else "content_ratings", "credits", "external_ids")
+    unavailable = [name for name in sections if config.get("_lookup_outcomes", {}).get(
+        f"{kind}/{identifier}/{name}") == "provider_unavailable"]
+    if unavailable:
+        _record_artwork_gap(config, "provider_unavailable", "Movie" if kind == "movie" else "TV Show",
+                            title, "metadata_sections", "Preserving metadata until retry: " + ", ".join(unavailable))
+        return False
+    config.setdefault("_native_observations", []).append((
+        meta or {}, "metadata_sections", "sections_available", True, {},
+    ))
+    return True
 
 
 def _remember_item_report_identity(config, media_type, full_title, meta):
@@ -1611,7 +1662,7 @@ async def tmdb_details_with_recovery(
         )
 
     details = await fetch(tmdb_id)
-    if authoritative:
+    if authoritative or (not details and config.get("_lookup_outcomes", {}).get(f"{normalized_type}/{tmdb_id}") == "provider_unavailable"):
         return str(tmdb_id), details, None
     if details:
         split_mapping = resolve_split_series_mapping(
@@ -1807,7 +1858,7 @@ async def _build_movie(
     if not details:
         log_builder_event("builder_invalid_tmdb_id", media_type="Movie", full_title=full_title)
         _record_artwork_gap(
-            config, "tmdb_failure", "Movie", full_title,
+            config, config.get("_lookup_outcomes", {}).get(f"movie/{tmdb_id}", "tmdb_failure"), "Movie", full_title,
             detail="TMDb details were unavailable",
         )
         metadata_action = "failed"
@@ -2000,6 +2051,9 @@ async def _build_movie(
     percent = percent_filled
     is_complete = (percent >= 90)
 
+    if run_metadata and not _metadata_sections_ready(config, "movie", tmdb_id, meta, full_title):
+        run_metadata = False
+        metadata_action = "deferred"
     metadata_changed = False
     changes = []
     if run_metadata:
@@ -2104,6 +2158,7 @@ async def _build_movie(
             log_builder_event("builder_no_suitable_asset", media_type="Movie", asset_type="poster", full_title=full_title, extra="")
             existing_path = get_asset_path(config, meta, asset_type="poster")
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -2115,7 +2170,7 @@ async def _build_movie(
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
                 attempts=provider_attempts, destination=existing_path,
             )
-            if not feature_flags.get("dry_run", False):
+            if not unavailable and not feature_flags.get("dry_run", False):
                 await meta_cache_async(
                     cache_key, tmdb_id, title, year, "movie",
                     update_timestamp=False, poster_checked=True,
@@ -2124,7 +2179,7 @@ async def _build_movie(
             if preserved:
                 existing_assets.add(str(existing_path.resolve()))
             result["poster"]["size"] = poster_size
-            poster_action = "preserved" if preserved else "missing"
+            poster_action = "deferred" if unavailable else ("preserved" if preserved else "missing")
             return
         result["artwork_providers"]["poster"] = _candidate_provider(best)
         result["artwork_selection_stages"]["poster"] = best.get("selection_stage")
@@ -2368,6 +2423,7 @@ async def _build_movie(
             log_builder_event("builder_no_suitable_asset", media_type="Movie", asset_type="background", full_title=full_title, extra="")
             existing_path = get_asset_path(config, meta, asset_type="background")
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -2379,7 +2435,7 @@ async def _build_movie(
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
                 attempts=provider_attempts, destination=existing_path,
             )
-            if not feature_flags.get("dry_run", False):
+            if not unavailable and not feature_flags.get("dry_run", False):
                 await meta_cache_async(
                     cache_key, tmdb_id, title, year, "movie",
                     update_timestamp=False, background_checked=True,
@@ -2388,7 +2444,7 @@ async def _build_movie(
             if preserved:
                 existing_assets.add(str(existing_path.resolve()))
             result["background"]["size"] = background_size
-            background_action = "preserved" if preserved else "missing"
+            background_action = "deferred" if unavailable else ("preserved" if preserved else "missing")
             return
         result["artwork_providers"]["background"] = _candidate_provider(best)
         result["artwork_selection_stages"]["background"] = best.get("selection_stage")
@@ -2772,7 +2828,7 @@ async def _build_tv(
     if not details:
         log_builder_event("builder_invalid_tmdb_id", media_type="TV Show", full_title=full_title)
         _record_artwork_gap(
-            config, "tmdb_failure", "TV Show", full_title,
+            config, config.get("_lookup_outcomes", {}).get(f"tv/{tmdb_id}", "tmdb_failure"), "TV Show", full_title,
             detail="TMDb details were unavailable",
         )
         metadata_action = "failed"
@@ -3064,6 +3120,9 @@ async def _build_tv(
     is_complete = metadata_action != "failed"
     grand_percent = 100 if is_complete else 0
     metadata_fetch_failed = False
+    if run_metadata and not _metadata_sections_ready(config, "tv", tmdb_id, meta, full_title):
+        run_metadata = False
+        metadata_action = "deferred"
     metadata_pending_count = 0
     changes = []
     if run_metadata:
@@ -3467,6 +3526,7 @@ async def _build_tv(
             log_builder_event("builder_no_suitable_asset", media_type="TV Show", asset_type="poster", full_title=full_title, extra="")
             existing_path = get_asset_path(config, meta, asset_type="poster")
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -3478,7 +3538,7 @@ async def _build_tv(
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
                 attempts=provider_attempts, destination=existing_path,
             )
-            if not feature_flags.get("dry_run", False):
+            if not unavailable and not feature_flags.get("dry_run", False):
                 await meta_cache_async(
                     cache_key, tmdb_id, title, year, "tv",
                     update_timestamp=False, poster_checked=True,
@@ -3487,7 +3547,7 @@ async def _build_tv(
             if preserved:
                 existing_assets.add(str(existing_path.resolve()))
             result["poster"]["size"] = poster_size
-            poster_action = "preserved" if preserved else "missing"
+            poster_action = "deferred" if unavailable else ("preserved" if preserved else "missing")
             return
         result["artwork_providers"]["poster"] = _candidate_provider(best)
         result["artwork_selection_stages"]["poster"] = best.get("selection_stage")
@@ -3731,6 +3791,7 @@ async def _build_tv(
             log_builder_event("builder_no_suitable_asset", media_type="TV Show", asset_type="background", full_title=full_title, extra="")
             existing_path = get_asset_path(config, meta, asset_type="background")
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -3742,7 +3803,7 @@ async def _build_tv(
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
                 attempts=provider_attempts, destination=existing_path,
             )
-            if not feature_flags.get("dry_run", False):
+            if not unavailable and not feature_flags.get("dry_run", False):
                 await meta_cache_async(
                     cache_key, tmdb_id, title, year, "tv",
                     update_timestamp=False, background_checked=True,
@@ -3751,7 +3812,7 @@ async def _build_tv(
             if preserved:
                 existing_assets.add(str(existing_path.resolve()))
             result["background"]["size"] = background_size
-            background_action = "preserved" if preserved else "missing"
+            background_action = "deferred" if unavailable else ("preserved" if preserved else "missing")
             return
         result["artwork_providers"]["background"] = _candidate_provider(best)
         result["artwork_selection_stages"]["background"] = best.get("selection_stage")
@@ -3984,6 +4045,7 @@ async def _build_tv(
                 config, meta, asset_type="season", season_number=season_number
             )
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             air_date = season_details.get("air_date", season_info.get("air_date") if season_number not in season_sources else None)
             if not preserved and air_date:
                 try:
@@ -4006,7 +4068,7 @@ async def _build_tv(
                 result["season_posters"][season_number] = existing_path.stat().st_size
                 existing_assets.add(str(existing_path.resolve()))
             season_poster_actions[season_number] = (
-                "preserved" if preserved else "missing"
+                "deferred" if unavailable else ("preserved" if preserved else "missing")
             )
             return
 
