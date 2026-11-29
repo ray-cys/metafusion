@@ -55,7 +55,7 @@ jobs:
             echo "- Pinned version: \`${CURRENT}\`"
             echo "- Latest stable version: \`${LATEST}\`"
             if [[ "${CHANGED}" == "true" ]]; then
-              echo "- Update status: Dependabot owns the version-and-lockfile PR against develop."
+              echo "- Update status: Runtime patch maintenance and Dependabot version proposals target develop."
             else
               echo "- Update status: current"
             fi

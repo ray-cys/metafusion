@@ -62,7 +62,7 @@ def repair_pull(repository, number, branch, sha):
 def collect_evidence(repository, number, branch, sha, run_id):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("invalid repository")
-    if branch not in {"main", "develop"} or number < 1 or run_id < 1:
+    if branch != "develop" or number < 1 or run_id < 1:
         raise ValueError("invalid repair branch, PR number or run ID")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("qualification requires a full commit SHA")
@@ -128,7 +128,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--branch", choices=("main", "develop"), required=True)
+    parser.add_argument("--branch", choices=("develop",), required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--evidence", type=Path, required=True)

@@ -2,19 +2,16 @@ version: 2
 updates:
   - package-ecosystem: pip
     directory: /
-    schedule:
-      interval: daily
-    open-pull-requests-limit: 5
-    cooldown:
-      default-days: 7
-  - package-ecosystem: pip
-    directory: /
     target-branch: develop
     schedule:
       interval: daily
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+    groups:
+      development-tools:
+        patterns: [pip, pytest, pytest-cov, ruff, mypy, pip-audit, uv]
+        update-types: [minor, patch]
   - package-ecosystem: docker
     directory: /
     target-branch: develop
