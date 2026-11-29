@@ -123,6 +123,9 @@ class Formula1State:
                     created_at TEXT NOT NULL,
                     UNIQUE(logical_key, trigger_round, source)
                 );
+                CREATE TABLE IF NOT EXISTS library_binding (
+                    id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL, names TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS championship_outputs (
                     year INTEGER PRIMARY KEY, scope TEXT NOT NULL, rating_key TEXT NOT NULL,
                     metadata_dir TEXT NOT NULL, yaml_digest TEXT, missing_since TEXT, missing_scans INTEGER NOT NULL DEFAULT 0

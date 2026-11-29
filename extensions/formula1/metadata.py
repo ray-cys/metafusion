@@ -108,7 +108,8 @@ def _canonical_title(year):
 
 def _title_aliases(show, additional=None):
     aliases = [_mapping_name(show.year), _canonical_title(show.year), show.title]
-    aliases.extend(additional or [])
+    aliases.extend(name for name in additional or [] if name and
+                   (name == show.title or name.strip().casefold() not in show.library_titles))
     return list(dict.fromkeys(str(value).strip() for value in aliases if str(value).strip()))
 
 

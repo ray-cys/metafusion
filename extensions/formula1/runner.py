@@ -26,6 +26,7 @@ from extensions.formula1.inventory import (
 from extensions.formula1.logging import create_formula1_logger, run_identifier
 from extensions.formula1.metadata import build_show_entry, write_show_metadata
 from extensions.formula1.provider import load_circuit_path, load_schedule
+from extensions.formula1.routing import remember_library
 from extensions.formula1.show_artwork import (
     reconcile_episode_round_artwork,
     run_show_artwork_rotation,
@@ -86,9 +87,13 @@ class Formula1Summary(TypedDict):
 
 
 def partition_formula1_sections(sections, core_config, environ=None, *, base_config_dir=None):
-    """Remove the dedicated F1 library from core TMDb processing when enabled."""
+    """Reserve the routed sports library for show-level classification."""
     if not formula1_requested(core_config, environ):
         return list(sections), []
+    route = core_config.get("_formula1_route")
+    if route:
+        routed = [s for s in sections if section_identity([s]) == route["scope"]]
+        return [s for s in sections if s not in routed], routed
     environment = environ or {}
     name = environment.get("FORMULA1_LIBRARY")
     if not name and base_config_dir is not None:
@@ -168,6 +173,7 @@ def _authoritative_children(keys, year):
 async def _prepare_plans(sections, core_config, session, state, config, logger, summary, issues):
     inventory_config = {"runtime": core_config.get("runtime", {}), "formula1": config}
     shows = []
+    ambiguous_years = set()
     years_present = set()
     rating_keys_present = set()
     for section in sections:
@@ -179,6 +185,7 @@ async def _prepare_plans(sections, core_config, session, state, config, logger, 
         inventory = await discover_formula1_inventory(section, inventory_config, logger)
         issues.extend(inventory.issues)
         shows.extend(inventory.shows)
+        ambiguous_years.update(inventory.ambiguous_years)
         years_present.update(inventory.years_present)
         rating_keys_present.update(inventory.rating_keys_present)
         summary["libraries"] += 1
@@ -200,6 +207,8 @@ async def _prepare_plans(sections, core_config, session, state, config, logger, 
     plans = []
     deferred_keys: set[str] = set()
     for show in shows:
+        if show.year in ambiguous_years:
+            continue
         try:
             races, source = await load_schedule(session, state, config, show.year, logger)
         except RuntimeError as error:
@@ -388,6 +397,8 @@ async def run_formula1_extension(
         planned_years = {show.year for show in shows}
         planned_prefixes = tuple(f"{year}:r" for year in planned_years)
         current_keys.update(k for k in existing_keys if not k.startswith(planned_prefixes))
+        if not ordinary_scan or core_config.get("_formula1_route", {}).get("rebind") or None in years_present:
+            current_keys.update(existing_keys)
         stale = state.reconcile_bindings(
             current_keys,
             cleanup=bool(config["cleanup"].get("enabled", False)),
@@ -778,7 +789,7 @@ async def run_formula1_extension(
                 removed_rounds.add(round_key)
             if not dry_run:
                 state.remove_binding(binding["logical_key"], binding)
-        if ordinary_scan:
+        if ordinary_scan and not core_config.get("_formula1_route", {}).get("rebind"):
             retired = reconcile_championships(
                 state, config, scope, years_present, rating_keys_present, issues, logger=detail_logger
             )
@@ -795,6 +806,8 @@ async def run_formula1_extension(
             )
         report = _write_issues(config, run_id, issues)
         summary["issue_report"] = str(report) if report else None
+        if ordinary_scan and not dry_run:
+            remember_library(state, scope, sections[0].title, core_config.get("_formula1_route", {}), detail_logger)
         state.finish_run(run_id, "success", summary)
         detail_logger.info("[Summary] %s", json.dumps(summary, sort_keys=True))
         if config["logging"]["console"] != "off":

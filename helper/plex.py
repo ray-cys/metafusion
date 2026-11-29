@@ -440,6 +440,13 @@ def connect_plex_library(config, selected_libraries=None, plex=None):
     else:
         raise RuntimeError("Unable to retrieve Plex libraries") from last_error
 
+    from extensions.formula1.config import formula1_requested
+    from extensions.formula1.routing import select_sports_library
+    from helper.config import BASE_CONFIG_DIR
+
+    if formula1_requested(config):
+        selected_libraries = select_sports_library(config, sections, selected_libraries, BASE_CONFIG_DIR)
+
     libraries = [
         {
             "title": section.title,

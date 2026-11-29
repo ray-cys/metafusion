@@ -595,7 +595,7 @@ def test_inventory_ignores_non_race_season_and_all_ambiguous_duplicates(tmp_path
         [
             Show("F1 2026", [Season(0, [Episode(1, path)]), Season(1, [Episode(1, path)])]),
             Show("Formula 1 2026", [Season(1, [Episode(1, duplicate)])], key="show2"),
-            Show("No year", []),
+            Show("Championship", []),
         ],
     )
     result = asyncio.run(
@@ -630,7 +630,7 @@ def test_inventory_reports_invalid_paths_and_uses_plex_fallbacks(tmp_path):
         "Formula 1",
         [
             Show(
-                "Championship",
+                "F1 2026",
                 [
                     Season(-1, []),
                     Season(0, [Episode(1, tmp_path / "ignored.mkv")]),
@@ -1519,7 +1519,8 @@ def test_issue_report_and_empty_runner(tmp_path, core):
 
 def test_runner_end_to_end_isolated_outputs(tmp_path, core, schedule_payload):
     media = tmp_path / "S01E01 - Australia Grand Prix - Race.mkv"
-    section = Section("Formula 1", [Show("F1 2026", [Season(1, [Episode(1, media)])])])
+    section = Section("Sports", [Show("F1 2026", [Season(1, [Episode(1, media)])]),
+                                Show("MotoGP 2027", [Season(1, [Episode(1, media)])], key="other-sport")])
     session = Session(schedule_payload, '<svg><path d="M0 0 L100 0 L100 100 Z"/></svg>')
     logger = logging.getLogger("formula1-end-to-end")
     summary = asyncio.run(
@@ -1527,6 +1528,7 @@ def test_runner_end_to_end_isolated_outputs(tmp_path, core, schedule_payload):
             [section], core, session, logger, base_config_dir=tmp_path / "config"
         )
     )
+    assert not (tmp_path / "kometa/metadata/formula1_2027.yml").exists()
     assert summary["episodes"] == 1
     assert summary["artwork_created"] == 1
     metadata_path = tmp_path / "kometa/metadata/formula1_2026.yml"
@@ -1907,7 +1909,7 @@ def test_runner_rejects_duplicate_year_before_outputs(tmp_path, core, schedule_p
         "Formula 1",
         [
             Show("F1 2026", [Season(1, [Episode(1, first)])], key="show-a"),
-            Show("Formula 2026", [Season(1, [Episode(2, second)])], key="show-b"),
+            Show("Formula One 2026", [Season(1, [Episode(2, second)])], key="show-b"),
         ],
     )
     with pytest.raises(RuntimeError, match="One Plex show per Formula 1 championship year"):

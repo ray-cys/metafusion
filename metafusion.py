@@ -1151,6 +1151,7 @@ async def metafusion_main(config, logger):
                 os.environ,
                 base_config_dir=BASE_CONFIG_DIR,
             )
+            cleanup_inventory = all_libraries
             formula1_names = {section.title for section in formula1_sections}
             if formula1_names:
                 selected_libraries = [
@@ -1242,7 +1243,7 @@ async def metafusion_main(config, logger):
             if config.get("_library_discovery_auto", False):
                 eligible_libraries = [
                     library
-                    for library in all_libraries
+                    for library in cleanup_inventory
                     if normalize_library_type(library.get("type")) in {"movie", "tv"}
                 ]
                 inventory_function = (
@@ -1771,6 +1772,7 @@ async def metafusion_main(config, logger):
                 run_feature_flags["cleanup"] = False
             config["_partial_inventory_run"] = len(cleanup_sections) != len([lib for lib in all_libraries
                 if normalize_library_type(lib.get("type")) in {"movie", "tv"}])
+            config.pop("_quarantine_owners", None)
             config["_cleanup_scopes"] = {}
             cleanup_result = CleanupResult(
                 mode=config.get("settings", {}).get("mode", "kometa")
@@ -1780,11 +1782,11 @@ async def metafusion_main(config, logger):
                 partial_scopes = {}
                 if not missing_selected:
                     safe_library_types = complete_inventory_types(
-                        all_libraries, cleanup_sections
+                        cleanup_inventory, cleanup_sections
                     )
                     scanned = {section.title for section in cleanup_sections}
                     partial_scopes, config["_cleanup_scopes"] = await cleanup_scopes(
-                        plex, all_libraries,
+                        plex, cleanup_inventory,
                         [scope for scope in scan_scopes if scope["library_name"] in scanned],
                         safe_library_types, config,
                     )
@@ -1793,6 +1795,13 @@ async def metafusion_main(config, logger):
                     if lib["title"] in (held | (set(library_results) - scanned_names)) and kind in partial_scopes:
                         del partial_scopes[kind]
                         config["_cleanup_scopes"][kind] = "Deferred | Sibling inventory held or incomplete"
+                if formula1_names:
+                    allowed = safe_library_types | set(partial_scopes)
+                    names = {lib["title"] for lib in all_libraries if normalize_library_type(lib["type"]) in allowed}
+                    config["_quarantine_owners"] = {
+                        (s["server_id"], s["library_uuid"]) for s in scan_scopes
+                        if s["library_name"] in names & verified & full_names
+                    }
                 kometa_root = config.get("settings", {}).get("path", ".")
                 asset_path = Path(kometa_root) / "assets"
                 try:

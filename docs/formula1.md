@@ -1,6 +1,6 @@
 # Formula 1 extension
 
-The Formula 1 extension is an opt-in, Kometa-only workflow for a dedicated Plex
+The Formula 1 extension is an opt-in, Kometa-only workflow for a dedicated or mixed-sports Plex
 TV library. It is intentionally isolated from normal movie and TV processing:
 it has its own configuration, SQLite database, reports, logs, metadata files,
 and managed artwork tree.
@@ -14,7 +14,7 @@ for Plex, Kometa, SABnzbd, an NZB indexer, or a Usenet service.
 
 When explicitly enabled, the extension:
 
-- discovers the dedicated Formula 1 Plex library and championship year;
+- identifies the selected Plex TV library and championship year;
 - validates every episode filename against the provider schedule;
 - creates one Kometa metadata file per championship year;
 - writes show, race-season, and episode metadata with provider-validated dates,
@@ -37,7 +37,7 @@ races that are not present in Plex.
 ## Operating flow
 
 1. A completed race programme is named in one of the supported forms and placed
-   in the dedicated media tree.
+   in the championship media folder.
 2. Plex scans the file and exposes it under the championship show, race-round
    season, and programme episode.
 3. MetaFusion reads that Plex inventory, validates year/round/event/session
@@ -59,9 +59,40 @@ Set `RUN_MODE=kometa` and `FORMULA1_ENABLED=True`. The first enabled run creates
 Nothing under `/config/formula1` is generated while the extension is disabled
 or while Plex mode is selected.
 
-The default dedicated Plex library name is `Formula 1`. Change `library.name`
-in the private configuration when required. Do not include ordinary television
-shows in this library.
+### Mixed sports libraries and renames
+
+For a new installation with a Plex TV library called **Sports**, select it once in
+`/config/formula1/formula1.yml`:
+
+```yaml
+library:
+  name: Sports
+```
+
+Include Sports in the core library selection or use `PLEX_LIBRARIES=auto`.
+`FORMULA1_LIBRARY` overrides the configured selection name. After a successful ordinary run,
+MetaFusion remembers the Plex server ID and section UUID in the extension database.
+A display-name change follows this identity, including when the core selection still
+uses an earlier name. Existing installations can recover the binding from championship
+ownership records if they all identify one library. With no such evidence, select the
+current name once. Update Kometa’s own library name when renaming in Plex.
+
+Use `F1 2027` or `Formula 1 (2027)` as the championship show title or its show folder.
+A generic Plex title such as `2027 Championship` can use an unambiguous F1 folder.
+A season year or a Grand Prix episode alone does not identify the sport. The extension
+checks accepted episodes against that year's race calendar. Other sports in this section
+are skipped before fetching seasons or provider data and are excluded from core TMDb
+processing. Core TV cleanup also protects this section when assessing shared output. The F1 run log reports championship, other-sport and ambiguous counts.
+Conflicting evidence or duplicate Plex titles holds the affected year for review.
+An ambiguous year that cannot be determined holds absence-based cleanup across years.
+
+A missing or recreated bound library stops selection before core or F1 writes.
+Check Plex availability first. For an **intentional replacement** only, set
+`library.plex_identity: ["server-machine-id", "new-library-uuid"]` in the private YAML,
+using the server's `machineIdentifier` and the TV section's `uuid` from Plex.
+The first successful ordinary run records the replacement and skips absence-based
+retirement during the rebind. Historical outputs for years absent from the new
+library retain their original ownership scope. Normal renames need no override.
 
 Only two container-level values are needed: `RUN_MODE=kometa` selects the core
 output mode and `FORMULA1_ENABLED=True` opts into the extension. Everything else
@@ -80,7 +111,8 @@ explicitly says otherwise.
 
 | Setting | Default | Purpose and constraints |
 | --- | --- | --- |
-| `library.name` | `Formula 1` | Exact dedicated Plex library name. |
+| `library.name` | `Formula 1` | Initial Plex TV section name, e.g. `Sports`. |
+| `library.plex_identity` | `null` | Explicit server ID and section UUID for intentional rebinding. |
 | `library.naming_profile` | `auto` | `auto` accepts both filename conventions; `current` or `kometa` restricts parsing to one convention. |
 | `sessions.aliases` | `{}` | Optional mappings for broadcaster-specific programme labels. Each alias requires a display `title` and internal `kind`. |
 | `sessions.date_fields` | supplied mapping | Maps programme kinds to date-bearing Jolpica schedule fields. Existing defaults are retained when extra fields are added. |
@@ -806,7 +838,7 @@ no template, database, artwork, metadata, log, or report files.
 
 1. Back up `/config`, the Kometa metadata directory, and existing Formula 1
    assets. Keep `cleanup.enabled: false`.
-2. Confirm Plex already exposes one dedicated library, one championship show,
+2. Confirm Plex already exposes the selected TV library, one championship show,
    race-round seasons, and correctly numbered episodes. Resolve duplicates and
    Season 0 content before enabling the extension.
 3. Set `RUN_MODE=kometa` and `FORMULA1_ENABLED=True`, start one normal run to
@@ -836,7 +868,7 @@ no template, database, artwork, metadata, log, or report files.
 ## Troubleshooting boundaries
 
 - **Library not detected:** verify the exact `library.name`, Kometa mode, explicit
-  extension opt-in, Plex connection, and that the dedicated library contains a
+  extension opt-in, Plex connection, and that the selected library contains a
   year-bearing show title.
 - **No metadata file:** confirm `metadata.enabled`, a supported non-Season-0
   episode, a valid filename, and a schedule match for its championship year and

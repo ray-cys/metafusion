@@ -149,6 +149,9 @@ def purge_expired_quarantine(config, *, base_dir=None, source="automated", now=N
     for record in load_cleanup_quarantine(
         statuses=["active"], expired_before=current
     ):
+        owners = config.get("_quarantine_owners")
+        if owners is not None and (record.get("server_id"), record.get("library_uuid")) not in owners:
+            continue
         result = dict(record)
         stored = Path(record["quarantine_path"])
         resolved = stored.resolve(strict=False)

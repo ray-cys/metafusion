@@ -3,7 +3,10 @@
 # RUN_MODE=kometa and FORMULA1_ENABLED=True. Copy it to formula1.yml to edit.
 
 library:
+  # Choose the Plex TV library once. A rename follows its recorded UUID.
   name: Formula 1
+  # Intentional library replacement only: [server_machine_id, library_uuid]
+  plex_identity: null
   naming_profile: auto
 
 # Optional aliases let an unfamiliar broadcast label use a newly published

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -126,10 +127,12 @@ class Formula1Show:
     plex_rating_key: str
     episodes: list[Formula1Episode] = field(default_factory=list)
     plex_item: object | None = field(default=None, compare=False, repr=False)
+    library_titles: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
 
 
 @dataclass
 class InventoryResult:
+    ambiguous_years: set[int | None] = field(default_factory=set)
     years_present: set[int | None] = field(default_factory=set)
     rating_keys_present: set[str] = field(default_factory=set)
     shows: list[Formula1Show] = field(default_factory=list)
@@ -279,14 +282,41 @@ def parse_episode_filename(
     raise ValueError(f"unsupported Formula 1 filename: {Path(path).name}")
 
 
-def _show_year(show):
-    match = YEAR_PATTERN.search(str(getattr(show, "title", "")))
-    if match and 1950 <= int(match.group()) <= 2200:
-        return int(match.group())
-    year = getattr(show, "year", None)
-    if year is not None and 1950 <= int(year) <= 2200:
-        return int(year)
-    return None
+CHAMPIONSHIP = re.compile(
+    r"(?:(?:fia )?(?:f1|formula (?:1|one))(?: world championship| championship| season)?"
+    r"(?: (?P<year>\d{4}))?|(?P<leading>\d{4}) (?:fia )?(?:f1|formula (?:1|one))"
+    r"(?: world championship| championship| season)?)"
+)
+GENERIC = re.compile(r"(?:championship|world championship|season|race|series|grand prix|gp|sports|\d{4}| )+")
+
+
+def classify_show(show):
+    """Only championship names or a compatible championship folder authorize F1 processing."""
+    def normalized(value):
+        return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+    title = normalized(getattr(show, "title", ""))
+    folders = [normalized(Path(str(path).replace(chr(92), "/")).name)
+               for path in getattr(show, "locations", []) or []]
+    title_match = CHAMPIONSHIP.fullmatch(title)
+    matches = [match for value in [title, *folders] if (match := CHAMPIONSHIP.fullmatch(value))]
+    generic = not title or bool(GENERIC.fullmatch(title))
+    hint = bool(re.search(r"\b(?:f1|formula (?:one|1))\b", title))
+    years = {int(value) for match in matches if (value := match["year"] or match["leading"])}
+    conflicting_folder = any(YEAR_PATTERN.search(f) and not GENERIC.fullmatch(f)
+                             and not CHAMPIONSHIP.fullmatch(f) for f in folders)
+    title_years = {int(y) for y in YEAR_PATTERN.findall(title)}
+    years.update(title_years)
+    if matches and not years and getattr(show, "year", None):
+        marker = str(show.year)
+        if YEAR_PATTERN.fullmatch(marker):
+            years.add(int(marker))
+    year = next(iter(years)) if len(years) == 1 else None
+    if matches and year is not None and 1950 <= year <= 2200 and (title_match or generic) and not conflicting_folder:
+        return "championship", year
+    if matches or generic or hint:
+        return "ambiguous", year
+    return "other", None
 
 
 def _episode_path(episode):
@@ -301,29 +331,45 @@ def _episode_path(episode):
 
 
 async def discover_formula1_inventory(section, config, detail_logger):
-    """Load the dedicated Plex library and return a stable logical inventory."""
+    """Classify the selected TV section before enumerating F1 seasons and episodes."""
     runtime = config.get("runtime", {})
     extension = config["formula1"]
     profile = extension.get("library", {}).get("naming_profile", "auto")
     session_aliases = extension.get("sessions", {}).get("aliases", {})
     result = InventoryResult()
+    counts = {"championship": 0, "other": 0, "ambiguous": 0}
     shows = await plex_operation(
         lambda: list(section.all()), runtime, description=f"List Formula 1 library {section.title}"
     )
+    if extension.get("cleanup", {}).get("enabled"):
+        total = await plex_operation(lambda: getattr(section, "totalSize", len(shows)), runtime,
+                                     description=f"Verify Formula 1 inventory for {section.title}")
+        keys = [str(getattr(show, "ratingKey", "") or "") for show in shows]
+        if total != len(shows) or len(set(keys)) != len(shows) or "" in keys:
+            raise RuntimeError(f"Incomplete Plex sports inventory for {section.title}; cleanup held")
+    titles = Counter(str(s.title).strip().casefold() for s in shows)
+    library_titles = frozenset(titles)
     seen = {}
     duplicates = set()
     for show in shows:
         result.rating_keys_present.add(str(getattr(show, "ratingKey", "")))
-        year = _show_year(show)
+        status, year = classify_show(show)
+        if status == "championship" and titles[str(show.title).strip().casefold()] > 1:
+            status = "ambiguous"
+        counts[status] += 1
+        if status == "other":
+            continue
         result.years_present.add(year)
-        if year is None:
-            result.issues.append(f"Ignored show without a championship year: {show.title}")
+        if status == "ambiguous" or year is None:
+            result.issues.append(f"Ambiguous championship year or identity; preserving outputs: {show.title}")
+            result.ambiguous_years.add(year)
             continue
         discovered_show = Formula1Show(
             year=year,
             title=str(show.title),
             plex_rating_key=str(getattr(show, "ratingKey", "")),
             plex_item=show,
+            library_titles=library_titles,
         )
         seasons = await plex_operation(
             lambda item=show: list(item.seasons()),
@@ -397,6 +443,8 @@ async def discover_formula1_inventory(section, config, detail_logger):
         for key in duplicates:
             first = seen[key]
             result.profiles[first.naming_profile] -= 1
+    detail_logger.info("[Routing] %s | F1 championships: %d | Other sports left untouched: %d | Ambiguous shows: %d",
+                       section.title, counts["championship"], counts["other"], counts["ambiguous"])
     detail_logger.info(
         "[Inventory] Library: %s | Shows: %d | Episodes: %d | Current names: %d | Kometa names: %d",
         section.title,
