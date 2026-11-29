@@ -1896,6 +1896,12 @@ def test_runner_cleanup_removes_only_owned_unchanged_round(tmp_path, core, sched
             [empty], core, session, logging.getLogger("cleanup-empty"), base_config_dir=base
         )
     )
+    if whole_year:
+        assert cleaned["cleanup_removed"] == 0 and episode_poster.exists()
+        token = next(e[-1]["token"] for e in reversed(core["_native_observations"]) if e[2] == "championship_drop" and not e[3])
+        core["_execution"] = {"full_scan": True, "accept_inventory_drop": token}
+        cleaned = asyncio.run(run_formula1_extension(
+            [empty], core, session, logging.getLogger("accepted"), base_config_dir=base))
     assert cleaned["cleanup_removed"] == (3 if whole_year else 2)
     assert (tmp_path / "kometa/metadata/formula1_2026.yml").exists() == (not whole_year)
     assert not poster.exists()

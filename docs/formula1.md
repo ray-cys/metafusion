@@ -902,3 +902,9 @@ unredacted private configuration.
 
 Championship cleanup holds and application verification also appear in MetaFusion's
 [native findings snapshot](diagnostics.md#native-findings-for-weekly-reviews).
+
+### Protection when championships disappear
+
+The extension compares its previously managed championships with Plex independently of the number of other shows in a mixed Sports library. A complete disappearance, a loss of at least two championships representing half the baseline, or the normal large-library drop threshold holds absence-based cleanup. Visible championships continue to process. Returning championships clear the hold on a reliable scan. For intentional mass removal, review the scoped finding in `findings.json` and run `metafusion --accept-inventory-drop TOKEN`. Existing grace periods and checksum checks still apply.
+
+The extension creates a verified pre-migration SQLite snapshot on the first writable upgrade from schema 1. Read-only previews migrate only their in-memory copy.

@@ -937,3 +937,7 @@ When changing a Plex TV library or show to TMDb episode ordering, use the
 to compare the episode source with the Plex destination. The same guide covers
 poster ownership after Plex recreates an edition and interpreting Kometa language
 warnings against an existing Plex rating key.
+
+### Recovery points on schema changes
+
+Core state and Formula 1 state use SQLite online backups before upgrading a supported older schema. MetaFusion independently opens the copy, runs `quick_check`, and verifies the original schema version before publishing it beside the database. The filename records the old schema, UTC time and build commit (or `unknown` for an unidentified build). The newest two recovery points per database are retained. A backup or verification failure stops the migration. Routine starts at the current schema create no snapshot. Restore remains an explicit administrator action.

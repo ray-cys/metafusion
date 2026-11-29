@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import TypedDict
 
 from extensions.formula1.provider import _get
+from helper.provider_shape import observe
 
 PROVIDER = "formula1.com"
 FACT_CACHE_VERSION = 2
@@ -402,9 +403,26 @@ async def _load_official_facts(session, state, config, race, event_slug):
             retries=config["providers"]["retries"],
             json_response=False,
         )
-        facts = parse_official_facts(document)
+        previous = _cached_facts(state.cache_get(PROVIDER, key, allow_expired=True))
+        try:
+            facts = parse_official_facts(document)
+        except RuntimeError:
+            if previous:
+                observe(config, "Formula1.com", "circuit_facts", key, True)
+            raise
         if not _identity_matches(race, facts):
             raise RuntimeError("official event page identity did not match the scheduled venue")
+        observe(config, "Formula1.com", "circuit_facts", key, False)
+        restored = {}
+        for field in ("circuit_history", "circuit_profile", "first_grand_prix_year"):
+            value = getattr(facts, field)
+            old_value = getattr(previous, field, None)
+            if value or old_value:
+                observe(config, "Formula1.com", field, key, not value)
+            if old_value and not value:
+                restored[field] = old_value
+        if restored:
+            return replace(facts, **restored), "stale-cache"
         state.cache_put(
             PROVIDER,
             key,

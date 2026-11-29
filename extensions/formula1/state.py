@@ -6,7 +6,9 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+from helper.migration_snapshot import migration_snapshot
+
+SCHEMA_VERSION = 2
 FILE_MODE = 0o664
 
 
@@ -37,6 +39,10 @@ class Formula1State:
             self.connection.row_factory = sqlite3.Row
             self.connection.execute("PRAGMA busy_timeout = 10000")
             self.connection.execute("PRAGMA journal_mode = WAL")
+            if existed and self.connection.execute("SELECT 1 FROM sqlite_master WHERE name='schema_info'").fetchone():
+                previous = self.connection.execute("SELECT version FROM schema_info").fetchone()
+                if previous and previous[0] == 1:
+                    migration_snapshot(self.connection, self.path, 1, "SELECT version FROM schema_info")
             self._initialize()
         except Formula1StateError:
             self.connection.close()
@@ -53,6 +59,7 @@ class Formula1State:
         with self.connection:
             self.connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS inventory_acceptance(scope TEXT PRIMARY KEY, token TEXT);
                 CREATE TABLE IF NOT EXISTS schema_info (
                     version INTEGER NOT NULL
                 );
@@ -186,6 +193,8 @@ class Formula1State:
                 self.connection.execute(
                     "INSERT INTO schema_info(version) VALUES (?)", (SCHEMA_VERSION,)
                 )
+            elif int(row["version"]) == 1:
+                self.connection.execute("UPDATE schema_info SET version=?", (SCHEMA_VERSION,))
             elif int(row["version"]) != SCHEMA_VERSION:
                 raise Formula1StateError(
                     f"Unsupported Formula 1 state schema {row['version']}; expected {SCHEMA_VERSION}"

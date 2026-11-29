@@ -460,3 +460,7 @@ missing samples, generated scalar/tag comparison, missing children/YAML,
 unverifiable Plex readback, report pairing, and targeted application audits.
 The whole repository retains its honest aggregate floor rather than excluding
 uncovered production code to manufacture a global 100% result.
+
+### Historical appdata upgrade rehearsal
+
+GitHub builds the candidate Docker image on relevant pull requests and develop pushes. The offline rehearsal uses synthetic core v1.2.0 and Formula 1 v1.7.0 schema fixtures. It interrupts a migration in a child process, reopens the databases twice, runs two full jobs against an offline empty Plex library fixture, and checks the identity binding, artwork claim, cleanup history, championship binding, manual artwork and recovery points. It runs without Plex credentials or access to live appdata.

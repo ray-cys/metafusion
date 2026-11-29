@@ -16,6 +16,7 @@ from urllib.parse import quote
 from helper.asset_registry import normalize_destination
 from helper.config import CACHE_DIR
 from helper.logging import format_fields
+from helper.migration_snapshot import migration_snapshot
 from helper.report_identity import report_identity
 
 STATE_DATABASE = CACHE_DIR / "meta_db.sqlite3"
@@ -81,22 +82,7 @@ def _backup_before_schema_upgrade(connection, path, version):
     identity = (str(Path(path).absolute()), stat.st_dev, stat.st_ino, version)
     if identity in _backed_up_databases:
         return None
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-    backup_path = Path(f"{path}.pre-v{version}-{timestamp}.bak")
-    backup = sqlite3.connect(backup_path)
-    try:
-        connection.backup(backup)
-    finally:
-        backup.close()
-    os.chmod(backup_path, FILE_MODE)
-    backups = sorted(
-        Path(path).parent.glob(f"{Path(path).name}.pre-v*.bak"),
-        key=lambda candidate: candidate.stat().st_mtime,
-        reverse=True,
-    )
-    for expired in backups[2:]:
-        with suppress(OSError):
-            expired.unlink()
+    backup_path = migration_snapshot(connection, path, version, "PRAGMA user_version")
     _backed_up_databases.add(identity)
     return backup_path
 
