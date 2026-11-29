@@ -3057,7 +3057,7 @@ async def _build_tv(
     }
     artwork_season_infos = [
         season_info_by_number.get(number, {"season_number": number})
-        for number in sorted(plex_season_numbers)
+        for number in sorted(plex_season_numbers.intersection(config.get("_repair_seasons", plex_season_numbers)))
     ]
     if mapped_inventory_seasons:
         log_builder_event(
@@ -4311,6 +4311,7 @@ async def _build_tv(
         feature_flags
         and feature_flags.get("season", True)
         and not feature_flags.get("dry_run", False)
+        and "_repair_seasons" not in config
         and not {"failed", "deferred"}.intersection(
             season_poster_actions.values()
         )

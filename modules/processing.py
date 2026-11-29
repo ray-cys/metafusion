@@ -35,6 +35,7 @@ from helper.logging import (
     log_item_outcomes,
     log_processing_event,
 )
+from helper.managed_poster_repair import repair_paths
 from helper.performance import tracker_for
 from helper.plex import get_plex_metadata, plex_operation
 from helper.plex_metadata import apply_plex_metadata
@@ -505,6 +506,15 @@ async def process_item(
         effective_flags["season"] = bool(
             effective_flags.get("season", False) and "season" in work_reasons
         )
+
+        if {"repair_only_poster", "repair_only_season"} & work_reasons:
+            vacant = repair_paths(item_config, meta, work_reasons, get_asset_path)
+            if "repair_only_poster" in work_reasons:
+                effective_flags["poster"] &= "poster" in vacant
+            if "repair_only_season" in work_reasons:
+                seasons = {int(output.split()[1]) for output in vacant if output.startswith("season ")}
+                effective_flags["season"] &= bool(seasons)
+                item_config = {**item_config, "_repair_seasons": seasons}
 
     try:
         if library_type == "movie":
