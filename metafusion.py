@@ -1567,6 +1567,7 @@ async def metafusion_main(config, logger):
                         library_config["_metadata_provenance_records"] = (
                             config.setdefault("_metadata_provenance_records", [])
                         )
+                        library_config["_tmdb_gap_work"] = config.get("_tmdb_change_summary", {}).get("gap_work", {}).get(section.title, {})
                         library_config["_tmdb_refresh_ids"] = config.get(
                             "_tmdb_change_summary", {}
                         ).get("changed_ids", {})

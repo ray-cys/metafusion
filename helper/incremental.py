@@ -381,6 +381,10 @@ def image_upgrade_reasons(cached, media_type, config, feature_flags=None, now=No
         feature_flags=feature_flags,
         now=now,
     )
+    return _work_for_due_causes(causes)
+
+
+def _work_for_due_causes(causes):
     reasons = set()
     if causes & {"metadata_pending_recheck", "plex_metadata_recheck"}:
         reasons.add("metadata")
@@ -388,7 +392,7 @@ def image_upgrade_reasons(cached, media_type, config, feature_flags=None, now=No
         reasons.add("poster")
     if "background_refresh_due" in causes:
         reasons.add("background")
-    if "season_refresh_due" in causes:
+    if causes & {"season_refresh_due", "season_premiere_due"}:
         reasons.add("season")
     return reasons
 
@@ -411,6 +415,19 @@ def _canonical_confirmation_due(cached, asset_type, check_time):
         ):
             return True
     return False
+
+
+def premiere_due_seasons(cached, now):
+    """A missing season poster gets one extra check when its UTC air date arrives."""
+    dates = cached.get("season_gap_air_dates") or {}
+    if not dates:
+        return set()
+    try:
+        checked = datetime.fromisoformat(cached.get("season_last_checked") or "").astimezone(timezone.utc).date()
+    except (TypeError, ValueError):
+        return set()
+    today = now.astimezone(timezone.utc).date()
+    return {number for number, air_date in dates.items() if isinstance(air_date, str) and checked.isoformat() < air_date <= today.isoformat()}
 
 
 def due_selection_causes(cached, media_type, config, feature_flags=None, now=None):
@@ -509,6 +526,8 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
         )
     ):
         causes.add("season_refresh_due")
+    if normalized_type == "tv" and flags.get("season") and premiere_due_seasons(cached, check_time):
+        causes.add("season_premiere_due")
     return causes
 
 
@@ -879,25 +898,18 @@ def plan_items(
                     if not cached.get("plex_child_fingerprint")
                     else "tv_child_inventory_changed"
                 )
-        if selection_causes:
-            reasons = enabled_work_reasons(
-                getattr(item, "type", None), feature_flags=feature_flags
-            )
+        gap_work = (config or {}).get("_tmdb_gap_work", {}).get(rating_key)
+        refine_change = selection_causes == {"tmdb_change_detected"} and bool(gap_work)
+        media_type = getattr(item, "type", None)
+        if selection_causes and not refine_change:
+            reasons = enabled_work_reasons(media_type, feature_flags)
         else:
-            selection_causes = due_selection_causes(
-                cached,
-                getattr(item, "type", None),
-                config,
-                feature_flags=feature_flags,
-                now=now,
-            )
-            reasons = image_upgrade_reasons(
-                cached,
-                getattr(item, "type", None),
-                config,
-                feature_flags=feature_flags,
-                now=now,
-            )
+            due = due_selection_causes(cached, media_type, config, feature_flags, now)
+            reasons = _work_for_due_causes(due)
+            selection_causes.update(due)
+            if refine_change:
+                reasons.update(set(gap_work) & enabled_work_reasons(media_type, feature_flags))
+                selection_causes.add("tmdb_gap_field_change")
         if reasons:
             planned.append(
                 PlannedItem(

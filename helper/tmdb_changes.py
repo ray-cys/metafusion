@@ -12,6 +12,7 @@ from helper.state_db import (
     save_application_record,
 )
 from helper.tmdb import tmdb_api_request
+from helper.tmdb_gap_rechecks import refine_gap_work
 
 CHANGE_STATE_KEY = "tmdb_change_feed_v1"
 MAX_CHANGE_PAGES = 1000
@@ -71,7 +72,8 @@ def prepare_tmdb_change_plan(
     except StateDatabaseError:
         saved = None
     try:
-        completed = _utc((saved or {}).get("completed_at"))
+        stamp = saved.get("completed_at") if isinstance(saved, dict) else None
+        completed = _utc(stamp) if stamp else None
     except (TypeError, ValueError):
         completed = None
     if completed is None or completed > current:
@@ -180,6 +182,7 @@ async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, sessi
             rating_keys[str(library)] = selected
     return {
         "rating_keys": rating_keys,
+        "gap_work": await refine_gap_work(config, plan, inventory_by_library, rating_keys, session),
         "changed_ids": {media_type: sorted(values) for media_type, values in changed_ids.items()},
         "pages": {"movie": movie_result[1], "tv": tv_result[1]},
         "selected_items": {

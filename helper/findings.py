@@ -48,6 +48,7 @@ def _events(config, success):
             asset,
             code,
             provider_attempts=attempts,
+            **({"season_air_date": gap["season_air_date"]} if gap.get("season_air_date") else {}),
             destination=gap.get("destination"),
             conflicting_owner=gap.get("conflicting_owner"),
         )
