@@ -1,6 +1,6 @@
 # Runtime safeguards and application verification
 
-MetaFusion checks provider responses, qualifies new container builds, and verifies generated output against Plex. Automatic Kometa readback requires the shared coordinator. Installations using another Kometa scheduler can run the application audit manually.
+MetaFusion checks provider responses, qualifies new container builds, and verifies generated output against Plex. Kometa mode checks changed outputs directly in Plex on later runs. Stock Kometa can use its own scheduler.
 
 ## At a glance
 
@@ -8,7 +8,7 @@ MetaFusion checks provider responses, qualifies new container builds, and verifi
 | --- | --- | --- | --- |
 | TMDb change-aware rechecks | `TMDB_CHANGE_RECHECKS=True` | Eligible non-targeted, non-dry-run incremental jobs | Refreshed TMDb cache rows and a successful-job checkpoint in `meta_db.sqlite3` |
 | Upgrade canary | `UPGRADE_CANARY=True` | Once per published commit, Plex server, mode, and compatibility profile | Detailed qualification state in `meta_db.sqlite3`; a report only when `--upgrade-canary-report` is requested |
-| Post-Kometa application verification | `metafusion --kometa-application-audit` | After a coordinator success receipt, or manually after Kometa runs | Automatic readback updates a SQLite queue and native findings. Manual audit writes a report |
+| Post-Kometa application verification | `metafusion --kometa-application-audit` | During eligible later MetaFusion runs, or manually after Kometa runs | Automatic readback updates a SQLite queue and native findings. Manual audit writes a report |
 
 Neither automatic safeguard changes the configured metadata or artwork policy.
 They decide when an existing policy must be reevaluated and whether a newly
@@ -98,11 +98,11 @@ UPGRADE_CANARY=False
 
 ## Post-Kometa application verification
 
-The bundled coordinator writes a success receipt under the shared output lock after an unrestricted Kometa run exits successfully. On an existing installation, update the deployed copy of `tools/kometa_coordinator.py` to enable receipts. Scheduled MetaFusion runs check up to 25 changed Plex items per selected library whose output predates the start of that Kometa run. Only changed items are fetched for detailed readback. Unconfirmed output stays pending for a later successful Kometa run. Results use the normal log and native findings. A failed, interrupted or argument-filtered Kometa job cannot acknowledge new output.
+MetaFusion queues changed, verifiable metadata and downloaded or upgraded artwork by Plex server, library, item and destination. The next eligible ordinary run at least one hour later checks Plex directly. The automatic queue runs only in Kometa mode. Dry runs skip it; targeted writes may queue changes for later. Unchanged outputs make no new work. Existing queue records carry forward on upgrade.
 
-Kometa mode generates YAML and artwork; Kometa later applies them to Plex.
-MetaFusion cannot verify that final state during generation because Kometa may
-run on a different schedule. After Kometa completes, run:
+The budget is shared across all libraries: at most four output probes and a five-second observation window per job. A probe checks one item's metadata at one show, season or episode level, or one artwork destination. Metadata readback reuses the YAML already loaded for reconciliation. Artwork readback checks ownership and compares the selected Plex image with the local file. The queue is saved in MetaFusion's SQLite state. With no due work there are zero readback requests to Plex. Large backlogs drain over multiple runs.
+
+A match confirms the output in Plex. A mismatch or unavailable response remains pending with 2, 4, 8, 16, then 24 hours between attempts. A pending result does not establish whether Kometa ran. Run an immediate, broader read-only audit when needed:
 
 ```bash
 metafusion --kometa-application-audit
@@ -158,7 +158,7 @@ behavior.
 ## Native Kometa metadata reconciliation (develop)
 
 Develop builds advertise `kometa_metadata_reconciliation: 1`,
-`kometa_output_lock: 1` and `kometa_artwork_max_bytes: 10000000` in the runtime
+`kometa_direct_readback: 1` and `kometa_artwork_max_bytes: 10000000` in the runtime
 status `capabilities`. The existing `develop` version plus full source commit
 continues to identify builds; this change does not create a stable release tag.
 
@@ -193,50 +193,11 @@ old/new byte sizes and dimensions. Download-size limits remain independent.
 Formula 1 renderer revisions are advanced so managed renders can refresh through
 normal ownership policy; manual artwork is not forcibly rewritten.
 
-## Optional consumer coordination: explicit authorization required
+## Standalone operation with stock Kometa
 
-The Hubble installation keeps stock Kometa's original image, entrypoint and
-internal scheduler. Third-party container startup changes are outside its
-ownership boundary. `kometa_output_lock: 1` advertises a MetaFusion writer lock;
-it does not establish that an unmodified consumer participates. Preflight v2.1
-uses native activity observations and this writer lock, with schedule-based
-coordination rather than guaranteed consumer mutual exclusion.
+MetaFusion serializes its own jobs with a private lock in its configuration directory. Kometa keeps its normal entrypoint and scheduler. MetaFusion neither participates in a consumer lock nor launches Kometa. Atomic output writes keep individual files readable during replacement. Separate schedules are useful if a Kometa run should see the entire generation together.
 
-The launcher below is an optional tool, not installed or invoked automatically.
-It requires separate explicit permission to change the consumer's startup.
-If authorized, both applications must use the same physical Kometa-root bind
-mount. MetaFusion holds `.metafusion/output.lock` during real Kometa-mode jobs.
-MetaFusion creates new lock files with mode `0664`. On reuse it preserves the
-owner, group and permissions. A shared lock can belong to a different user
-if the MetaFusion container user has read/write access. If a scheduled run
-cannot open or write the lock, the job fails before processing and the scheduler
-remains available for the next slot. Check the path and bind-mount permissions
-in the lock error. Keep the lock file in place while either process is running.
-
-For an explicitly opted-in consumer,
-run `tools/kometa_coordinator.py` using Kometa's Python runtime **instead of** its
-internal scheduler. It runs one `kometa.py --run` child at each local four-hour
-boundary, waits up to two hours for the shared lock, forwards termination signals,
-and stays resident between runs. A second scheduler is refused. MetaFusion also
-waits up to two hours for the consumer; no YAML/artwork writes start before its
-lock is acquired. Read-only and Plex-mode jobs do not require this output lock.
-
-Example container entrypoint/command (adapt paths to the Kometa image):
-
-```text
-entrypoint: /tini
-command: -s -- /.venv/bin/python3 /config/.metafusion/kometa_coordinator.py --python /.venv/bin/python3 --script /kometa.py
-```
-
-The `--` separator after `-s` is required: it prevents Tini from parsing the
-launcher's `--python`/`--script` arguments as its own options.
-
-Copy the launcher from this repository to that mounted path. Preserve `TZ` and
-all existing container mounts/environment. This replaces the native scheduler;
-do not also invoke scheduled `--run` commands elsewhere. The host's preflight v2.1 requires native MetaFusion capabilities and its writer
-lock before editing personal overlay/collection templates. It observes stock
-Kometa's run logs without installing a consumer launcher and does not rewrite
-generated metadata. Unraid backup/maintenance locks remain a host responsibility.
+If you previously configured the retired coordinator as Kometa's startup command, restore the stock entrypoint, command and desired Kometa schedule before removing your copied launcher. Existing coordinator files are ignored. Keep the native metadata reconciliation catalogue. External scripts that require the old output-lock capability need to update their coordination assumptions.
 
 When the RAM-backed heartbeat is absent after container recreation, runtime
 status recovers completed outcomes from the existing SQLite job history. Latest
@@ -250,4 +211,4 @@ Each successful, untargeted, writable full scan records the Plex rating keys and
 
 Run `metafusion --library-audit` to see the missing titles and their Plex IDs. If the removal was intentional, run `metafusion --accept-inventory-drop TOKEN` with the token from that audit. This starts a full run and accepts only that exact change in that library. Normal cleanup ownership and grace rules still apply.
 
-During a wait for the shared Kometa output lock, runtime status shows `waiting_for_kometa_output_lock`. A Docker stop interrupts the wait, releases the local job lock and records an interrupted run before processing.
+MetaFusion does not wait for a shared Kometa output lock during startup or shutdown.

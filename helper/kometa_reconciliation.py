@@ -189,6 +189,8 @@ def reconcile_kometa_metadata(config, inventories, *, complete):
                 backup_count=max(1, output.get("backup_count", 3)),
                 expected_snapshot=snapshot,
             )
+        if "_readback_documents" in config:
+            config["_readback_documents"][kind] = active
         state["deferred"][kind] = compact
         persist_state()
     result["status"] = "ok"

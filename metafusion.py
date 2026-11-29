@@ -82,9 +82,7 @@ from helper.inventory_guard import evaluate_inventories, inspect_inventory
 from helper.item_explanation import run_item_explanation
 from helper.kometa_application_verification import (
     run_kometa_application_audit,
-    verify_kometa_application,
 )
-from helper.kometa_coordination import LockWaitInterrupted, acquire_kometa_output_lock
 from helper.kometa_reconciliation import reconcile_kometa_metadata
 from helper.logging import (
     begin_run_file_logging,
@@ -1848,6 +1846,7 @@ async def metafusion_main(config, logger):
                     scope.get("last_full") or "none", deadline or "next eligible run", next_slot or "manual",
                     authority if eligible else "held" if name in held else cleanup_skip_reason or "ineligible"))
             config["_cleanup_result"] = cleanup_result
+            config["_readback_documents"] = {}
             reconciliation = reconcile_kometa_metadata(
                 config,
                 [{**record, "library_name": name, "scope": reconciliation_scopes.get(name)} for name, records in section_inventory_records.items() for record in records],
@@ -1856,7 +1855,8 @@ async def metafusion_main(config, logger):
             logger.info("[Kometa] Metadata reconciliation | %s", reconciliation)
 
             publish_shapes(config)
-            await verify_changed(config, successful_sections, section_inventory_records, session, verify_kometa_application, logger)
+            await verify_changed(config, successful_sections, section_inventory_records, session, logger)
+            config.pop("_readback_documents", None)
             elapsed_time = (datetime.now().astimezone() - start_time).total_seconds()
             log_final_summary(
                 logger,
@@ -1906,32 +1906,15 @@ def request_shutdown(_signum=None, _frame=None):
         ).start()
 
 
-def _record_lock_wait(logger, runtime_status):
-    logger.info("[Scheduler] Waiting for Kometa output lock")
-    if runtime_status:
-        runtime_status.waiting_for_kometa()
-
-
 def run_metafusion_job(config, logger, runtime_status=None):
     configure_reporting(config)
     global _active_loop, _active_task
     job_lock = None
-    output_lock = None
     run_log_handler = None
     if not config.get("settings", {}).get("dry_run", False):
         job_lock = JobRunLock(Path(BASE_CONFIG_DIR) / ".metafusion-run.lock")
         try:
             job_lock.acquire()
-            output_lock = acquire_kometa_output_lock(
-                config, wait_seconds=7200, shutdown=shutdown_requested,
-                on_wait=lambda: _record_lock_wait(logger, runtime_status),
-            )
-        except LockWaitInterrupted as error:
-            job_lock.release()
-            logger.info("[Scheduler] Interrupted before processing | %s", error)
-            if runtime_status:
-                runtime_status.run_finished(False, error=error, interrupted=True)
-            return False
         except (JobAlreadyRunningError, OSError) as error:
             job_lock.release()
             if isinstance(error, JobAlreadyRunningError):
@@ -1960,8 +1943,6 @@ def run_metafusion_job(config, logger, runtime_status=None):
         try:
             finish_run_file_logging(config, logger, run_log_handler)
         finally:
-            if output_lock is not None:
-                output_lock.release()
             if job_lock is not None:
                 job_lock.release()
         raise
@@ -2267,8 +2248,6 @@ def run_metafusion_job(config, logger, runtime_status=None):
             try:
                 finish_run_file_logging(config, logger, run_log_handler)
             finally:
-                if output_lock is not None:
-                    output_lock.release()
                 if job_lock is not None:
                     job_lock.release()
     return success

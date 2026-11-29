@@ -47,10 +47,7 @@ after MetaFusion. MetaFusion validates its generated YAML against the supported
 it does not start Kometa. `PLEX_METADATA_UPDATES=True` is invalid in Kometa
 mode.
 
-After Kometa runs, `metafusion --kometa-application-audit` can compare
-the generated fields and managed artwork with live Plex. This is a read-only
-application audit, not a Kometa launcher or Plex refresh. See
-[runtime safeguards](runtime-safeguards.md#post-kometa-application-verification).
+MetaFusion automatically checks changed Kometa outputs against Plex on later runs. This uses your existing Plex connection and stock Kometa scheduler. For an immediate or broader check, run `metafusion --kometa-application-audit`. See [readback timing and limits](runtime-safeguards.md#post-kometa-application-verification).
 
 ## Plex mode
 

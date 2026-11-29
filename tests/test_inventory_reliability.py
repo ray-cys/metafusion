@@ -1,7 +1,5 @@
 import asyncio
-import json
 import logging
-import threading
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock
 
@@ -10,7 +8,6 @@ import pytest
 import metafusion
 from helper import episode_order_audit, inventory_guard
 from helper.diagnostics import write_library_asset_audit_report
-from helper.runtime import JobRunLock, RuntimeStatus
 
 LOG = logging.getLogger("guard")
 
@@ -54,38 +51,6 @@ def test_inventory_guard_baseline_restart_review_and_exact_ack(tmp_path, monkeyp
         [{"library": "Movies", "inventory_guard": preview}], [], mode="kometa", base_dir=tmp_path
     )
     assert token in audit.read_text() and "Film 24 (Plex 24)" in audit.read_text()
-
-
-def test_stop_during_real_output_lock_wait(tmp_path, monkeypatch):
-    status = RuntimeStatus(tmp_path / "status.json", state_database=tmp_path / "meta_db")
-    config = {"settings": {"path": str(tmp_path)}}
-    event = threading.Event()
-    monkeypatch.setattr(metafusion, "BASE_CONFIG_DIR", tmp_path)
-    monkeypatch.setattr(metafusion, "shutdown_requested", event)
-    consumer = JobRunLock(tmp_path / ".metafusion/output.lock").acquire()
-    waiting = threading.Event()
-    original = status.waiting_for_kometa
-
-    def notify():
-        original()
-        waiting.set()
-
-    monkeypatch.setattr(status, "waiting_for_kometa", notify)
-    outcomes = []
-    thread = threading.Thread(
-        target=lambda: outcomes.append(metafusion.run_metafusion_job(config, LOG, status))
-    )
-    try:
-        thread.start()
-        assert waiting.wait(5)
-        assert json.loads(status.path.read_text())["state"] == "waiting_for_kometa_output_lock"
-    finally:
-        event.set()
-        thread.join(3)
-        consumer.release()
-    assert outcomes == [False]
-    assert json.loads(status.path.read_text())["last_run_status"] == "interrupted"
-    JobRunLock(tmp_path / ".metafusion-run.lock").acquire().release()
 
 
 def test_ack_cli():
