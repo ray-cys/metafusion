@@ -6,7 +6,6 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 
-from helper.application_followup import verification_inventory
 from helper.config import BASE_CONFIG_DIR
 from helper.io import sha256_file
 from helper.plex import get_plex_metadata, load_plex_library_inventory
@@ -64,7 +63,7 @@ async def verify_plex_artwork(sections, config, rating_keys, session):
     records = []
     found = set()
     for section in sections:
-        inventory = await verification_inventory(section, config, load_plex_library_inventory)
+        inventory = await load_plex_library_inventory(section, config.get("runtime", {}))
         server = getattr(section, "_server", None)
         server_id = getattr(server, "machineIdentifier", None) or "unknown"
         library_uuid = getattr(section, "uuid", None) or getattr(section, "key", None) or section.title

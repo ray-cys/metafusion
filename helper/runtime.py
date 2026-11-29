@@ -312,7 +312,7 @@ class RuntimeStatus:
             last_error=None,
             version=self._build["version"],
             commit=self._build["commit"],
-            capabilities={"kometa_metadata_reconciliation": 1, "kometa_artwork_max_bytes": 10_000_000, "kometa_output_lock": 1},
+            capabilities={"kometa_metadata_reconciliation": 1, "kometa_artwork_max_bytes": 10_000_000, "kometa_direct_readback": 1},
         )
         self._thread = threading.Thread(
             target=self._heartbeat_loop,
@@ -337,9 +337,6 @@ class RuntimeStatus:
 
     def idle(self):
         self._update(state="idle")
-
-    def waiting_for_kometa(self):
-        self._update(state="waiting_for_kometa_output_lock", last_run_started=utc_now())
 
     def run_started(self):
         self._update(state="running", last_run_started=utc_now(), last_error=None)

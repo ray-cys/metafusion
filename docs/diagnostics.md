@@ -428,6 +428,8 @@ establish removal.
 
 The export uses provider attempts, recorded field decisions, retry state, episode mapping,
 inventory holds, protected cleanup outputs, Formula 1 championship cleanup and verification evidence when available.
+Automatic Kometa checks contribute `kometa_readback` findings when changed output is still awaiting application. A later matching Plex observation resolves the finding. The [runtime safeguards guide](runtime-safeguards.md#post-kometa-application-verification) explains the timing.
+
 For an explicit Plex artwork or post-Kometa verification to contribute readback findings,
 generate its JSON companion with `REPORT_FORMAT=json` or `both`. A subsequent processing
 run imports the retained report. Text-only audits remain readable separately.
