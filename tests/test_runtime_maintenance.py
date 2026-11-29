@@ -92,7 +92,7 @@ def test_major_only_fix_produces_actionable_summary_without_partial_repairs(
 def test_daily_repair_requires_complete_qualification_before_protected_merge():
     root = Path(__file__).resolve().parents[1]
     text = (root / ".github/workflows/dependency-maintenance.yml").read_text()
-    assert "branch: [main, develop]" in text and 'cron: "17 16 * * *"' in text
+    assert "BASE_BRANCH: develop" in text and "matrix.branch" not in text and 'cron: "17 16 * * *"' in text
     assert text.index("gh run watch") < text.index("gh pr merge")
     assert "--exit-status" in text and "--match-head-commit" in text
     assert "--admin" not in text and "gh pr review" not in text
@@ -100,7 +100,7 @@ def test_daily_repair_requires_complete_qualification_before_protected_merge():
     assert "--force-with-lease" in text
     assert "refs/tags" not in text
     assert '--github-summary "${GITHUB_STEP_SUMMARY}"' in text
-    assert 'name: maintenance-${{ matrix.branch }}-audit' in text
+    assert 'name: maintenance-develop-audit' in text
     assert "if: always()" in text
 
 
@@ -113,3 +113,99 @@ def test_supported_python_floor_is_consistent_across_tools_and_qualification():
         assert 'python-version: ["3.11", "3.13"]' in (
             root / ".github/workflows" / workflow
         ).read_text()
+
+
+def test_only_mature_stable_same_minor_patches_are_selected(monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    old = {"upload_time_iso_8601": "2026-11-01T00:00:00Z", "yanked": False}
+    recent = {**old, "upload_time_iso_8601": "2026-11-28T00:00:00Z"}
+    releases = {"1.2.0": [old], "1.2.1": [old], "1.2.2": [old, recent],
+                "1.2.3": [{**old, "yanked": True}], "2.0.0": [old], "1.3.0": [old],
+                "1.2.4rc1": [old], "1.2.5": []}
+    monkeypatch.setattr(maintenance.requests, "get", lambda url, timeout: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"releases": releases}))
+    now = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    assert maintenance.routine_patch("somepkg==1.2.0\n", now) == {"somepkg": "1.2.1"}
+    assert maintenance.routine_patch("somepkg==1.2.1\n", now) == {}
+
+
+@pytest.mark.parametrize("result", ["patch", "unrelated", "incompatible"])
+def test_automatic_patch_rebuilds_both_locks_or_defers(tmp_path, monkeypatch, result):
+    import subprocess
+
+    monkeypatch.chdir(tmp_path)
+    for path in ("requirements.in", "requirements.txt", "requirements-dev.txt"):
+        Path(path).write_text("pillow==13.0.0\n")
+    digest = "sha256:" + "a" * 64
+    Path("Dockerfile").write_text(f"FROM python:3.13-slim-bookworm@{digest}\n")
+    Path("audit.json").write_text('{"dependencies":[]}')
+    monkeypatch.setattr(maintenance, "routine_patch", lambda *a: {"pillow":"13.0.1"})
+    calls = []
+    def compile_lock(args, **kwargs):
+        calls.append(args)
+        if result == "incompatible":
+            raise subprocess.CalledProcessError(1, args, stderr="No solution found")
+        Path(args[-1]).write_text("pillow==13.0.1\n" + ("extra==2.0.0\n" if result == "unrelated" else ""))
+    monkeypatch.setattr(maintenance.subprocess, "run", compile_lock)
+    assert maintenance.main(["--routine-patches", "--audit", "audit.json", "--base-image-digest", digest,
+                             "--github-summary", "summary.md"]) == 0
+    expected = "13.0.1" if result == "patch" else "13.0.0"
+    for path in ("requirements.in", "requirements.txt", "requirements-dev.txt"):
+        assert Path(path).read_text() == f"pillow=={expected}\n"
+    if result == "patch":
+        assert len(calls) == 2 and "-c" in calls[1]
+    else:
+        assert "compatibility PR" in Path("summary.md").read_text()
+
+
+def test_dependency_automation_only_targets_develop():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    config = yaml.safe_load((root / ".github/dependabot.yml").read_text())
+    assert all(update.get("target-branch") == "develop" for update in config["updates"])
+    workflow = yaml.safe_load((root / ".github/workflows/dependency-maintenance.yml").read_text())
+    steps = workflow["jobs"]["repair"]["steps"]
+    assert steps[0]["with"]["ref"] == "develop"
+    assert {step["env"]["BASE_BRANCH"] for step in steps if "BASE_BRANCH" in step.get("env", {})} == {"develop"}
+
+
+@pytest.mark.parametrize(("case", "accepted"), [
+    ("policy", True), ("action", False), ("fork", False), ("stale", False),
+    ("missing-soak", False), ("failed-build", False), ("qualified", True),
+])
+def test_production_promotion_checks_the_exact_tested_commit(case, accepted):
+    import os
+    import subprocess
+
+    import yaml
+
+    workflow = yaml.safe_load(Path(".github/workflows/docker-latest.yml").read_text())
+    step = next(step for step in workflow["jobs"]["test"]["steps"]
+                if step["name"].startswith("Require tested major"))
+    repo = "ray-cys/metafusion"
+    sha = "a" * 40
+    pr = {
+        "head": {"repo": {"full_name": "fork" if case == "fork" else repo},
+                 "ref": "develop", "sha": "old" if case == "stale" else sha},
+        "base": {"ref": "main"}, "author_association": "OWNER",
+        "body": "" if case in ("action", "missing-soak") else f"Major release soak-tested: {sha}\r\n",
+    }
+    run = {"head_repository": {"full_name": repo}, "head_sha": sha, "head_branch": "develop",
+           "event": "push", "conclusion": "success"}
+    simulate = """
+    git() {
+        if [[ "$2" == "--quiet" ]]; then [[ "$CASE" == policy || "$CASE" == action ]]; return; fi
+        if [[ "$CASE" == action ]]; then echo '+        uses: actions/checkout@new'; fi
+    }
+    gh() {
+        if [[ "$2" == */pulls/* ]]; then printf '%s' "$PR_DATA"; else printf '%s' "$RUN_DATA"; fi
+    }
+    """
+    result = subprocess.run(["bash", "-c", simulate + step["run"]], capture_output=True, env={
+        **os.environ, "PR_NUMBER": "1", "HEAD_SHA": sha, "GITHUB_REPOSITORY": repo,
+        "CASE": case, "PR_DATA": json.dumps(pr),
+        "RUN_DATA": json.dumps({"workflow_runs": [] if case == "failed-build" else [run]}),
+    })
+    assert (result.returncode == 0) == accepted, result.stderr
