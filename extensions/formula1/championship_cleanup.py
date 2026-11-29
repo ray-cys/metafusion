@@ -1,10 +1,12 @@
 """Retire only verified, extension-owned outputs of a missing championship."""
 
+import hashlib
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from extensions.formula1.state import utc_now
+from helper.inventory_guard import suspicious_loss
 from helper.io import sha256_file
 
 
@@ -107,6 +109,27 @@ def _retire(state, config, row, issues):
             (f"show:{year}", "automatic", json.dumps(details), utc_now().isoformat()),
         )
     return sum(value == "removed" for value in outcomes.values())
+
+
+def subset_hold(state, scope, years, keys, execution, findings, *, writable):
+    rows = list(state.connection.execute(
+        "SELECT year,rating_key FROM championship_outputs WHERE scope=? ORDER BY year", (scope,)))
+    absent = [(year, key) for year, key in rows if year not in years and key not in keys]
+    suspicious = None not in years and suspicious_loss(len(rows), len(absent))
+    subject = {"component": "formula1", "library_uuid": scope, "title": "Championship inventory"}
+    token = hashlib.sha256(json.dumps([scope, list(map(tuple, rows)), absent]).encode()).hexdigest()[:24]
+    stored = state.connection.execute("SELECT token FROM inventory_acceptance WHERE scope=?", (scope,)).fetchone()
+    accepted = suspicious and writable and execution.get("full_scan") and execution.get("accept_inventory_drop") == token
+    if accepted:
+        with state.connection as db:
+            db.execute("INSERT OR REPLACE INTO inventory_acceptance VALUES (?,?)", (scope, token))
+    elif stored and stored[0] != token and writable:
+        with state.connection as db:
+            db.execute("DELETE FROM inventory_acceptance WHERE scope=?", (scope,))
+    held = bool(suspicious and not (accepted or (stored and stored[0] == token)))
+    findings.append((subject, "inventory", "championship_drop", not held,
+                     {"missing": len(absent), "token": token}))
+    return held, bool(accepted)
 
 
 def reconcile_championships(

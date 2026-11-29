@@ -18,6 +18,7 @@ import aiohttp
 import schedule
 
 from extensions.formula1 import partition_formula1_sections, run_formula1_extension
+from helper.application_followup import verify_changed
 from helper.asset_registry import AssetDestinationRegistry
 from helper.build_info import build_info
 from helper.cache import begin_cache_session, flush_cache, load_cache
@@ -79,7 +80,10 @@ from helper.incremental import (
 )
 from helper.inventory_guard import evaluate_inventories, inspect_inventory
 from helper.item_explanation import run_item_explanation
-from helper.kometa_application_verification import run_kometa_application_audit
+from helper.kometa_application_verification import (
+    run_kometa_application_audit,
+    verify_kometa_application,
+)
 from helper.kometa_coordination import LockWaitInterrupted, acquire_kometa_output_lock
 from helper.kometa_reconciliation import reconcile_kometa_metadata
 from helper.logging import (
@@ -133,6 +137,7 @@ from helper.plex_metadata import (
 from helper.plex_paths import advise_path_mappings
 from helper.provider_credentials import fanart_project_api_key
 from helper.provider_replay import write_sanitized_replay_capture
+from helper.provider_shape import publish_shapes
 from helper.quarantine import (
     QuarantineError,
     purge_expired_quarantine,
@@ -1463,6 +1468,7 @@ async def metafusion_main(config, logger):
                     maintenance_failures = list(failures)
                     for section in sections:
                         library_config = config_for_library(config, section.title)
+                        library_config["_provider_shapes"] = config.setdefault("_provider_shapes", {})
                         library_config["_kometa_reconciliation_library"] = section.title
                         library_config["_kometa_reconciliation_scope"] = reconciliation_scopes.get(section.title)
                         library_config["_kometa_generated_definitions"] = config.setdefault("_kometa_generated_definitions", {})
@@ -1556,6 +1562,7 @@ async def metafusion_main(config, logger):
                             execution.get("tmdb_ids"),
                         )
                         library_config = config_for_library(config, section.title)
+                        library_config["_provider_shapes"] = config.setdefault("_provider_shapes", {})
                         library_config["_kometa_reconciliation_library"] = section.title
                         library_config["_kometa_reconciliation_scope"] = reconciliation_scopes.get(section.title)
                         library_config["_kometa_generated_definitions"] = config.setdefault("_kometa_generated_definitions", {})
@@ -1848,6 +1855,8 @@ async def metafusion_main(config, logger):
             )
             logger.info("[Kometa] Metadata reconciliation | %s", reconciliation)
 
+            publish_shapes(config)
+            await verify_changed(config, successful_sections, section_inventory_records, session, verify_kometa_application, logger)
             elapsed_time = (datetime.now().astimezone() - start_time).total_seconds()
             log_final_summary(
                 logger,
@@ -1964,9 +1973,11 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_findings_started"] = datetime.now(timezone.utc).isoformat()
     config["_findings_scopes"] = {}
     config["_findings_inventory"] = {}
+    config["_formula1_drop_accepted"] = False
     config["_findings_guard"] = {}
     config["_findings_job_error"] = {}
     config["_native_observations"] = []
+    config["_provider_shapes"] = {}
     config["_job_library_results"] = {}
     config["_artwork_gaps"] = []
     config["_artwork_evaluations"] = []

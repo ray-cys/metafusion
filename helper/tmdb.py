@@ -12,6 +12,7 @@ from helper.concurrency import CircuitOpenError, runtime_slot
 from helper.config import CACHE_DIR
 from helper.logging import log_tmdb_event, redact_secrets
 from helper.performance import tracker_for
+from helper.provider_shape import protect_tmdb
 from helper.tmdb_cache import tmdb_response_cache
 
 _tmdb_limiter = None
@@ -267,7 +268,10 @@ async def tmdb_api_request(
                                 data = await _read_limited(response, max_response_bytes)
                             else:
                                 data = await response.json()
-                            if cache:
+                            keep = True
+                            if cache and not raw and "_provider_shapes" in config:
+                                data, keep = protect_tmdb(config, endpoint_or_url, data, tmdb_response_cache.get(cache_hash))
+                            if cache and keep:
                                 tmdb_response_cache[cache_hash] = data
                             log_tmdb_event("tmdb_success", url=logged_url, attempt=attempt)
                             return data

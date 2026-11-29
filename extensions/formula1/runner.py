@@ -16,6 +16,7 @@ from extensions.formula1.championship_cleanup import (
     reconcile_championships,
     remember_championship,
     section_identity,
+    subset_hold,
 )
 from extensions.formula1.config import formula1_requested, load_formula1_config
 from extensions.formula1.facts import enrich_race_facts
@@ -304,6 +305,7 @@ async def run_formula1_extension(
         return None
     dry_run = bool(core_config.get("settings", {}).get("dry_run", False))
     config = load_formula1_config(core_config, base_config_dir, dry_run=dry_run)
+    config["_provider_shapes"] = core_config.setdefault("_provider_shapes", {})
     config["_native_observations"] = core_config.setdefault("_native_observations", [])
     run_id = run_identifier()
     detail_logger, log_path = create_formula1_logger(config, run_id)
@@ -392,6 +394,14 @@ async def run_formula1_extension(
         existing_keys = set(state.bindings())
         scope = section_identity(sections)
         ordinary_scan = not (core_config.get("_execution", {}).get("targeted") or config["upgrade_scope"])
+        if ordinary_scan and scope and not core_config.get("_formula1_route", {}).get("rebind"):
+            held, accepted = subset_hold(state, scope, years_present, rating_keys_present,
+                                         core_config.get("_execution", {}), config["_native_observations"],
+                                         writable=not dry_run)
+            core_config["_formula1_drop_accepted"] = accepted
+            if held:
+                detail_logger.warning("[Cleanup] Championship inventory drop held. Review the token in findings.json.")
+                ordinary_scan = False
         # A year that vanished entirely is handled as one unit. Do not remove
         # children while its YAML is awaiting confirmation or ownership proof.
         planned_years = {show.year for show in shows}

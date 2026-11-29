@@ -89,12 +89,21 @@ def run_once(args):
         if STOP:
             return 143
         write_status(root, state="running")
+        started_ns = time.time_ns()
         CHILD = subprocess.Popen([args.python, args.script, "--run", *args.kometa_args])
         while CHILD.poll() is None:
             write_status(root, state="running")
             time.sleep(1)
         rc = CHILD.returncode
         CHILD = None
+        if rc == 0 and not STOP and not args.kometa_args:
+            receipt = directory / "kometa-success.json"
+            temporary = receipt.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"schema": 1, "started_ns": started_ns}))
+            os.chmod(temporary, 0o664)
+            if os.geteuid() == 0:
+                os.chown(temporary, parent.st_uid, parent.st_gid)
+            os.replace(temporary, receipt)
         write_status(root, state="idle", last_exit=rc)
         return rc
 

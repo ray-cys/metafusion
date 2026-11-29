@@ -1,10 +1,6 @@
 # Runtime safeguards and application verification
 
-MetaFusion uses three independent safeguards to catch upstream changes, qualify
-new container builds, and confirm that Kometa applied generated output. The
-first two run automatically. The post-Kometa audit is an explicit read-only
-command because MetaFusion does not start Kometa and cannot know when a
-separately scheduled Kometa job has finished.
+MetaFusion checks provider responses, qualifies new container builds, and verifies generated output against Plex. Automatic Kometa readback requires the shared coordinator. Installations using another Kometa scheduler can run the application audit manually.
 
 ## At a glance
 
@@ -12,7 +8,7 @@ separately scheduled Kometa job has finished.
 | --- | --- | --- | --- |
 | TMDb change-aware rechecks | `TMDB_CHANGE_RECHECKS=True` | Eligible non-targeted, non-dry-run incremental jobs | Refreshed TMDb cache rows and a successful-job checkpoint in `meta_db.sqlite3` |
 | Upgrade canary | `UPGRADE_CANARY=True` | Once per published commit, Plex server, mode, and compatibility profile | Detailed qualification state in `meta_db.sqlite3`; a report only when `--upgrade-canary-report` is requested |
-| Post-Kometa application verification | `metafusion --kometa-application-audit` | Manually, after Kometa processes MetaFusion output | A text/JSON report only |
+| Post-Kometa application verification | `metafusion --kometa-application-audit` | After a coordinator success receipt, or manually after Kometa runs | Automatic readback updates a SQLite queue and native findings. Manual audit writes a report |
 
 Neither automatic safeguard changes the configured metadata or artwork policy.
 They decide when an existing policy must be reevaluated and whether a newly
@@ -56,6 +52,12 @@ only when TMDb-side changes should wait for the next normal full scan:
 TMDB_CHANGE_RECHECKS=False
 ```
 
+## Incomplete provider responses
+
+During scheduled processing MetaFusion examines fresh TMDb movie, show and season responses. A missing expected field or a sharply reduced season or episode list can indicate a provider issue. When a matching cached response is available, MetaFusion retains the affected field and uses the healthy fields from the fresh response. It leaves the incomplete response out of the cache. A first lookup without a usable prior response cannot reconstruct missing values. An empty optional overview is valid.
+
+Three distinct affected resources for the same provider and field in one job open one finding. Three healthy resources without an affected sample in a later job resolve it. Repeat requests for one title count once. Formula 1 uses the same findings mechanism for official circuit facts and previously available history or profile text. These checks reuse normal provider traffic.
+
 ## One-time upgrade canary
 
 `UPGRADE_CANARY=True` protects the first real job after a published image
@@ -95,6 +97,8 @@ UPGRADE_CANARY=False
 ```
 
 ## Post-Kometa application verification
+
+The bundled coordinator writes a success receipt under the shared output lock after an unrestricted Kometa run exits successfully. On an existing installation, update the deployed copy of `tools/kometa_coordinator.py` to enable receipts. Scheduled MetaFusion runs check up to 25 changed Plex items per selected library whose output predates the start of that Kometa run. Only changed items are fetched for detailed readback. Unconfirmed output stays pending for a later successful Kometa run. Results use the normal log and native findings. A failed, interrupted or argument-filtered Kometa job cannot acknowledge new output.
 
 Kometa mode generates YAML and artwork; Kometa later applies them to Plex.
 MetaFusion cannot verify that final state during generation because Kometa may
@@ -242,7 +246,7 @@ Unavailable history falls back to unknown outcomes without preventing startup.
 
 ### Large inventory drops and Docker stops
 
-Each successful, untargeted, writable full scan records the Plex rating keys and titles for each library in SQLite. If at least 20 previously present titles disappear and they represent at least 25% of that baseline, MetaFusion holds absence-based cleanup and Kometa deferrals for that library. Newly added titles cannot offset disappearances. Visible items still process normally. Automatic expiry of shared quarantine files pauses while any library is held. The first full scan establishes the baseline. Verified incremental observations add newly visible keys to that baseline, so a later mass disappearance also protects titles added between full scans. Only a verified full scan can retire absent keys. Restoring the library automatically clears the hold on the next verified scan.
+Each successful, untargeted, writable full scan records the Plex rating keys and titles for each library in SQLite. If the inventory becomes empty, at least two titles disappear and represent half the baseline, or at least 20 titles disappear and represent a quarter of the baseline, MetaFusion holds absence-based cleanup and Kometa deferrals for that library. Newly added titles cannot offset disappearances. Visible items still process normally. Automatic expiry of shared quarantine files pauses while any library is held. The first full scan establishes the baseline. Verified incremental observations add newly visible keys to that baseline, so a later mass disappearance also protects titles added between full scans. Only a verified full scan can retire absent keys. Restoring the library automatically clears the hold on the next verified scan.
 
 Run `metafusion --library-audit` to see the missing titles and their Plex IDs. If the removal was intentional, run `metafusion --accept-inventory-drop TOKEN` with the token from that audit. This starts a full run and accepts only that exact change in that library. Normal cleanup ownership and grace rules still apply.
 

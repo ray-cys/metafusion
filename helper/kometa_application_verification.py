@@ -10,6 +10,7 @@ from pathlib import Path
 
 import yaml
 
+from helper.application_followup import verification_inventory
 from helper.config import BASE_CONFIG_DIR, report_retention
 from helper.identity import metadata_key_for_meta
 from helper.plex import get_plex_metadata, load_plex_library_inventory
@@ -198,8 +199,8 @@ async def verify_kometa_application(sections, config, rating_keys, session):
     edition_counts = Counter()
     lightweight = {}
     for section in sections:
-        records = await load_plex_library_inventory(
-            section, config.get("runtime", {}), records_only=True
+        records = await verification_inventory(
+            section, config, load_plex_library_inventory, records_only=True
         )
         lightweight[section.title] = records
         for record in records:
@@ -220,7 +221,7 @@ async def verify_kometa_application(sections, config, rating_keys, session):
         }
         if requested and not requested.intersection(available):
             continue
-        inventory = await load_plex_library_inventory(section, config.get("runtime", {}))
+        inventory = await verification_inventory(section, config, load_plex_library_inventory)
         for item in inventory:
             rating_key = str(getattr(item, "ratingKey", ""))
             if requested and rating_key not in requested:
