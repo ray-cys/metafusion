@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import date, datetime, timezone
 from functools import partial
 from typing import Any
 from urllib.parse import urljoin
@@ -23,7 +24,7 @@ from helper.identity import (
     metadata_key_for_meta,
     plex_identity_fingerprint,
 )
-from helper.incremental import same_source_verification_due
+from helper.incremental import premiere_due_seasons, same_source_verification_due
 from helper.io import atomic_replace_file, sha256_file
 from helper.kometa_reconciliation import record_generated_definition
 from helper.logging import format_fields, log_asset_status, log_builder_event
@@ -671,6 +672,7 @@ def _record_artwork_gap(
     attempts=None,
     destination=None,
     conflicting_owner=None,
+    season_air_date=None,
 ):
     gaps = config.get("_artwork_gaps")
     if gaps is None:
@@ -697,6 +699,7 @@ def _record_artwork_gap(
             "year": identity.get("year") if isinstance(identity, dict) else None,
             "asset_type": asset_type,
             "detail": detail,
+            **({"season_air_date": season_air_date} if season_air_date else {}),
             **({"conflicting_owner": conflicting_owner} if conflicting_owner else {}),
             **({"provider_attempts": attempts} if attempts is not None else {}),
             **({"destination": str(destination)} if destination else {}),
@@ -3029,6 +3032,9 @@ async def _build_tv(
             int(source.get("season_number", season_number)),
         )
 
+    premiere_due = premiere_due_seasons(load_cache().get(cache_key, {}), datetime.now(timezone.utc))
+    gap_air_dates = {}
+
     async def get_season_details(season_number, target_season_number=None):
         source_tmdb_id, default_source_season = season_source(season_number)
         source_season_number = (
@@ -3042,6 +3048,7 @@ async def _build_tv(
         season_details = await tmdb_api_request(
             config,
             f"tv/{source_tmdb_id}/season/{source_season_number}",
+            **({"refresh_cache": True} if str(season_number) in premiere_due else {}),
             params={
                 "append_to_response": "credits,images",
                 "include_image_language": artwork_language_codes(config),
@@ -3977,6 +3984,12 @@ async def _build_tv(
                 config, meta, asset_type="season", season_number=season_number
             )
             preserved = bool(existing_path and existing_path.exists())
+            air_date = season_details.get("air_date", season_info.get("air_date") if season_number not in season_sources else None)
+            if not preserved and air_date:
+                try:
+                    gap_air_dates[str(season_number)] = date.fromisoformat(air_date).isoformat()
+                except (TypeError, ValueError):
+                    pass
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -3986,6 +3999,7 @@ async def _build_tv(
                 if preserved
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
                 attempts=provider_attempts, destination=existing_path,
+                season_air_date=gap_air_dates.get(str(season_number)),
             )
             season_candidate_sources[int(season_number)] = ""
             if preserved:
@@ -4241,7 +4255,7 @@ async def _build_tv(
     ):
         await meta_cache_async(
             cache_key, tmdb_id, title, year, "tv",
-            update_timestamp=False, season_checked=True,
+            update_timestamp=False, season_checked=True, season_gap_air_dates=gap_air_dates,
             season_candidate_fingerprint="|".join(
                 f"{number}:{source}"
                 for number, source in sorted(season_candidate_sources.items())

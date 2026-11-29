@@ -276,7 +276,7 @@ advance it. The new checkpoint is committed only when the complete MetaFusion
 job succeeds.
 
 See [TMDb change-aware rechecks](runtime-safeguards.md#tmdb-change-aware-rechecks)
-for the full selection, refresh, and checkpoint contract.
+for field-specific gap checks, missing season poster retries on premiere day, and checkpoint recovery.
 
 For TV libraries, MetaFusion also fingerprints the show-level `childCount`,
 `seasonCount`, and `leafCount` values returned with the normal Plex library

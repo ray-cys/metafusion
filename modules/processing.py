@@ -495,6 +495,7 @@ async def process_item(
             effective_flags.get("metadata_enhanced", False)
             and "metadata" in work_reasons
         )
+        effective_flags["plex_metadata"] = bool(effective_flags.get("plex_metadata") and "metadata" in work_reasons)
         effective_flags["poster"] = bool(
             effective_flags.get("poster", False) and "poster" in work_reasons
         )

@@ -27,6 +27,23 @@ eligible. Unknown change-feed IDs are ignored. A matching item is selected as
 responses are refreshed, then the normal metadata, artwork, lock, ownership,
 quality, and output-mode policies decide whether anything changes.
 
+For a changed local item with an open missing-artwork or missing-metadata finding,
+MetaFusion can inspect TMDb's item change history to narrow the work. A poster
+change selects poster processing, a backdrop selects backgrounds, and an overview
+selects metadata. Independently due work still runs. A Plex change, item retry,
+or full scan takes precedence. Each job can make four concurrent detail requests,
+each with a four-second timeout. Unknown changes (including ambiguous season
+changes), unavailable detail, and items outside the budget use ordinary item
+processing. The budget is shared across libraries. No new setting is required.
+
+When a season already in Plex is missing its poster, MetaFusion records its
+known TMDb air date alongside the gap. In addition to ordinary artwork retries,
+the first eligible run on or after that UTC date checks season artwork and
+refreshes that season's cached TMDb details. A successful check consumes that
+date. A later observed premiere date reschedules the extra check; an absent
+or invalid date leaves ordinary retries in place. The normal language, quality,
+fallback, and ownership rules still apply.
+
 TMDb change windows use calendar dates and can overlap between scheduled runs.
 The run log therefore reports selected movie and television Plex-item counts
 separately. MetaFusion compares the refreshed result semantically before
