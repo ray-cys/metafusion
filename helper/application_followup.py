@@ -6,6 +6,7 @@ import heapq
 import json
 import time
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -244,6 +245,7 @@ async def verify_changed(config, sections, inventories, session, logger):
     due = []
     dirty = set()
     observations = defaultdict(list)
+    finding_events = defaultdict(list)
     counts = Counter()
     try:
         changed = changes_by_library(config)
@@ -298,7 +300,11 @@ async def verify_changed(config, sections, inventories, session, logger):
             if record is None:
                 if tuple(scope[:2]) in config.get("_findings_inventory", {}):
                     del pending[rating]
-                    config.setdefault("_native_observations", []).append(
+                    for output in entry:
+                        finding_events[key].append((
+                            {**subject, "readback_root": scope[2]}, "application/readback/" + output, "no_longer_in_library", True, {}
+                        ))
+                    finding_events[key].append(
                         (subject, "kometa_readback", "no_longer_in_library", True, {})
                     )
                 else:
@@ -338,16 +344,22 @@ async def verify_changed(config, sections, inventories, session, logger):
                 })
                 if status != "confirmed":
                     schedule.update(last_checked=checked, last_outcome=status)
-                if not entry or status != "confirmed":
-                    config.setdefault("_native_observations", []).append(
-                        (
-                            subject,
-                            "kometa_readback",
-                            "confirmed" if not entry else "awaiting_application",
-                            not entry,
-                            {"output": output, "observed": status},
-                        )
-                    )
+                evidence = {
+                    "output": output, "observed": status, "output_root": scope[2],
+                    "written_at": datetime.fromtimestamp(schedule["written"] / 1e9, timezone.utc).isoformat(),
+                    "checked_at": datetime.fromtimestamp(checked / 1e9, timezone.utc).isoformat(),
+                    "next_eligible_at": (
+                        None if status == "confirmed" else
+                        datetime.fromtimestamp(schedule["due"] / 1e9, timezone.utc).isoformat()
+                    ),
+                }
+                finding_events[key].append((
+                    {**record, **subject, "readback_root": scope[2]}, "application/readback/" + output,
+                    status, status == "confirmed", evidence,
+                ))
+                if not entry:
+                    # Close a pre-field finding only after the item's entire queue clears.
+                    finding_events[key].append((subject, "kometa_readback", "confirmed", True, {}))
             if not entry:
                 del pending[rating]
         for key in dirty:
@@ -358,6 +370,7 @@ async def verify_changed(config, sections, inventories, session, logger):
                 events = history.get("events", []) + observations[key]
                 related[history_key] = {"events": events[-HISTORY_LIMIT:]}
             save_application_record(key, queues[key][0], related=related)
+            config.setdefault("_native_observations", []).extend(finding_events[key])
         end = time.time_ns()
         pending_count = due_count = 0
         oldest = end

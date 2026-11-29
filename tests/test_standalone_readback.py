@@ -290,7 +290,13 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
         }
     )
 
+    from helper.findings import publish_findings
+    def findings_snapshot():
+        publish_findings(config, True, path=db, base_dir=tmp_path)
+        return json.loads((tmp_path / "reports/findings-latest.json").read_text())
+
     def run():
+        config["_native_observations"] = []
         asyncio.run(follow.verify_changed(config, sections, inv, session, logging.getLogger()))
         return config["_readback_summary"]
 
@@ -312,6 +318,13 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     config.update(_metadata_provenance_records=[], _artwork_evaluations=[])
     clock[0] += follow.HOUR
     summary = run()
+    findings = findings_snapshot()
+    observed = findings["run"]["plex_readback"]
+    assert len(observed) == 4
+    assert {row["observed"] for row in observed} == {"confirmed", "different", "unverifiable"}
+    assert all(row["checked_at"] and row["written_at"] for row in observed)
+    assert sum(bool(row["next_eligible_at"]) for row in observed) == 3
+    assert len([f for f in findings["open"] if f["operation"].startswith("application/readback/")]) == 3
     pending = diagnostic()["pending"][0]
     assert pending["last_outcome"] == "different" and pending["last_checked_at"]
     assert pending["age_minutes"] == 60
@@ -339,6 +352,10 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     assert session.calls.count("/library/metadata/4") == 1
     assert "Confirmed: 3 | Different in Plex: 0 | Unverifiable: 0" in summary
     assert "Due remaining: 0 | Pending outputs: 1 | Oldest pending age: 30 min" in summary
+    findings = findings_snapshot()
+    assert not findings["open"]
+    assert len(findings["recently_resolved"]) == 3
+    assert all(f["recovery_evidence"]["observed"] == "confirmed" for f in findings["recently_resolved"])
     clock[0] += follow.HOUR // 2
     # A missing season node is unverifiable, distinct from a different selected image.
     session.routes["/library/metadata/1/children"] = b"<r/>"

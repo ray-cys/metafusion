@@ -313,6 +313,17 @@ before this feature cannot be reconstructed. `no_records` is not proof that all
 artwork was applied. This section reads only SQLite and triggers no new check.
 In Plex mode it shows `not_applicable`. Other sections still use live providers.
 
+Each scheduled Kometa readback also appears under `run.plex_readback` in
+`/config/reports/findings-latest.json`. Each observation identifies the item,
+field or artwork path, write and check times, outcome, and next eligible retry
+in UTC. A difference or unverifiable result opens a finding for that output.
+A confirmation closes it independently of other outputs on the same item.
+First-time confirmations are visible in the run even when there was no incident.
+An empty list means no automatic readback observations were recorded that run.
+Use the item explanation to inspect outputs still waiting for their first check.
+The list also appears in retained run history. Plex-mode direct writes and manual
+audit commands have their own reporting paths.
+
 ### Sanitized replay capture
 
 ```bash
