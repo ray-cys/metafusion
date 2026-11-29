@@ -188,6 +188,7 @@ def test_regular_tv_cleanup_reserves_sports_library(monkeypatch, tmp_path):
 
     import metafusion
 
+    monkeypatch.setattr("helper.state_db.STATE_DATABASE", tmp_path / "meta_db")
     sports, tv = _Section("Sports", "show"), _Section("Shows", "show")
     libs = [{"title": s.title, "type": "show", "uuid": s.uuid} for s in [sports, tv]]
     _patch_runtime(monkeypatch, [sports, tv], ["Sports", "Shows"], libs)
