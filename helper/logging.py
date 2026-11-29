@@ -1677,6 +1677,8 @@ def log_final_summary(
             f"Mode: {str(config.get('settings', {}).get('mode', 'kometa')).title()}"
         )
     )
+    if config.get("_readback_summary"):
+        lines.extend(box_line(config["_readback_summary"]))
     for name, reason, last, due, scheduled, cleanup in config.get("_scan_summary", []):
         lines.extend(box_line(f"Scan | {name} | Reason: {reason} | Last full: {last} | "
                               f"Routine full due: {due} | Next eligible slot: {scheduled} | Cleanup: {cleanup}"))

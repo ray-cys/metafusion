@@ -5,12 +5,13 @@ import hashlib
 import heapq
 import json
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from xml.etree import ElementTree
 
 from helper.identity import metadata_key_for_meta
 from helper.kometa_application_verification import (
+    GENERATED_TAG_FIELDS,
     SCALAR_ATTRIBUTES,
     _field_expectations,
     _scalar,
@@ -36,15 +37,15 @@ def changes_by_library(config):
     for row in config.get("_metadata_provenance_records", ()):
         if row["action"] in {"created", "updated"}:
             field = row["field_name"].removesuffix(".sync")
-            if field in SCALAR_ATTRIBUTES or field in {
-                "country",
-                "genre",
-                "director",
-                "writer",
-                "producer",
-            }:
+            child = row["child_key"]
+            kind = (
+                child.split(":")[0]
+                if child != "item"
+                else ("movie" if row.get("media_type") == "movie" else "show")
+            )
+            if field in SCALAR_ATTRIBUTES or field in GENERATED_TAG_FIELDS[kind]:
                 changed[row["library_name"]][str(row["rating_key"])].add(
-                    "metadata:" + row["child_key"]
+                    f"metadata:{child}/{field}"
                 )
     for row in config.get("_artwork_evaluations", ()):
         if row["action"] in {"downloaded", "upgraded"} and row.get("plex_rating_key"):
@@ -81,6 +82,15 @@ async def plex_node(config, session, rating, child):
     return next(iter(await nodes(rating)), None)
 
 
+async def cached_node(config, session, rating, child):
+    cache = config.get("_readback_node_cache", {})
+    key = (rating, child)
+    if key not in cache:
+        cache[key] = None  # Reuse an unavailable node for the remainder of this run.
+        cache[key] = await plex_node(config, session, rating, child)
+    return cache[key]
+
+
 def metadata_entry(config, inventories, library, record):
     kind = record["media_type"]
     group = [
@@ -108,13 +118,20 @@ def metadata_entry(config, inventories, library, record):
 async def inspect_output(config, session, scope, record, output, inventories, library):
     rating = record["rating_key"]
     if output.startswith("metadata"):
-        entry = metadata_entry(config, inventories, library, record)
+        documents = config.get("_readback_entry_cache", {})
+        identity = (library, rating)
+        if identity not in documents:
+            documents[identity] = metadata_entry(config, inventories, library, record)
+        entry = documents[identity]
         kind = "show" if record["media_type"] == "tv" else "movie"
         if output == "metadata":  # Expand a queue entry from the previous release.
             return sorted(
-                {"metadata:" + (child or "item") for child, *_ in _field_expectations(entry, kind)}
+                {
+                    f"metadata:{child or 'item'}/{field}"
+                    for child, _, field, _ in _field_expectations(entry, kind)
+                }
             )
-        child = output.removeprefix("metadata:")
+        child, _, wanted = output.removeprefix("metadata:").partition("/")
         parts = child.split(":")
         for index, key in zip(parts[1:], ("seasons", "episodes"), strict=False):
             children = entry.get(key) or {}
@@ -125,7 +142,10 @@ async def inspect_output(config, session, scope, record, output, inventories, li
                 kind if child == "item" else parts[0],
             )
         )
-        node = await plex_node(config, session, rating, child)
+        if not wanted:
+            return sorted({f"{output}/{field}" for _, _, field, _ in fields})
+        fields = [f for f in fields if f[2] == wanted]
+        node = await cached_node(config, session, rating, child)
         if node is None or not fields:
             return "unverifiable"
         for _, field_kind, field, expected in fields:
@@ -149,8 +169,10 @@ async def inspect_output(config, session, scope, record, output, inventories, li
         return "unverifiable"
     asset = claim["asset_type"]
     child = "season:" + str(claim["season_number"]) if asset == "season" else "item"
-    node = await plex_node(config, session, rating, child)
-    image = node.get("art" if asset == "background" else "thumb") if node is not None else None
+    node = await cached_node(config, session, rating, child)
+    if node is None:
+        return "unverifiable"
+    image = node.get("art" if asset == "background" else "thumb")
     if not image:
         return "different"
     maximum = min(25, max(1, int(config.get("runtime", {}).get("max_image_mb", 25)))) * 1024**2
@@ -176,7 +198,30 @@ async def inspect_output(config, session, scope, record, output, inventories, li
     return await asyncio.to_thread(compare)
 
 
+def output_group(output):
+    # Changed fields sharing a Plex metadata node consume a single probe slot.
+    return output.partition("/")[0] if output.startswith("metadata:") else output
+
+
+def upgrade_queue(pending):
+    upgraded = False
+    for rating, entry in pending.items():
+        if isinstance(entry.get("outputs"), list):
+            written = entry["written"]
+            pending[rating] = {
+                out: {
+                    "written": written,
+                    "due": entry.get("due", written + HOUR),
+                    "attempts": entry.get("attempts", 0),
+                }
+                for out in entry["outputs"]
+            }
+            upgraded = True
+    return upgraded
+
+
 async def verify_changed(config, sections, inventories, session, logger):
+    config.pop("_readback_summary", None)
     settings = config.get("settings", {})
     if (
         settings.get("mode", "kometa") != "kometa"
@@ -189,6 +234,7 @@ async def verify_changed(config, sections, inventories, session, logger):
     queues = {}
     due = []
     dirty = set()
+    counts = Counter()
     try:
         changed = changes_by_library(config)
         for section in sections:
@@ -203,32 +249,42 @@ async def verify_changed(config, sections, inventories, session, logger):
             key = "kometa_readback:" + json.dumps(scope)
             pending = load_application_record(key) or {}
             queues[key] = (pending, scope, name)
-            for rating, outputs in changed[name].items():
-                entry = pending.setdefault(rating, {"outputs": []})
-                entry.update(
-                    written=now,
-                    due=now + HOUR,
-                    attempts=0,
-                    outputs=sorted(outputs.union(entry["outputs"])),
-                )
+            if upgrade_queue(pending):
                 dirty.add(key)
-            if not config.get("_execution", {}).get("targeted") and name not in {
-                lib
-                for lib, report in config.get("_findings_guard", {}).items()
-                if report.get("status") in {"held", "unverified"}
+            for rating, outputs in changed[name].items():
+                entry = pending.setdefault(rating, {})
+                for output in outputs:
+                    entry[output] = {"written": now, "due": now + HOUR, "attempts": 0}
+                dirty.add(key)
+            guard = config.get("_findings_guard", {}).get(name, {})
+            if config.get("_execution", {}).get("targeted") or guard.get("status") in {
+                "held",
+                "unverified",
             }:
-                due.extend(
-                    (entry.get("due", entry["written"] + HOUR), key, rating)
-                    for rating, entry in pending.items()
-                    if entry.get("due", entry["written"] + HOUR) <= now
-                )
-        checked = 0
-        for _, key, rating in heapq.nsmallest(MAX_PROBES, due):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+                continue
+            for rating, entry in pending.items():
+                groups = defaultdict(list)
+                for output, schedule in entry.items():
+                    if schedule["due"] <= now:
+                        groups[output_group(output)].append(output)
+                for group, members in groups.items():
+                    due.append((min(entry[o]["due"] for o in members), key, rating, group, members))
+
+        # Cache only for this observation window. The next run must read fresh Plex state.
+        probe_config = {**config, "_readback_node_cache": {}, "_readback_entry_cache": {}}
+        for _, key, rating, _, outputs in heapq.nsmallest(MAX_PROBES, due):
+            if time.monotonic() >= deadline:
                 break
             pending, scope, library = queues[key]
-            entry = pending[rating]
+            entry = pending.get(rating)
+            if entry is None:  # A previous group retired this missing rating key.
+                continue
+            subject = {
+                "library": library,
+                "server_id": scope[0],
+                "library_uuid": scope[1],
+                "rating_key": rating,
+            }
             record = next(
                 (r for r in inventories[library] if str(r.get("rating_key")) == rating), None
             )
@@ -237,65 +293,65 @@ async def verify_changed(config, sections, inventories, session, logger):
                 if tuple(scope[:2]) in config.get("_findings_inventory", {}):
                     del pending[rating]
                     config.setdefault("_native_observations", []).append(
-                        (
-                            {
-                                "library": library,
-                                "server_id": scope[0],
-                                "library_uuid": scope[1],
-                                "rating_key": rating,
-                            },
-                            "kometa_readback",
-                            "no_longer_in_library",
-                            True,
-                            {},
-                        )
+                        (subject, "kometa_readback", "no_longer_in_library", True, {})
                     )
                 else:
-                    entry["due"] = now + HOUR
+                    for item in entry.values():
+                        item["due"] = max(item["due"], now + HOUR)
                 continue
-            output = entry["outputs"][0]
-            try:
-                result = await asyncio.wait_for(
-                    inspect_output(config, session, scope, record, output, inventories, library),
-                    remaining,
-                )
-            except Exception:
-                result = "unverifiable"
-            checked += 1
-            if result == "confirmed" or (isinstance(result, list) and result):
-                entry["outputs"].pop(0)
-                if isinstance(result, list):
-                    entry["outputs"] = list(dict.fromkeys(entry["outputs"] + result))
-                entry.update(attempts=0, due=now)
-            else:
-                entry["outputs"].append(entry["outputs"].pop(0))
-                attempts = min(5, entry.get("attempts", 0) + 1)
-                entry.update(attempts=attempts, due=now + min(24, 2**attempts) * HOUR)
-            finished = not entry["outputs"]
-            if finished or result in ("different", "unverifiable") or result == []:
-                config.setdefault("_native_observations", []).append(
-                    (
-                        {
-                            "library": library,
-                            "server_id": scope[0],
-                            "library_uuid": scope[1],
-                            "rating_key": rating,
-                        },
-                        "kometa_readback",
-                        "confirmed" if finished else "awaiting_application",
-                        finished,
-                        {"output": output, "observed": result},
+            for output in outputs:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                schedule = entry[output]
+                try:
+                    result = await asyncio.wait_for(
+                        inspect_output(
+                            probe_config, session, scope, record, output, inventories, library
+                        ),
+                        remaining,
                     )
-                )
-            if finished:
+                except Exception:
+                    result = "unverifiable"
+                if isinstance(result, list) and result:
+                    del entry[output]
+                    for child in result:
+                        entry.setdefault(child, {**schedule, "due": now})
+                    continue
+                status = result or "unverifiable"
+                counts[status] += 1
+                if status == "confirmed":
+                    del entry[output]
+                else:
+                    attempts = min(5, schedule["attempts"] + 1)
+                    schedule.update(attempts=attempts, due=now + min(24, 2**attempts) * HOUR)
+                if not entry or status != "confirmed":
+                    config.setdefault("_native_observations", []).append(
+                        (
+                            subject,
+                            "kometa_readback",
+                            "confirmed" if not entry else "awaiting_application",
+                            not entry,
+                            {"output": output, "observed": status},
+                        )
+                    )
+            if not entry:
                 del pending[rating]
         for key in dirty:
             save_application_record(key, queues[key][0])
-        if dirty:
-            logger.info(
-                "[Kometa] Plex readback | Outputs checked: %d | Items pending: %d",
-                checked,
-                sum(len(q[0]) for q in queues.values()),
-            )
+        end = time.time_ns()
+        pending_count = due_count = 0
+        oldest = end
+        for pending, _, _ in queues.values():
+            for entry in pending.values():
+                for schedule in entry.values():
+                    pending_count += 1
+                    due_count += schedule["due"] <= end
+                    oldest = min(oldest, schedule["written"])
+        config["_readback_summary"] = (
+            f"Plex readback | Confirmed: {counts['confirmed']} | Different in Plex: {counts['different']} | "
+            f"Unverifiable: {counts['unverifiable']} | Due remaining: {due_count} | Pending outputs: {pending_count} | "
+            f"Oldest pending age: {(end - oldest) // (60 * 10**9)} min"
+        )
     except Exception as error:
         logger.warning("[Kometa] Application readback deferred | %s", error)
