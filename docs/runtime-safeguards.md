@@ -100,9 +100,13 @@ UPGRADE_CANARY=False
 
 MetaFusion queues changed, verifiable metadata and downloaded or upgraded artwork by Plex server, library, item and destination. The next eligible ordinary run at least one hour later checks Plex directly. The automatic queue runs only in Kometa mode. Dry runs skip it; targeted writes may queue changes for later. Unchanged outputs make no new work. Existing queue records carry forward on upgrade.
 
-The budget is shared across all libraries: at most four output probes and a five-second observation window per job. A probe checks one item's metadata at one show, season or episode level, or one artwork destination. Metadata readback reuses the YAML already loaded for reconciliation. Artwork readback checks ownership and compares the selected Plex image with the local file. The queue is saved in MetaFusion's SQLite state. With no due work there are zero readback requests to Plex. Large backlogs drain over multiple runs.
+MetaFusion verifies each changed field against the generated YAML at the correct movie, show, season or episode. A manually managed studio or genre can differ while a changed summary still confirms. Each field and artwork destination has its own first-check time and retry schedule. Older queue records retain their deadlines; a legacy record without field names expands to the verifiable fields in that YAML entry.
 
-A match confirms the output in Plex. A mismatch or unavailable response remains pending with 2, 4, 8, 16, then 24 hours between attempts. A pending result does not establish whether Kometa ran. Run an immediate, broader read-only audit when needed:
+The budget is shared across libraries: up to four groups of due work in a five-second observation window per job. Due fields on the same Plex node share one group and one response. Artwork destinations are budgeted separately. No due work means no readback requests. Mismatches and unavailable results retry after 2, 4, 8, 16, then 24 hours. A Plex outage leaves work pending. Updating a poster does not postpone a summary check.
+
+The final summary shows **Confirmed**, **Different in Plex** and **Unverifiable** for outputs observed during this run. **Due remaining** counts pending outputs whose deadline has passed, including work held by inventory safeguards. **Pending outputs** also includes outputs waiting for their grace period or retry time. **Oldest pending age** measures minutes since the oldest outstanding output was written, across the libraries included in the readback summary. Confirmation counters count fields and artwork destinations, so a single Plex response can confirm multiple fields. A pending result does not establish whether Kometa ran.
+
+Run an immediate, broader read-only audit when needed:
 
 ```bash
 metafusion --kometa-application-audit
