@@ -1567,6 +1567,8 @@ async def metafusion_main(config, logger):
                         library_config["_metadata_provenance_records"] = (
                             config.setdefault("_metadata_provenance_records", [])
                         )
+                        library_config["_lookup_outcomes"] = {}
+                        library_config["_coverage_items"] = config.setdefault("_coverage_items", {})
                         library_config["_tmdb_gap_work"] = config.get("_tmdb_change_summary", {}).get("gap_work", {}).get(section.title, {})
                         library_config["_tmdb_refresh_ids"] = config.get(
                             "_tmdb_change_summary", {}
@@ -1855,6 +1857,8 @@ async def metafusion_main(config, logger):
             )
             logger.info("[Kometa] Metadata reconciliation | %s", reconciliation)
 
+            if not targeted:
+                config["_coverage_inventory"] = section_inventory_records
             publish_shapes(config)
             await verify_changed(config, successful_sections, section_inventory_records, session, logger)
             config.pop("_readback_documents", None)
@@ -1953,6 +1957,8 @@ def run_metafusion_job(config, logger, runtime_status=None):
     success = False
     error = None
     config["_findings_started"] = datetime.now(timezone.utc).isoformat()
+    config["_coverage_inventory"] = {}
+    config["_coverage_items"] = {}
     config["_findings_scopes"] = {}
     config["_findings_inventory"] = {}
     config["_formula1_drop_accepted"] = False
@@ -2193,6 +2199,10 @@ def run_metafusion_job(config, logger, runtime_status=None):
             if not config.get("settings", {}).get("dry_run", False):
                 try:
                     counts = publish_findings(config, success, path=STATE_DATABASE, base_dir=BASE_CONFIG_DIR)
+                    for library, evidence in config.get("_coverage_summary", {}).items():
+                        logger.info("[Coverage] %s | Metadata fields: %s | Posters: %s | Unknown child inventories: %s | Managed files sampled: %s",
+                                    library, dict(evidence["fields"]), dict(evidence["posters"]),
+                                    evidence["unknown_child_inventories"], evidence["managed_files_sampled"])
                     logger.info("[Findings] New: %d | Persistent: %d | Resolved: %d | Not rechecked: %d",
                                 counts["new"], counts["persistent"], counts["resolved"], counts["not_rechecked"])
                 except (OSError, StateDatabaseError, sqlite3.Error, ValueError) as caught:

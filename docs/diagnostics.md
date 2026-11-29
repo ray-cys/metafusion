@@ -482,3 +482,9 @@ For an anthology, configured season mappings take precedence. For a new installm
 On a trusted full movie scan MetaFusion can move an artwork ownership claim when Plex recreates an item under a new rating key. The server, library, TMDb identity, unique live destination, and file checksum must agree. The transfer changes SQLite ownership only. Edited files and competing editions remain protected. A verified removal of the competing claim can also close an old collision in `findings-latest.json`. The export counts unavailable provider fields separately under `provider_field_gaps`.
 
 If Kometa reports `audio_language zh Not Found` against a rating key, use `--kometa-application-audit` with that key. The audit correlates language warnings in the most recent 1 MiB of the mounted Kometa `logs/meta.log` with items actually found in Plex. A language warning on a present item does not require rematching the show.
+
+### Reading extraction coverage
+
+On ordinary runs the Coverage line groups core metadata fields and expected posters by library. It uses the Plex inventory, enabled outputs, field decisions and local file evidence. `verified` describes evidence from this run. `previously_verified` carries earlier evidence, and `never_checked` identifies outputs without evidence. A source can return an empty field, a policy can protect a value, or an interrupted request can defer processing. Unknown child inventories are counted separately because their season and episode totals cannot be confirmed.
+
+MetaFusion checks up to eight known managed poster paths per library per run in rotation. A missing or empty managed file produces a finding. This small sample checks file presence, not image identity in Plex. Completed automatic Plex readbacks are queued in SQLite with a sequence number. If the container stops before findings publication, the next publication consumes pending checks in order.

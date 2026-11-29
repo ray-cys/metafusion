@@ -10,6 +10,7 @@ from aiolimiter import AsyncLimiter
 
 from helper.concurrency import CircuitOpenError, runtime_slot
 from helper.config import CACHE_DIR
+from helper.extraction import outcome, repair_sections
 from helper.logging import log_tmdb_event, redact_secrets
 from helper.performance import tracker_for
 from helper.provider_shape import protect_tmdb
@@ -182,6 +183,7 @@ async def tmdb_api_request(
         max_image_mb = config.get("runtime", {}).get("max_image_mb", 25)
         max_response_bytes = max(1, int(max_image_mb)) * 1024 * 1024
     if session is None:
+        outcome(config, endpoint_or_url, "provider_unavailable")
         log_tmdb_event("tmdb_failed", retries=retries, url=logged_url, query=logged_query)
         return {}
 
@@ -201,8 +203,15 @@ async def tmdb_api_request(
             log_tmdb_event(
                 "tmdb_negative_cache_hit", url=logged_url, params=logged_query
             )
+            outcome(config, endpoint_or_url, "source_empty")
             return None
         log_tmdb_event("tmdb_cache_hit", url=logged_url, params=logged_query)
+        outcome(config, endpoint_or_url)
+        if "_provider_shapes" in config and params and params.get("append_to_response"):
+            original_response = cached_response
+            cached_response, repaired = await repair_sections(config, endpoint_or_url, cached_response, None, params, session, tmdb_api_request)
+            if repaired and cached_response != original_response:
+                tmdb_response_cache[cache_hash] = cached_response
         return cached_response
     option_hash = hashlib.sha256(
         json.dumps(kwargs, sort_keys=True, default=str).encode()
@@ -268,14 +277,7 @@ async def tmdb_api_request(
                                 data = await _read_limited(response, max_response_bytes)
                             else:
                                 data = await response.json()
-                            keep = True
-                            if cache and not raw and "_provider_shapes" in config:
-                                data, keep = protect_tmdb(config, endpoint_or_url, data, tmdb_response_cache.get(cache_hash))
-                            if cache and keep:
-                                tmdb_response_cache[cache_hash] = data
-                            log_tmdb_event("tmdb_success", url=logged_url, attempt=attempt)
-                            return data
-                        if response.status == 429:
+                        elif response.status == 429:
                             retry_after = min(
                                 60,
                                 max(0, int(response.headers.get("Retry-After", delay))),
@@ -298,7 +300,7 @@ async def tmdb_api_request(
                                 concurrency.failure("authorization_error")
                             body = redact_secrets(await response.text(), *sensitive_values)
                             log_tmdb_event("tmdb_non_200", status=response.status, url=logged_url, query=logged_query, body=body[:500])
-                            if response.status == 404:
+                            if response.status == 404 or (raw and response.status == 410):
                                 if cache:
                                     negative_hours = max(
                                         0.1,
@@ -331,14 +333,28 @@ async def tmdb_api_request(
                                         url=logged_url,
                                         ttl_hours=negative_hours,
                                     )
+                                outcome(config, endpoint_or_url, "source_empty")
                                 # Missing resources are retried after a short negative
                                 # TTL instead of on every item or caching them forever.
                                 return None
+            if response.status == 200:
+                outcome(config, endpoint_or_url)
+                keep = True
+                if cache and not raw and "_provider_shapes" in config:
+                    previous = tmdb_response_cache.get(cache_hash)
+                    data, keep = protect_tmdb(config, endpoint_or_url, data, previous)
+                    data, sections_ok = await repair_sections(config, endpoint_or_url, data, previous, params, session, tmdb_api_request)
+                    keep = keep and sections_ok
+                if cache and keep:
+                    tmdb_response_cache[cache_hash] = data
+                log_tmdb_event("tmdb_success", url=logged_url, attempt=attempt)
+                return data
             if rate_limit_waited and attempt < retries:
                 if performance:
                     performance.increment("tmdb_retries")
                 await asyncio.sleep(retry_after)
         except CircuitOpenError as e:
+            outcome(config, endpoint_or_url, "provider_unavailable")
             if performance:
                 performance.increment("tmdb_circuit_rejections")
             log_tmdb_event(
@@ -347,6 +363,7 @@ async def tmdb_api_request(
             )
             return None
         except ResponseTooLargeError as e:
+            outcome(config, endpoint_or_url, "invalid_image" if raw else "provider_unavailable")
             log_tmdb_event(
                 "tmdb_response_too_large",
                 url=logged_url,
@@ -368,6 +385,7 @@ async def tmdb_api_request(
                 performance.increment("tmdb_retries")
             log_tmdb_event("tmdb_retrying", sleep_time=sleep_time, next_attempt=attempt + 1, retries=retries)
             await asyncio.sleep(sleep_time)
+    outcome(config, endpoint_or_url, "provider_unavailable")
     log_tmdb_event("tmdb_failed", retries=retries, url=logged_url, query=logged_query)
     return None
 

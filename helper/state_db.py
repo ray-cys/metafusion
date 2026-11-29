@@ -192,6 +192,13 @@ def _initialize_schema(connection):
                 ON DELETE CASCADE
         ) WITHOUT ROWID;
 
+        CREATE TABLE IF NOT EXISTS extraction_inventory (
+            mode TEXT, server TEXT, library TEXT, rating TEXT, payload TEXT NOT NULL,
+            PRIMARY KEY(mode,server,library,rating)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS readback_outbox (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS native_findings (
             id TEXT NOT NULL, first_seen TEXT NOT NULL, resolved_at TEXT, payload TEXT NOT NULL,
             PRIMARY KEY(id, first_seen)
@@ -1102,7 +1109,7 @@ def load_application_pair(key, related_key, *, path=None):
         connection.close()
 
 
-def save_application_record(key, value, *, path=None, related=None):
+def save_application_record(key, value, *, path=None, related=None, readback_events=()):
     """Commit a primary JSON record and any related records in one transaction."""
     if not isinstance(value, dict):
         raise TypeError("application state records must be dictionaries")
@@ -1110,6 +1117,10 @@ def save_application_record(key, value, *, path=None, related=None):
     try:
         with connection:
             _set_state_value(connection, str(key), _json_dump(value))
+            connection.executemany(
+                "INSERT INTO readback_outbox(event) VALUES(?)",
+                ((_json_dump(event),) for event in readback_events),
+            )
             for other_key, record in (related or {}).items():
                 _set_state_value(connection, other_key, _json_dump(record))
         return True

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from helper.build_info import build_info
 from helper.config import get_feature_flags
+from helper.extraction_coverage import collect_coverage
 from helper.io import atomic_write_json
 from helper.metadata_provenance import value_fingerprint
 from helper.report_identity import report_identity
@@ -114,7 +115,9 @@ def _events(config, success):
             observed=guard.get("observed"),
             missing=len(guard.get("missing", [])),
         )
-    yield from config.get("_native_observations", [])
+    for event in config.get("_native_observations", []):
+        if event[1] != "kometa_readback" and not event[1].startswith("application/readback/"):
+            yield event
     yield _event(
         {},
         "targeted_job" if targeted else "job",
@@ -175,6 +178,8 @@ def _apply(db, opened, item, code, resolved, evidence, stamp, run_id, changes):
         if code == "destination_present" and old["reason_code"] not in {
             "no_eligible_candidate",
             "no_candidate_returned",
+            "provider_unavailable",
+            "identity_unresolved",
             "artwork_missing",
         }:
             return
@@ -374,6 +379,19 @@ def publish_findings(config, success, *, path, base_dir, now=None):
                     "INSERT OR REPLACE INTO application_state VALUES(?,?,?)",
                     ("findings_audit_receipts", json.dumps(receipts), stamp),
                 )
+            coverage = collect_coverage(db, config)
+            config["_coverage_summary"] = coverage
+            readbacks = []
+            # Consume in order with the incident updates in the same SQLite transaction.
+            for sequence, payload in db.execute("SELECT sequence,event FROM readback_outbox ORDER BY sequence"):
+                record, operation, code, resolved, evidence = json.loads(payload)
+                item = _finding({"settings": {"mode": "kometa"}}, record, operation)
+                _apply(db, opened, item, code, resolved, evidence, evidence.get("checked_at", stamp), run_id, changes)
+                if "observed" in evidence:
+                    readbacks.append({**report_identity(record), "library": record.get("library"),
+                                      "server_id": record.get("server_id"), "library_uuid": record.get("library_uuid"),
+                                      "title": record.get("title"), "sequence": sequence, **evidence})
+            db.execute("DELETE FROM readback_outbox")
             observed = set()
             recoveries = {}
 
@@ -462,13 +480,8 @@ def publish_findings(config, success, *, path, base_dir, now=None):
                         for r in config.get("_metadata_provenance_records", [])
                     )
                 ),
-                "plex_readback": [
-                    {**report_identity(record), "library": record.get("library"),
-                     "server_id": record.get("server_id"), "library_uuid": record.get("library_uuid"),
-                     "title": record.get("title"), **evidence}
-                    for record, operation, _, _, evidence in config.get("_native_observations", [])
-                    if operation.startswith("application/readback/") and "observed" in evidence
-                ],
+                "plex_readback": readbacks,
+                "extraction_coverage": coverage,
                 "finished_at": stamp,
                 "build": build_info(),
                 "cleanup": {

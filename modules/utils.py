@@ -1186,7 +1186,8 @@ async def download_poster(
                 session=session,
                 retries=retries,
             )
-            status = None
+            lookup_status = config.get("_lookup_outcomes", {}).get(url)
+            status = {"source_empty": 404, "invalid_image": 422}.get(lookup_status)
             request_error = None
         else:
             response_content, status, request_error = await _download_external_artwork(
@@ -1218,7 +1219,7 @@ async def download_poster(
         )
         if result is True or result == "ALREADY_UP_TO_DATE":
             return True, status or 200, error
-        return False, status, error or "File not saved after download"
+        return False, 422 if isinstance(error, ArtworkValidationFailure) else status, error or "File not saved after download"
     except Exception as error:
         return False, getattr(error, "status", None), str(error)
 
@@ -1374,6 +1375,10 @@ def analyze_image_content(image_content, *, asset_type="poster", expected_image=
         }
 
 
+class ArtworkValidationFailure(str):
+    """A rejected image, distinguishable from a storage failure by callers."""
+
+
 async def save_poster(
     image_content,
     save_path,
@@ -1391,20 +1396,23 @@ async def save_poster(
         }.get(asset_type, "poster_set"), {})
         # Validate provider-declared dimensions against original bytes first.
         # Intentional normalization must not look like a mismatched download.
-        analysis = await asyncio.to_thread(
-            analyze_image_content, image_content,
-            asset_type=asset_type, expected_image=expected_image,
-        )
-        normalized = await asyncio.to_thread(
-            fit_artwork_bytes, image_content,
-            minimum=(max(1, int(image_settings.get("min_width") or 1)),
-                     max(1, int(image_settings.get("min_height") or 1))),
-        )
-        if normalized is not image_content:
-            image_content = normalized
+        try:
             analysis = await asyncio.to_thread(
-                analyze_image_content, image_content, asset_type=asset_type,
+                analyze_image_content, image_content,
+                asset_type=asset_type, expected_image=expected_image,
             )
+            normalized = await asyncio.to_thread(
+                fit_artwork_bytes, image_content,
+                minimum=(max(1, int(image_settings.get("min_width") or 1)),
+                         max(1, int(image_settings.get("min_height") or 1))),
+            )
+            if normalized is not image_content:
+                image_content = normalized
+                analysis = await asyncio.to_thread(
+                    analyze_image_content, image_content, asset_type=asset_type,
+                )
+        except (OSError, ValueError, SyntaxError) as error:
+            return False, ArtworkValidationFailure(str(error))
         if (
             config
             and provider
@@ -1442,12 +1450,12 @@ async def save_poster(
         if below_minimum and not declared_fallback:
             return (
                 False,
-                "Downloaded artwork is below configured minimum dimensions: "
+                ArtworkValidationFailure("Downloaded artwork is below configured minimum dimensions: "
                 f"required {minimum_width}x{minimum_height}, got "
-                f"{analysis.get('width')}x{analysis.get('height')}",
+                f"{analysis.get('width')}x{analysis.get('height')}"),
             )
         if config and analysis.get("blank"):
-            return False, "Artwork was rejected because it appears blank"
+            return False, ArtworkValidationFailure("Artwork was rejected because it appears blank")
         new_checksum = hashlib.md5(image_content).hexdigest()
         if save_path.exists():
             existing_checksum = await asyncio.to_thread(_md5_file, save_path)
