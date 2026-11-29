@@ -143,6 +143,8 @@ def _finding(config, record, operation):
         identity["season_number"],
         record.get("episode_number"),
     ]
+    if record.get("readback_root"):
+        parts.append(record["readback_root"])
     fingerprint = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
     return {
         "finding_id": fingerprint,
@@ -459,6 +461,13 @@ def publish_findings(config, success, *, path, base_dir, now=None):
                         for r in config.get("_metadata_provenance_records", [])
                     )
                 ),
+                "plex_readback": [
+                    {**report_identity(record), "library": record.get("library"),
+                     "server_id": record.get("server_id"), "library_uuid": record.get("library_uuid"),
+                     "title": record.get("title"), **evidence}
+                    for record, operation, _, _, evidence in config.get("_native_observations", [])
+                    if operation.startswith("application/readback/") and "observed" in evidence
+                ],
                 "finished_at": stamp,
                 "build": build_info(),
                 "cleanup": {
