@@ -21,7 +21,7 @@ RUN_ID = 1234
 
 
 class GitHubEvidence:
-    def __init__(self, branch="main"):
+    def __init__(self, branch="develop"):
         self.pull = {
             "state": "open", "draft": False, "user": {"login": "github-actions[bot]"},
             "base": {"repo": {"full_name": REPOSITORY}, "ref": branch, "sha": BASE_SHA},
@@ -64,7 +64,7 @@ class GitHubEvidence:
         return copy.deepcopy(self.run)
 
 
-def _arguments(tmp_path, branch="main", summary=True):
+def _arguments(tmp_path, branch="develop", summary=True):
     arguments = [
         "--repository", REPOSITORY, "--pr", "120", "--branch", branch,
         "--sha", SHA, "--run-id", str(RUN_ID),
@@ -75,7 +75,7 @@ def _arguments(tmp_path, branch="main", summary=True):
     return arguments
 
 
-@pytest.mark.parametrize("branch,summary", [("main", True), ("develop", False)])
+@pytest.mark.parametrize("branch,summary", [("develop", True), ("develop", False)])
 def test_report_and_premerge_revalidation_require_real_exact_commit_success(
     monkeypatch, tmp_path, capsys, branch, summary,
 ):
@@ -96,11 +96,11 @@ def test_report_and_premerge_revalidation_require_real_exact_commit_success(
 
 
 @pytest.mark.parametrize("repository,number,branch,sha,run_id", [
-    ("bad/repo/extra", 120, "main", SHA, RUN_ID),
-    (REPOSITORY, 0, "main", SHA, RUN_ID),
-    (REPOSITORY, 120, "feature", SHA, RUN_ID),
-    (REPOSITORY, 120, "main", "short", RUN_ID),
-    (REPOSITORY, 120, "main", SHA, 0),
+    ("bad/repo/extra", 120, "develop", SHA, RUN_ID),
+    (REPOSITORY, 0, "develop", SHA, RUN_ID),
+    (REPOSITORY, 120, "main", SHA, RUN_ID),
+    (REPOSITORY, 120, "develop", "short", RUN_ID),
+    (REPOSITORY, 120, "develop", SHA, 0),
 ])
 def test_invalid_inputs_cannot_reach_github(monkeypatch, repository, number, branch, sha, run_id):
     github = GitHubEvidence()
@@ -115,7 +115,7 @@ def test_invalid_inputs_cannot_reach_github(monkeypatch, repository, number, bra
     (("user", "login"), "external-user"),
     (("base", "repo", "full_name"), "another/repo"),
     (("head", "repo", "full_name"), "fork/repo"),
-    (("base", "ref"), "develop"), (("head", "ref"), "automation/not-a-repair"),
+    (("base", "ref"), "main"), (("head", "ref"), "automation/not-a-repair"),
     (("head", "sha"), "c" * 40),
 ])
 def test_changed_or_untrusted_repair_pr_never_gets_passing_statuses(
@@ -148,7 +148,7 @@ def test_stale_base_and_feature_changes_are_not_eligible_for_auto_repair(
 @pytest.mark.parametrize("change", [
     {"id": 999}, {"repository": {"full_name": "other/repo"}},
     {"head_repository": {"full_name": "fork/repo"}}, {"head_sha": "c" * 40},
-    {"head_branch": "main"}, {"path": ".github/workflows/other.yml"},
+    {"head_branch": "develop"}, {"path": ".github/workflows/other.yml"},
     {"event": "pull_request"}, {"status": "in_progress"}, {"conclusion": "failure"},
 ])
 def test_failed_incomplete_wrong_workflow_or_stale_run_is_rejected(monkeypatch, tmp_path, change):
@@ -193,7 +193,7 @@ def test_job_evidence_is_paginated(monkeypatch):
         return github(endpoint, payload)
 
     monkeypatch.setattr(qualification, "github_json", paginated)
-    assert len(qualification.collect_evidence(REPOSITORY, 120, "main", SHA, RUN_ID)["jobs"]) == 8
+    assert len(qualification.collect_evidence(REPOSITORY, 120, "develop", SHA, RUN_ID)["jobs"]) == 8
 
 
 @pytest.mark.parametrize("empty", [True, False])
@@ -378,7 +378,7 @@ def test_real_git_repairs_reuse_only_identical_up_to_date_commits(
         ).stdout.strip()
 
     git("init", "--bare", str(remote))
-    git("init", "-b", "main")
+    git("init", "-b", "develop")
     git("config", "user.name", "Test Bot")
     git("config", "user.email", "bot@example.invalid")
     git("remote", "add", "origin", str(remote))
@@ -386,8 +386,8 @@ def test_real_git_repairs_reuse_only_identical_up_to_date_commits(
         (repository / filename).write_text("original\n")
     git("add", ".")
     git("commit", "-m", "Base")
-    git("push", "origin", "main")
-    branch = "automation/runtime-maintenance-main"
+    git("push", "origin", "develop")
+    branch = "automation/runtime-maintenance-develop"
     previous_sha = None
     if existing:
         git("switch", "-c", branch)
@@ -396,12 +396,12 @@ def test_real_git_repairs_reuse_only_identical_up_to_date_commits(
         git("commit", "-m", "Existing repair")
         git("push", "origin", branch)
         previous_sha = git("rev-parse", "HEAD")
-        git("switch", "main")
+        git("switch", "develop")
     if base_moved:
         (repository / "documentation.txt").write_text("New trusted base\n")
         git("add", "documentation.txt")
         git("commit", "-m", "Advance base")
-        git("push", "origin", "main")
+        git("push", "origin", "develop")
     base_sha = git("rev-parse", "HEAD")
     (repository / "Dockerfile").write_text("new repair\n" if content_changed else "repaired\n")
     root = Path(__file__).resolve().parents[1]
@@ -412,7 +412,7 @@ def test_real_git_repairs_reuse_only_identical_up_to_date_commits(
     ).split("body=", 1)[0]
     environment = os.environ.copy()
     summary = tmp_path / "summary.md"
-    environment.update(BASE_BRANCH="main", GITHUB_STEP_SUMMARY=str(summary))
+    environment.update(BASE_BRANCH="develop", GITHUB_STEP_SUMMARY=str(summary))
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", prepare + '\nprintf "%s\\n" "$repair_sha"'],
         cwd=repository, env=environment, capture_output=True, text=True, check=True, timeout=30,
@@ -465,7 +465,7 @@ def test_real_merge_shell_uses_required_checks_and_propagates_publication_failur
     environment.update(
         FLOW_CALLS=str(calls), REQUIRED_PASSES=str(required_passes).lower(),
         PUBLISH_PASSES=str(publish_passes).lower(), PR_NUMBER="120", REPAIR_SHA=SHA,
-        BASE_BRANCH="main", QUALIFICATION_RUN=str(RUN_ID), RUNNER_TEMP=str(tmp_path),
+        BASE_BRANCH="develop", QUALIFICATION_RUN=str(RUN_ID), RUNNER_TEMP=str(tmp_path),
         GITHUB_REPOSITORY=REPOSITORY, GITHUB_STEP_SUMMARY=str(summary),
     )
     result = subprocess.run(

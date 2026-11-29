@@ -8,8 +8,10 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import requests
 from packaging.version import InvalidVersion, Version
 
 PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -52,9 +54,44 @@ def security_repairs(report):
     return repairs
 
 
+def routine_patch(document, now):
+    """Choose one direct runtime patch per qualification, with a seven-day release cooldown."""
+    cutoff = now - timedelta(days=7)
+    pins = re.findall(r"(?m)^([A-Za-z0-9_.-]+)==(\d+\.\d+\.\d+)$", document)
+    # Rotate the starting point so an incompatible patch cannot starve another package.
+    start = now.toordinal() % max(1, len(pins))
+    for name, installed in pins[start:] + pins[:start]:
+        current = Version(installed)
+        response = requests.get(f"https://pypi.org/pypi/{name}/json", timeout=20)
+        response.raise_for_status()
+        candidates = []
+        for raw, files in response.json()["releases"].items():
+            if not re.fullmatch(r"\d+\.\d+\.\d+", raw):
+                continue
+            version = Version(raw)
+            if version.release[:2] != current.release[:2] or version <= current:
+                continue
+            if files and not any(file["yanked"] for file in files) and all(
+                datetime.fromisoformat(file["upload_time_iso_8601"].replace("Z", "+00:00")) <= cutoff
+                for file in files
+            ):
+                candidates.append(version)
+        if candidates:
+            return {name: str(max(candidates))}
+    return {}
+
+
+def other_locked_packages(document, patch):
+    # Preserve environment markers as well as versions for universal lockfiles.
+    return {
+        line.rstrip(" \\") for line in document.splitlines()
+        if re.match(r"^[A-Za-z0-9_.-]+==", line) and line.split("==", 1)[0] not in patch
+    }
+
+
 def repair_requirements(document, repairs):
     for name, version in sorted(repairs.items()):
-        pin = re.compile(rf"(?im)^{re.escape(name)}==[^\s;]+\s*$")
+        pin = re.compile(rf"(?im)^{re.escape(name)}==[^\s;]+[ \t]*$")
         floor = re.compile(rf"(?im)^{re.escape(name)}>=[^\n]+$")
         if pin.search(document):
             document = pin.sub(f"{name}=={version}", document)
@@ -78,6 +115,7 @@ def main(argv=None):
     parser.add_argument("--audit", type=Path, required=True)
     parser.add_argument("--base-image-digest", required=True)
     parser.add_argument("--github-summary", type=Path)
+    parser.add_argument("--routine-patches", action="store_true")
     args = parser.parse_args(argv)
     try:
         repairs = security_repairs(json.loads(args.audit.read_text(encoding="utf-8")))
@@ -94,22 +132,49 @@ def main(argv=None):
         parser.exit(1, f"Dependency maintenance requires review: {error}\n")
     requirements = Path("requirements.in")
     dockerfile = Path("Dockerfile")
-    updated_requirements = repair_requirements(requirements.read_text(encoding="utf-8"), repairs)
-    updated_dockerfile = repair_base_image(
-        dockerfile.read_text(encoding="utf-8"), args.base_image_digest
-    )
+    original = requirements.read_text(encoding="utf-8")
+    base = dockerfile.read_text(encoding="utf-8")
+    updated_dockerfile = repair_base_image(base, args.base_image_digest)
+    patch = {}
+    if args.routine_patches and not repairs and updated_dockerfile == base:
+        patch = routine_patch(original, datetime.now(timezone.utc))
+    locks = {p: p.read_text(encoding="utf-8") for p in map(Path, ("requirements.txt", "requirements-dev.txt"))} if patch else {}
+    upgrades_needed = repairs or patch
+    updated_requirements = repair_requirements(original, upgrades_needed)
+    if not upgrades_needed:
+        if updated_dockerfile != base:
+            dockerfile.write_text(updated_dockerfile, encoding="utf-8")
+        return 0
     requirements.write_text(updated_requirements, encoding="utf-8")
     dockerfile.write_text(updated_dockerfile, encoding="utf-8")
     common = [
         sys.executable, "-m", "uv", "pip", "compile", "--universal",
         "--python-version", "3.11", "--generate-hashes", "--quiet",
     ]
-    upgrades = [argument for name in sorted(repairs) for argument in ("--upgrade-package", name)]
-    subprocess.run([*common, *upgrades, "requirements.in", "-o", "requirements.txt"], check=True)
-    subprocess.run([
-        *common, "requirements-dev.in", "-c", "requirements.txt", "-o", "requirements-dev.txt"
-    ], check=True)
-    print(json.dumps({"security_repairs": repairs, "base_image_digest": args.base_image_digest}))
+    upgrades = [argument for name in sorted(upgrades_needed) for argument in ("--upgrade-package", name)]
+    message = ""
+    try:
+        for arguments in ([*upgrades, "requirements.in", "-o", "requirements.txt"],
+                          ["requirements-dev.in", "-c", "requirements.txt", "-o", "requirements-dev.txt"]):
+            subprocess.run([*common, *arguments], check=True, stderr=subprocess.PIPE, text=True)
+    except subprocess.CalledProcessError as error:
+        if not patch or "No solution found" not in (error.stderr or ""):
+            print(error.stderr or error, file=sys.stderr)
+            raise
+        message = f"Routine patch {patch} needs a compatibility PR: no compatible lock set."
+    if any(other_locked_packages(before, patch) != other_locked_packages(path.read_text(), patch)
+           for path, before in locks.items()):
+        message = f"Routine patch {patch} changes other locked packages. Review as a compatibility PR."
+    if message:
+        requirements.write_text(original, encoding="utf-8")
+        for path, before in locks.items():
+            path.write_text(before, encoding="utf-8")
+        print(message)
+        if args.github_summary:
+            with args.github_summary.open("a", encoding="utf-8") as summary:
+                summary.write(message + "\n")
+        return 0
+    print(json.dumps({"security_repairs": repairs, "routine_patch": patch, "base_image_digest": args.base_image_digest}))
     return 0
 
 

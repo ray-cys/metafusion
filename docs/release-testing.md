@@ -15,10 +15,13 @@ not publish container images.
 | Release-candidate tag | Yes | Exact RC tag and `sha-<commit>`; never `latest` |
 | Stable `vX.Y.Z` tag | Yes | Semantic-version tags, `latest`, and `sha-<commit>` from one manifest |
 
-Routine package updates are checked daily against `main` and `develop` with a
-seven-day cooldown for new releases. The security-repair job does not wait for
-this cooldown when an installed runtime dependency has a published fix. GitHub
-Actions updates remain on `develop`. Python 3.11 and 3.13 are the supported
+Routine Python, Docker and GitHub Actions proposals target `develop`. Maintenance
+can automatically merge one direct runtime patch per run once its release files
+are at least seven days old, the other locked package versions stay fixed, and
+the exact repair commit passes Docker qualification. Security fixes and base
+digest refreshes take priority. Minor and major routine runtime upgrades use
+reviewed PRs. CI-tool patch and minor proposals are grouped separately.
+Python 3.11 and 3.13 are the supported
 test matrix. Python 3.10 is end-of-life and cannot install Pillow 13's security
 fixes; local source installations now require Python 3.11 or newer. Docker
 continues to use Python 3.13, so Unraid users need no configuration change.
@@ -58,11 +61,12 @@ report-only mode.
 
 `Dependency maintenance` runs daily at 16:17 UTC (00:17 Asia/Singapore), before
 nightly reliability, and also starts automatically after a failed nightly run.
-It audits both branches and repairs known runtime advisories
+Nightly reliability continues testing both branches. Maintenance writes only to
+`develop`, where it audits and repairs known runtime advisories
 with stable fixes in the existing major version, regenerates the runtime and
 development hashes together, and refreshes the digest of the supported Python
 3.13 Bookworm base. This covers indirect packages as well as direct pins.
-It opens or refreshes one maintenance PR per branch, dispatches the complete
+It opens or refreshes one maintenance PR against `develop`, dispatches the complete
 Docker qualification on its exact commit, and merges only after qualification
 passes and normal branch protection permits it. Unchanged repairs reuse their
 existing commit rather than replacing the PR head every night. Run discovery
@@ -71,6 +75,25 @@ build cannot accidentally stand in for a new one. It then explicitly dispatches
 publication for that branch and waits for the published-image verification to
 pass. It never promotes features from `develop` to
 `main`, changes the Python minor, or creates stable tags or moves `latest`.
+
+### Promoting tested dependency changes to production
+
+Select a major MetaFusion release after running the candidate `develop` image
+on Unraid. Open a same-repository `develop` → `main` release PR. A maintainer
+records the following line in the PR description using the full commit SHA:
+
+```text
+Major release soak-tested: <40-character develop commit SHA>
+```
+
+The required Python CI jobs check this declaration, the current PR head, and
+a successful Docker publication for that exact develop commit whenever the PR
+changes either requirements input, either hash lock, the Dockerfile, or a versioned GitHub Actions reference. If the
+candidate changes, test the new image and update the declaration. After editing
+the description, rerun the checks if needed. An upstream major version alone
+does not authorize a production merge. Stable tagging remains a separate
+maintainer action. Main continues to receive vulnerability alerts and nightly
+test results during development.
 
 GitHub does not evaluate `workflow_dispatch` job checks as required PR checks
 ([GitHub's required-check rules](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#checks-from-some-workflow-jobs-are-not-evaluated)).
@@ -163,8 +186,8 @@ production output. The bot explicitly dispatches the normal qualification
 workflow because GitHub suppresses recursive workflow events created with its
 built-in token.
 
-PlexAPI package and lockfile updates remain owned by daily Dependabot PRs
-against `develop`. Every such PR must pass the named `plex-contract` job, which
+PlexAPI patches use the same qualified `develop` maintenance path. Dependabot
+proposes other PlexAPI version changes on `develop`. Every such PR must pass the named `plex-contract` job, which
 runs the sanitized provider replays, Plex metadata writer and locking policies,
 path discovery, identity inspection, provider mappings, pagination, and
 temporary-disconnect tests. The scheduled workflow also runs that replay suite
