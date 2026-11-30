@@ -635,7 +635,7 @@ async def process_item(
                 "Identity or output path requires user correction"
             )
         else:
-            stats["_retry_error"] = stats.get("_retry_error") or (
+            stats["_retry_error"] = stats.get("metadata_failure_reason") or stats.get("_retry_error") or (
                 "Builder or Plex metadata action reported a recoverable failure"
             )
     item_cache_key = cache_key_for_meta(meta)

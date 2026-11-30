@@ -769,7 +769,7 @@ def test_process_item_plex_write_reload_cache_and_builder_failures(monkeypatch, 
         feature_flags={"plex_metadata": True},
     ))
     assert result["metadata_action"] == "failed"
-    assert result["metadata_failure_reason"] == "Plex metadata API failures: 1"
+    assert result["metadata_failure_reason"] == result["_retry_error"] == "Plex metadata API failures: 1"
 
     async def no_result(*_args, **_kwargs):
         return None
