@@ -199,6 +199,14 @@ def test_regular_tv_cleanup_reserves_sports_library(monkeypatch, tmp_path):
     async def extension(*args, **kwargs):
         return {}
 
+    sampled = []
+
+    async def canary(sections, *args, **kwargs):
+        sampled.extend(sections)
+        return None, None
+
+    monkeypatch.setattr(metafusion, "run_upgrade_canary", canary)
+
     async def process(**kw):
         assert kw["library_section"] is tv
 
@@ -216,6 +224,7 @@ def test_regular_tv_cleanup_reserves_sports_library(monkeypatch, tmp_path):
     monkeypatch.setattr(metafusion, "cleanup_scopes", protect)
     monkeypatch.setattr(metafusion, "cleanup_title_orphans", cleanup)
     asyncio.run(metafusion.metafusion_main(_config(tmp_path, full_scan=True), LOG))
+    assert sampled == [tv]
 
 
 def test_core_quarantine_skips_sports_owner(monkeypatch, tmp_path):
