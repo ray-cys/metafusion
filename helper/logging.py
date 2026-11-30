@@ -519,6 +519,7 @@ def log_tmdb_event(event, logger=None, **kwargs):
         "tmdb_request_failed": "[TMDb] Attempt {attempt}: Request failed for URL {url} with params {query}: {error}",
         "tmdb_retrying": "[TMDb] Retrying in {sleep_time}s... (Attempt {next_attempt}/{retries})",
         "tmdb_failed": "[TMDb] Failed after {retries} attempts for {url} with params {query}",
+        "tmdb_cache_removals": "[Cache] Provider: TMDb | Expired entries removed: {expired} | Evictions: {evictions}",
         "tmdb_cache_stats": "[Cache] Provider: TMDb | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries}",
         "tmdb_cache_degraded": "[Cache] Provider: TMDb | Status: Degraded | Fallback: Memory | Error: {error}",
     }

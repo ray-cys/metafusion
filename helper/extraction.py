@@ -44,7 +44,7 @@ async def repair_sections(config, endpoint, data, previous, params, session, req
             continue
         query = {k: v for k, v in params.items() if k != "append_to_response"}
         recovered = await request(
-            config, route, params=query, session=session, retries=1, cache=False
+            config, route, params=query, session=session, retries=1, cache=False, section_repair=True
         )
         if valid_section(name, recovered, endpoint):
             result[name] = recovered
