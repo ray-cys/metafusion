@@ -36,6 +36,8 @@ races that are not present in Plex.
 
 ## Operating flow
 
+When every selected library routes to the Formula 1 extension, MetaFusion checks the connectors and runs the extension. It skips the core upgrade canary and leaves its SQLite qualification record untouched. The next eligible movie or TV run qualifies the build. A mixed run samples the regular libraries.
+
 1. A completed race programme is named in one of the supported forms and placed
    in the championship media folder.
 2. Plex scans the file and exposes it under the championship show, race-round

@@ -2421,6 +2421,11 @@ def test_main_orchestrator_hands_formula_library_to_extension(tmp_path, monkeypa
         lambda *_args, **_kwargs: ([], [section]),
     )
 
+    async def unexpected_core_canary(*args, **kwargs):
+        pytest.fail("An extension-only selection must leave core build qualification untouched")
+
+    monkeypatch.setattr(metafusion, "run_upgrade_canary", unexpected_core_canary)
+
     async def extension(*_args, **_kwargs):
         if outcome == "failure":
             raise RuntimeError("extension failed")

@@ -1518,24 +1518,27 @@ async def metafusion_main(config, logger):
                     )
                     return
 
-                canary_result, _canary_report = await run_upgrade_canary(
-                    sections,
-                    section_inventory_records,
-                    config,
-                    session=session,
-                    server_id=getattr(plex, "machineIdentifier", None) or "unknown",
-                    plex_version=getattr(plex, "version", "unknown"),
-                    identity_counts=identity_counts,
-                    edition_counts=edition_counts,
-                    current=current_build,
-                )
-                if canary_result:
-                    config["_upgrade_canary_result"] = canary_result
-                    logger.info(
-                        "[Canary] Upgrade qualification passed | Samples: %d | "
-                        "Details: stored in SQLite",
-                        len(canary_result.get("samples", [])),
+                if formula1_sections and not sections:
+                    logger.info("[Canary] Core upgrade check skipped | Selected libraries are handled by the Formula 1 extension")
+                else:
+                    canary_result, _canary_report = await run_upgrade_canary(
+                        sections,
+                        section_inventory_records,
+                        config,
+                        session=session,
+                        server_id=getattr(plex, "machineIdentifier", None) or "unknown",
+                        plex_version=getattr(plex, "version", "unknown"),
+                        identity_counts=identity_counts,
+                        edition_counts=edition_counts,
+                        current=current_build,
                     )
+                    if canary_result:
+                        config["_upgrade_canary_result"] = canary_result
+                        logger.info(
+                            "[Canary] Upgrade qualification passed | Samples: %d | "
+                            "Details: stored in SQLite",
+                            len(canary_result.get("samples", [])),
+                        )
 
                 asset_destination_registry = AssetDestinationRegistry()
                 cache_store = load_cache()

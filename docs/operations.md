@@ -312,6 +312,8 @@ unchanged; the marker clears automatically once every pending episode resolves.
 
 ### One-time upgrade canary
 
+When every selected library routes to the Formula 1 extension, MetaFusion checks the connectors and runs the extension. It skips the core upgrade canary and leaves its SQLite qualification record untouched. The next eligible movie or TV run qualifies the build. A mixed run samples the regular libraries.
+
 `UPGRADE_CANARY=True` qualifies each new published image commit once for the
 current Plex server, output mode, and compatibility profile. After connector
 and lightweight inventory checks, MetaFusion deterministically exercises up to
