@@ -98,6 +98,8 @@ def log_performance_summary(logger, tracker):
             ("Cache hits", int(counters.get("tmdb_cache_hits", 0))),
             ("Cache hit rate", f"{data['tmdb_cache_hit_percent']:.1f}%"),
             ("Cache misses", int(counters.get("tmdb_cache_misses", 0))),
+            ("Forced refreshes", int(counters.get("tmdb_forced_refreshes", 0))),
+            ("Refreshes reused", int(counters.get("tmdb_refresh_reused", 0))),
             ("Coalesced", int(counters.get("tmdb_coalesced_waits", 0))),
             ("Retries", int(counters.get("tmdb_retries", 0))),
             ("Rate limits", int(counters.get("tmdb_rate_limits", 0))),
@@ -110,6 +112,13 @@ def log_performance_summary(logger, tracker):
                 int(counters.get("tmdb_circuit_rejections", 0)),
             ),
         ),
+    )
+    logger.info(
+        "[Performance] TMDb uncached lookups | %s",
+        format_fields(*[(label, int(counters.get("tmdb_uncached_" + key, 0)))
+                        for key, label in (("artwork", "Artwork"), ("changes", "Change tracking"),
+                                           ("section_repair", "Section repairs"), ("disabled", "Cache disabled"),
+                                           ("other", "Other"))]),
     )
     fanart_activity = sum(
         int(counters.get(name, 0))

@@ -38,6 +38,7 @@ class PersistentTTLCache(MutableMapping):
         self._hits = 0
         self._misses = 0
         self._evictions = 0
+        self._expired = 0
         self._recoveries = 0
         self._last_error = None
 
@@ -270,6 +271,7 @@ class PersistentTTLCache(MutableMapping):
         self._hits = 0
         self._misses = 0
         self._evictions = 0
+        self._expired = 0
         self._recoveries = 0
         self._last_error = None
 
@@ -312,6 +314,7 @@ class PersistentTTLCache(MutableMapping):
         if not expired_count:
             return 0
         self._connection.execute("DELETE FROM tmdb_cache WHERE expires_at <= ?", (now,))
+        self._expired += expired_count
         self._entry_count -= expired_count
         self._stored_bytes -= int(row[1])
         self._dirty = True
@@ -381,6 +384,7 @@ class PersistentTTLCache(MutableMapping):
         now = time.time()
         if key in self._memory:
             if self._memory_expires.get(key, 0) <= now:
+                self._expired += 1
                 self._memory.pop(key, None)
                 self._memory_expires.pop(key, None)
                 self._memory_touched.pop(key, None)
@@ -413,6 +417,7 @@ class PersistentTTLCache(MutableMapping):
         if float(row[1]) <= now:
             if self.writable:
                 self._delete_fetched_row(key, row[3])
+                self._expired += 1
             if record_stats:
                 self._misses += 1
             raise KeyError(key)
@@ -619,6 +624,7 @@ class PersistentTTLCache(MutableMapping):
             "hits": self._hits,
             "misses": self._misses,
             "evictions": self._evictions,
+            "expired": self._expired,
             "recoveries": self._recoveries,
             "stored_bytes": self._stored_bytes,
             "disk_bytes": disk_bytes,

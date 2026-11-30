@@ -941,3 +941,9 @@ warnings against an existing Plex rating key.
 ### Recovery points on schema changes
 
 Core state and Formula 1 state use SQLite online backups before upgrading a supported older schema. MetaFusion independently opens the copy, runs `quick_check`, and verifies the original schema version before publishing it beside the database. The filename records the old schema, UTC time and build commit (or `unknown` for an unidentified build). The newest two recovery points per database are retained. A backup or verification failure stops the migration. Routine starts at the current schema create no snapshot. Restore remains an explicit administrator action.
+
+### Interpreting TMDb cache efficiency
+
+The INFO hit rate is cache hits divided by hits plus ordinary misses. A cached 404 counts as a hit. Forced refreshes are counted separately. Once a changed title or season has returned a complete response for an exact query, another edition or library can reuse that result for the rest of the job. Reuse counts as a hit. Different locale or image-language queries are independent. An incomplete or failed refresh remains eligible for another attempt, and each new job starts with fresh tracking.
+
+The uncached lookups line separates image downloads, change tracking, section repairs, lookups with caching disabled, and other direct requests. These counters count logical lookups. Requests count attempts, including retries. Expired entries removed and evictions describe cache housekeeping across the run. Neither proves that a removed entry was requested again. Compare ordinary incremental runs with similar work before changing the response lifetime or capacity. Hit rates from builds that counted forced refreshes as misses have a different denominator.

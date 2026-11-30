@@ -47,6 +47,7 @@ def get_tmdb_limiter():
 
 
 def begin_tmdb_cache(config):
+    config["_tmdb_refreshed_queries"] = set()
     cache_config = config.get("tmdb_cache", {})
     tmdb_response_cache.configure(
         CACHE_DIR / "tmdb_cache.sqlite3",
@@ -62,6 +63,7 @@ def flush_tmdb_cache():
     result = tmdb_response_cache.flush()
     stats = tmdb_response_cache.stats()
     log_tmdb_event("tmdb_cache_stats", **stats)
+    log_tmdb_event("tmdb_cache_removals", expired=stats.get("expired", 0), evictions=stats.get("evictions", 0))
     if stats.get("health") == "degraded":
         log_tmdb_event(
             "tmdb_cache_degraded",
@@ -137,7 +139,7 @@ async def tmdb_api_request(
     config, endpoint_or_url, params=None, retries=3, delay=2, backoff_factor=2, api_key=None,
     language=None, region=None, cache=True, raw=False, session=None,
     max_response_bytes=None, include_locale=True, refresh_cache=None,
-    _coalesced_owner=False, **kwargs,
+    _coalesced_owner=False, section_repair=False, **kwargs,
 ):
     performance = tracker_for(config)
     if refresh_cache is None:
@@ -188,14 +190,18 @@ async def tmdb_api_request(
         return {}
 
     cache_hash = hashlib.sha256(cache_key.encode()).hexdigest()
+    refreshed = config.get("_tmdb_refreshed_queries")
+    reuse = bool(refresh_cache and refreshed is not None and cache_hash in refreshed)
     cached_response = (
         tmdb_response_cache.get(cache_hash, _CACHE_MISS)
-        if cache and not refresh_cache
+        if cache and (not refresh_cache or reuse)
         else _CACHE_MISS
     )
     if cached_response is not _CACHE_MISS:
         if performance:
             performance.increment("tmdb_cache_hits")
+            if reuse:
+                performance.increment("tmdb_refresh_reused")
         if (
             isinstance(cached_response, dict)
             and cached_response.get(_NEGATIVE_STATUS_KEY) == 404
@@ -246,6 +252,7 @@ async def tmdb_api_request(
                 max_response_bytes=max_response_bytes,
                 include_locale=include_locale,
                 refresh_cache=refresh_cache,
+                section_repair=section_repair,
                 _coalesced_owner=True,
                 **kwargs,
             )
@@ -259,8 +266,24 @@ async def tmdb_api_request(
 
         task.add_done_callback(clear_inflight)
         return await asyncio.shield(task)
-    if cache and performance:
-        performance.increment("tmdb_cache_misses")
+    if reuse:
+        refreshed.discard(cache_hash)  # An expired or evicted refresh needs fresh validation.
+    cache_enabled = config.get("tmdb_cache", {}).get("enabled", True)
+    if performance:
+        if cache and cache_enabled:
+            performance.increment("tmdb_forced_refreshes" if refresh_cache else "tmdb_cache_misses")
+        else:
+            if cache:
+                purpose = "disabled"
+            elif raw:
+                purpose = "artwork"
+            elif section_repair:
+                purpose = "section_repair"
+            elif endpoint_or_url.endswith("/changes"):
+                purpose = "changes"
+            else:
+                purpose = "other"
+            performance.increment("tmdb_uncached_" + purpose)
 
     for attempt in range(1, retries + 1):
         rate_limit_waited = False
@@ -347,6 +370,8 @@ async def tmdb_api_request(
                     keep = keep and sections_ok
                 if cache and keep:
                     tmdb_response_cache[cache_hash] = data
+                    if refresh_cache and cache_enabled and refreshed is not None and isinstance(data, dict) and data:
+                        refreshed.add(cache_hash)
                 log_tmdb_event("tmdb_success", url=logged_url, attempt=attempt)
                 return data
             if rate_limit_waited and attempt < retries:
