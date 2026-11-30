@@ -236,7 +236,7 @@ def test_scope_counts_and_managed_sampling(tmp_path, monkeypatch):
             "category": "no_eligible_candidate",
         }
     ]
-    first = extraction_coverage.collect_coverage(db, config)[library]
+    first = extraction_coverage.collect_coverage(db, config, extraction_coverage.prepare_coverage(db, config))[library]
     assert first["unknown_child_inventories"] == 2 and first["managed_files_sampled"] == 8
     assert first["posters"]["local_missing"] == 1 and first["fields"]["verified"] == 1
     assert first["fields"]["policy_protected"] and first["fields"]["deferred"]
@@ -250,11 +250,11 @@ def test_scope_counts_and_managed_sampling(tmp_path, monkeypatch):
         return old(path)
 
     monkeypatch.setattr(type(tmp_path), "lstat", check)
-    second = extraction_coverage.collect_coverage(db, config)[library]
+    second = extraction_coverage.collect_coverage(db, config, extraction_coverage.prepare_coverage(db, config))[library]
     assert second["posters"]["deferred"] == 1 and second["posters"]["previously_verified"]
     assert second["fields"]["previously_verified"] == 1
     inventory.pop()
-    extraction_coverage.collect_coverage(db, config)
+    extraction_coverage.collect_coverage(db, config, extraction_coverage.prepare_coverage(db, config))
     assert db.execute("SELECT count(*) FROM extraction_inventory").fetchone()[0] == 11
     db.close()
 

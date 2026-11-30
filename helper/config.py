@@ -272,7 +272,9 @@ def merge_config_dicts(default, user, sources=None, prefix=(), source="config.ym
 
 def config_for_library(config, library_name):
     """Apply an advanced library's artwork cadence over global defaults."""
-    effective = copy.deepcopy(config)
+    effective = dict(config)
+    for section in ("plex", "image_upgrades", "plex_metadata"):
+        effective[section] = copy.deepcopy(config.get(section, {}))
     effective["_library_name"] = library_name
     if library_name in config.get("_library_orders", {}):
         effective.setdefault("plex", {})["_library_order"] = config["_library_orders"][library_name]
@@ -280,10 +282,10 @@ def config_for_library(config, library_name):
     if isinstance(override, dict):
         upgrades = override.get("image_upgrades")
         if isinstance(upgrades, dict):
-            effective["image_upgrades"].update(upgrades)
+            effective["image_upgrades"].update(copy.deepcopy(upgrades))
         plex_metadata = override.get("plex_metadata")
         if isinstance(plex_metadata, dict):
-            effective["plex_metadata"].update(plex_metadata)
+            effective["plex_metadata"].update(copy.deepcopy(plex_metadata))
     return effective
 
 def _set_path(config, path, value):

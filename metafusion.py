@@ -2207,9 +2207,10 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 try:
                     counts = publish_findings(config, success, path=STATE_DATABASE, base_dir=BASE_CONFIG_DIR)
                     for library, evidence in config.get("_coverage_summary", {}).items():
-                        logger.info("[Coverage] %s | Metadata fields: %s | Posters: %s | Unknown child inventories: %s | Managed files sampled: %s",
+                        logger.info("[Coverage] %s | Metadata fields: %s | Posters: %s | Unknown child inventories: %s | Managed files sampled: %s of %s | Estimated sweep runs: %s | Estimated sweep days: %s",
                                     library, dict(evidence["fields"]), dict(evidence["posters"]),
-                                    evidence["unknown_child_inventories"], evidence["managed_files_sampled"])
+                                    evidence["unknown_child_inventories"], evidence["managed_files_sampled"], evidence["eligible_posters"],
+                                    evidence["estimated_sweep_runs"], evidence["estimated_sweep_days"] if evidence["estimated_sweep_days"] is not None else "unscheduled")
                     logger.info("[Findings] New: %d | Persistent: %d | Resolved: %d | Not rechecked: %d",
                                 counts["new"], counts["persistent"], counts["resolved"], counts["not_rechecked"])
                 except (OSError, StateDatabaseError, sqlite3.Error, ValueError) as caught:

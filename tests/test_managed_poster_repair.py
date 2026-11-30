@@ -37,7 +37,7 @@ def test_recurring_repair_lifecycle(tmp_path, mode):
     }
 
     def sample():
-        result = extraction_coverage.collect_coverage(db, config)
+        result = extraction_coverage.collect_coverage(db, config, extraction_coverage.prepare_coverage(db, config))
         db.commit()
         return result["Shows"]
 

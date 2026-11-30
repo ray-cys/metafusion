@@ -246,7 +246,7 @@ def test_job_logs_scoped_coverage(tmp_path, monkeypatch, caplog):
     _patch_job_services(monkeypatch, tmp_path)
     def publish(config, *_args, **_kwargs):
         config["_coverage_summary"] = {"Movies": {"fields": {"verified": 1}, "posters": {"never_checked": 1},
-                                                  "unknown_child_inventories": 0, "managed_files_sampled": 0}}
+                                                  "unknown_child_inventories": 0, "managed_files_sampled": 0, "eligible_posters": 0, "estimated_sweep_runs": 0, "estimated_sweep_days": None}}
         return dict.fromkeys(("new", "persistent", "resolved", "not_rechecked"), 0)
     monkeypatch.setattr(metafusion, "publish_findings", publish)
     with caplog.at_level(logging.INFO):
