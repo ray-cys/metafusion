@@ -22,8 +22,19 @@ class FailingConnection:
         return getattr(self.connection, name)
 
 
-def test_automatic_limits_schema_guards_and_close_failures(monkeypatch, tmp_path):
-    cache = PersistentTTLCache()
+@pytest.fixture
+def make_cache(request):
+    """Close each test-owned connection before the next test starts."""
+    def create():
+        cache = PersistentTTLCache()
+        request.addfinalizer(cache.close)
+        return cache
+
+    return create
+
+
+def test_automatic_limits_schema_guards_and_close_failures(make_cache, monkeypatch, tmp_path):
+    cache = make_cache()
     cache.path = tmp_path / "missing" / "child" / "cache.sqlite3"
     monkeypatch.setattr(
         tmdb_cache.shutil,
@@ -39,7 +50,7 @@ def test_automatic_limits_schema_guards_and_close_failures(monkeypatch, tmp_path
     unsupported = tmp_path / "unsupported.sqlite3"
     with closing(sqlite3.connect(unsupported)) as connection, connection:
         connection.execute("PRAGMA user_version=99")
-    readonly = PersistentTTLCache()
+    readonly = make_cache()
     readonly.configure(unsupported, writable=False)
     assert readonly.stats()["health"] == "degraded"
 
@@ -54,10 +65,10 @@ def test_automatic_limits_schema_guards_and_close_failures(monkeypatch, tmp_path
     assert cache._entry_count == 0
 
 
-def test_memory_expiry_delete_clear_and_health_states(monkeypatch, tmp_path):
+def test_memory_expiry_delete_clear_and_health_states(make_cache, monkeypatch, tmp_path):
     clock = [100.0]
     monkeypatch.setattr(tmdb_cache.time, "time", lambda: clock[0])
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(tmp_path / "missing.sqlite3", writable=False, max_entries=1)
     cache.set("one", {"v": 1}, ttl_seconds=1)
     cache.set("two", {"v": 2}, ttl_seconds=10)
@@ -73,16 +84,16 @@ def test_memory_expiry_delete_clear_and_health_states(monkeypatch, tmp_path):
     assert len(cache) == 0
     assert cache.stats()["health"] == "memory_only"
 
-    disabled = PersistentTTLCache()
+    disabled = make_cache()
     disabled.configure(tmp_path / "disabled.sqlite3", enabled=False)
     assert disabled.stats()["health"] == "disabled"
 
 
-def test_database_update_delete_read_only_clear_and_duplicate_memory(monkeypatch, tmp_path):
+def test_database_update_delete_read_only_clear_and_duplicate_memory(make_cache, monkeypatch, tmp_path):
     clock = [100.0]
     monkeypatch.setattr(tmdb_cache.time, "time", lambda: clock[0])
     path = tmp_path / "cache.sqlite3"
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(path, max_entries=10)
     cache["one"] = {"value": 1}
     cache["one"] = {"value": 2}
@@ -98,7 +109,7 @@ def test_database_update_delete_read_only_clear_and_duplicate_memory(monkeypatch
     assert set(cache) == {"one"}
     cache.reset_memory()
 
-    readonly = PersistentTTLCache()
+    readonly = make_cache()
     readonly.configure(path, writable=False)
     readonly.clear()
     assert len(readonly) == 0
@@ -106,7 +117,7 @@ def test_database_update_delete_read_only_clear_and_duplicate_memory(monkeypatch
         del readonly["one"]
     readonly.reset_memory()
 
-    writable = PersistentTTLCache()
+    writable = make_cache()
     writable.configure(path)
     writable.clear()
     assert writable.flush()
@@ -114,9 +125,9 @@ def test_database_update_delete_read_only_clear_and_duplicate_memory(monkeypatch
     writable.reset_memory()
 
 
-def test_fetch_iteration_length_and_flush_database_errors(monkeypatch, tmp_path):
+def test_fetch_iteration_length_and_flush_database_errors(make_cache, monkeypatch, tmp_path):
     path = tmp_path / "cache.sqlite3"
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(path)
     cache["one"] = {"value": 1}
     cache.flush()
@@ -147,11 +158,11 @@ def test_fetch_iteration_length_and_flush_database_errors(monkeypatch, tmp_path)
     cache.reset_memory()
 
 
-def test_read_only_expired_and_corrupt_rows_are_safe_misses(monkeypatch, tmp_path):
+def test_read_only_expired_and_corrupt_rows_are_safe_misses(make_cache, monkeypatch, tmp_path):
     clock = [100.0]
     monkeypatch.setattr(tmdb_cache.time, "time", lambda: clock[0])
     path = tmp_path / "cache.sqlite3"
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(path)
     cache["expired"] = {"value": 1}
     cache["broken"] = {"value": 2}
@@ -165,20 +176,20 @@ def test_read_only_expired_and_corrupt_rows_are_safe_misses(monkeypatch, tmp_pat
     cache._connection.commit()
     cache.reset_memory()
 
-    readonly = PersistentTTLCache()
+    readonly = make_cache()
     readonly.configure(path, writable=False)
     assert readonly.get("expired") is None
     assert readonly.get("broken") is None
     readonly.reset_memory()
 
 
-def test_recovery_retention_trim_empty_and_failed_reopen(monkeypatch, tmp_path):
+def test_recovery_retention_trim_empty_and_failed_reopen(make_cache, monkeypatch, tmp_path):
     path = tmp_path / "cache.sqlite3"
     for index in range(6):
         candidate = tmp_path / f"cache.sqlite3.corrupt-old-{index}"
         candidate.write_text("old", encoding="utf-8")
     path.write_text("broken", encoding="utf-8")
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(path)
     assert len(list(tmp_path.glob("cache.sqlite3*.corrupt-*"))) <= 4
     cache.reset_memory()
@@ -193,7 +204,7 @@ def test_recovery_retention_trim_empty_and_failed_reopen(monkeypatch, tmp_path):
     cache._recover_database()
     assert cache._connection is None
 
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(tmp_path / "trim.sqlite3", max_entries=1)
     cache._entry_count = 2
     cache._connection.execute("DELETE FROM tmdb_cache")
@@ -201,11 +212,11 @@ def test_recovery_retention_trim_empty_and_failed_reopen(monkeypatch, tmp_path):
     cache.reset_memory()
 
 
-def test_relieve_space_and_maintenance_success_and_failure(monkeypatch, tmp_path):
+def test_relieve_space_and_maintenance_success_and_failure(make_cache, monkeypatch, tmp_path):
     path = tmp_path / "cache.sqlite3"
     destination = tmp_path / "destination"
     destination.mkdir()
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(path)
     cache["one"] = {"value": "x" * 100}
     cache["two"] = {"value": "y" * 100}
@@ -226,13 +237,13 @@ def test_relieve_space_and_maintenance_success_and_failure(monkeypatch, tmp_path
     assert failed["optimized"] is False
     assert cache._connection is None
 
-    empty = PersistentTTLCache()
+    empty = make_cache()
     assert empty.relieve_space(destination, 1) == 0
     assert empty.maintain()["optimized"] is False
 
 
-def test_remaining_cache_corruption_expiry_and_update_paths(monkeypatch, tmp_path):
-    unavailable = PersistentTTLCache()
+def test_remaining_cache_corruption_expiry_and_update_paths(make_cache, monkeypatch, tmp_path):
+    unavailable = make_cache()
     monkeypatch.setattr(
         unavailable,
         "_open_database",
@@ -242,7 +253,7 @@ def test_remaining_cache_corruption_expiry_and_update_paths(monkeypatch, tmp_pat
     assert unavailable.stats()["last_error"].startswith("OSError:")
 
     path = tmp_path / "cache.sqlite3"
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(path)
     monkeypatch.setattr(
         cache,
@@ -253,14 +264,14 @@ def test_remaining_cache_corruption_expiry_and_update_paths(monkeypatch, tmp_pat
     assert cache.stats()["health"] == "degraded"
 
     recovered = []
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.path = path
     cache.writable = True
     monkeypatch.setattr(cache, "_recover_database", lambda: recovered.append(True))
     cache._handle_database_error(sqlite3.DatabaseError("database disk image is malformed"))
     assert recovered == [True]
 
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(path)
     cache._connection.execute("DELETE FROM tmdb_cache_meta")
     with pytest.raises(sqlite3.DatabaseError, match="metadata row"):
@@ -269,7 +280,7 @@ def test_remaining_cache_corruption_expiry_and_update_paths(monkeypatch, tmp_pat
 
     clock = [100.0]
     monkeypatch.setattr(tmdb_cache.time, "time", lambda: clock[0])
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(tmp_path / "expiry.sqlite3")
     cache.set("expired", {"value": 1}, ttl_seconds=1)
     cache.set("updated", {"value": 1})
@@ -289,10 +300,10 @@ def test_remaining_cache_corruption_expiry_and_update_paths(monkeypatch, tmp_pat
 
 
 def test_remaining_cache_duplicate_flush_space_and_maintenance_branches(
-    monkeypatch, tmp_path
+    make_cache, monkeypatch, tmp_path
 ):
     path = tmp_path / "cache.sqlite3"
-    cache = PersistentTTLCache()
+    cache = make_cache()
     cache.configure(path)
     cache["shared"] = {"database": True}
     cache.flush()
