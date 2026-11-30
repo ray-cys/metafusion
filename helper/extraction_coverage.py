@@ -1,9 +1,11 @@
 """Account for configured core outputs using Plex inventory and compact local evidence."""
 
 import json
+import math
 import time
 from bisect import bisect
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 
 from helper.config import get_feature_flags
 from helper.managed_poster_repair import file_state, queue_key, read_queue
@@ -76,10 +78,60 @@ def field_state(row):
     return "source_missing" if action == "source_missing" else "deferred"
 
 
-def collect_coverage(db, config):
-    result = {}
+def _managed_outputs(db, scope):
+    return {
+        (r[0], f"season {r[2]} poster" if r[1] == "season" else r[1], r[3])
+        for r in db.execute(
+            "SELECT m.rating_key,a.asset_type,a.season_number,a.destination FROM asset_ownership a JOIN media_state m USING(cache_key) "
+            "WHERE m.server_id=? AND m.library_uuid=?",
+            scope,
+        )
+    }
+
+
+@dataclass
+class LibrarySample:
+    args: tuple
+    stored: dict
+    rows: list
+    counts: dict
+    eligible: set
+    cursor_key: str
+    batch: list
+    probes: dict
+    obsolete: set
+
+
+def probe_posters(sample, cursor, revisits, settings):
+    slots = len(set(settings.get("run_times") or [])) if settings.get("schedule", True) else 0
+    quota = min(64, max(8, math.ceil(len(sample) / (14 * max(1, slots)))))
+    start = bisect(sample, tuple(json.loads(cursor[0]))) if cursor else 0
+    probes = {target: file_state(target[2]) for target in revisits}
+    batch = []
+    deadline = time.monotonic() + 0.25
+    for offset in range(min(len(sample), quota)):
+        if batch and time.monotonic() >= deadline:
+            break
+        target = sample[(start + offset) % len(sample)]
+        if target not in probes:
+            probes[target] = file_state(target[2])
+        batch.append(target)
+    runs = math.ceil(len(sample) / max(1, len(batch)))
+    return (
+        batch,
+        probes,
+        {
+            "eligible_posters": len(sample),
+            "estimated_sweep_runs": runs,
+            "estimated_sweep_days": math.ceil(runs / slots) if slots else None,
+        },
+    )
+
+
+def prepare_coverage(db, config):
+    plans = {}
     if not config.get("_coverage_inventory"):
-        return result
+        return plans
     mode = config.get("settings", {}).get("mode", "kometa").lower()
     current = defaultdict(dict)
     for row in config.get("_metadata_provenance_records", []):
@@ -102,14 +154,7 @@ def collect_coverage(db, config):
                 args,
             )
         }
-        managed = {
-            (r[0], f"season {r[2]} poster" if r[1] == "season" else r[1], r[3])
-            for r in db.execute(
-                "SELECT m.rating_key,a.asset_type,a.season_number,a.destination FROM asset_ownership a JOIN media_state m USING(cache_key) "
-                "WHERE m.server_id=? AND m.library_uuid=?",
-                args[1:],
-            )
-        }
+        managed = _managed_outputs(db, args[1:])
         stored = {}
         sample = []
         rows = []
@@ -177,28 +222,58 @@ def collect_coverage(db, config):
             "SELECT state_value FROM application_state WHERE state_key=?", (cursor_key,)
         ).fetchone()
         sample.sort()
-        start = bisect(sample, tuple(json.loads(cursor[0]))) if cursor else 0
-        batch = (sample[start:] + sample[:start])[:8]
+        eligible = set(sample)
+        attempted = config.get("_managed_repair_batches", {}).get(library, {})
+        revisits = [
+            (rating, output, path)
+            for rating, outputs in attempted.items()
+            for output, path in outputs.items()
+            if (rating, output, path) in eligible
+        ]
+        batch, probes, cadence = probe_posters(sample, cursor, revisits, config.get("settings", {}))
+        counts.update(cadence)
+        plans[library] = LibrarySample(
+            args,
+            stored,
+            rows,
+            counts,
+            eligible,
+            cursor_key,
+            batch,
+            probes,
+            evidence.keys() - stored.keys(),
+        )
+    return plans
+
+
+def collect_coverage(db, config, plans):
+    result = {}
+    for library, plan in plans.items():
+        args, stored, counts = plan.args, plan.stored, plan.counts
+        managed = _managed_outputs(db, args[1:])
         queue = read_queue(db, args)
         original = dict(queue)
         attempted = config.get("_managed_repair_batches", {}).get(library, {})
-        eligible = set(sample)
         for key, entry in original.items():
             target = (entry["rating"], entry["output"], entry["path"])
-            if target not in managed or (target[0] in stored and target not in eligible) or (
-                args[1:] in config.get("_findings_inventory", {}) and target[0] not in stored
+            if (
+                target not in managed
+                or (target[0] in stored and target not in plan.eligible)
+                or (args[1:] in config.get("_findings_inventory", {}) and target[0] not in stored)
             ):
                 del queue[key]
-        revisits = [(rating, output, path) for rating, outputs in attempted.items()
-                    for output, path in outputs.items() if (rating, output, path) in eligible]
         sampled = {}
-        for rating, output, path in dict.fromkeys(batch + revisits):
-            observed = file_state(path)
+        for target, observed in plan.probes.items():
+            if target not in managed:
+                continue
+            rating, output, path = target
             present = observed == "verified"
             state = "local_missing" if observed in {"missing", "empty"} else observed
             key = json.dumps([rating, output])
             if observed == "missing":
-                entry = dict(queue.get(key, {"rating": rating, "output": output, "path": path, "due": 0}))
+                entry = dict(
+                    queue.get(key, {"rating": rating, "output": output, "path": path, "due": 0})
+                )
                 if attempted.get(rating, {}).get(output) == path:
                     entry["due"] = time.time() + 86400
                 queue[key] = entry
@@ -209,20 +284,23 @@ def collect_coverage(db, config):
             subject = {
                 "library": library,
                 "rating_key": rating,
-                **{k: scope[k] for k in ("server_id", "library_uuid")},
+                "server_id": args[1],
+                "library_uuid": args[2],
             }
             config.setdefault("_native_observations", []).append(
                 (subject, "managed_file/" + output, state, bool(present), {"destination": path})
             )
         if queue != original:
-            db.execute("INSERT OR REPLACE INTO application_state VALUES(?,?,CURRENT_TIMESTAMP)",
-                       (queue_key(args), json.dumps(queue)))
-        if batch:
             db.execute(
                 "INSERT OR REPLACE INTO application_state VALUES(?,?,CURRENT_TIMESTAMP)",
-                (cursor_key, json.dumps(batch[-1])),
+                (queue_key(args), json.dumps(queue)),
             )
-        for rating, output, state, fresh in rows:
+        if plan.batch:
+            db.execute(
+                "INSERT OR REPLACE INTO application_state VALUES(?,?,CURRENT_TIMESTAMP)",
+                (plan.cursor_key, json.dumps(plan.batch[-1])),
+            )
+        for rating, output, state, fresh in plan.rows:
             previous = "previously_verified" if state == "verified" and not fresh else state
             counts["posters"][sampled.get((rating, output), previous)] += 1
         for rating, (saved, before) in stored.items():
@@ -235,8 +313,8 @@ def collect_coverage(db, config):
         if tuple(args[1:]) in config.get("_findings_inventory", {}):
             db.executemany(
                 "DELETE FROM extraction_inventory WHERE mode=? AND server=? AND library=? AND rating=?",
-                [(*args, rating) for rating in evidence.keys() - stored.keys()],
+                [(*args, rating) for rating in plan.obsolete],
             )
-        counts["managed_files_sampled"] = len(batch)
+        counts["managed_files_sampled"] = len(plan.batch)
         result[library] = counts
     return result

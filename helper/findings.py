@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from helper.build_info import build_info
 from helper.config import get_feature_flags
-from helper.extraction_coverage import collect_coverage
+from helper.extraction_coverage import collect_coverage, prepare_coverage
 from helper.io import atomic_write_json
 from helper.metadata_provenance import value_fingerprint
 from helper.report_identity import report_identity
@@ -331,6 +331,37 @@ def publish_findings(config, success, *, path, base_dir, now=None):
     folder = Path(base_dir) / "reports"
     db = _connect(path, writable=True)
     try:
+        plans = prepare_coverage(db, config)
+        build = build_info()
+        collision_paths = {}
+        for row in db.execute("SELECT payload FROM native_findings WHERE resolved_at IS NULL"):
+            finding = json.loads(row[0])
+            if finding["reason_code"] == "ownership_collision" and (destination := finding["evidence"].get("destination")):
+                collision_paths[destination] = str(Path(destination).resolve())
+
+        audits = []
+        previous = db.execute(
+            "SELECT state_value FROM application_state WHERE state_key='findings_audit_receipts'"
+        ).fetchone()
+        receipts = json.loads(previous[0]) if previous else {}
+        initial_count = len(receipts)
+        for mode, stem, report_type, fields in (
+            (
+                "kometa",
+                "kometa-application-audit",
+                "kometa_application_audit",
+                ("metadata_items", "artwork_items"),
+            ),
+            ("plex", "plex-artwork-verification", "plex_artwork_verification", ("entries",)),
+        ):
+            cursor_key = "findings_audit_cursor:" + mode
+            cursor = db.execute(
+                "SELECT state_value FROM application_state WHERE state_key=?", (cursor_key,)
+            ).fetchone()
+            for name, checked, events in _audit_events(
+                folder, cursor[0] if cursor else "", cutoff, stem, report_type, fields, receipts
+            ):
+                audits.append((cursor_key, name, mode, checked, events, cursor))
         with db:
             db.execute("DELETE FROM native_findings WHERE resolved_at < ?", (cutoff,))
             db.execute("DELETE FROM findings_runs WHERE finished_at < ?", (cutoff,))
@@ -342,44 +373,24 @@ def publish_findings(config, success, *, path, base_dir, now=None):
             }
             changes = {"new": 0, "persistent": 0, "resolved": 0}
             audit_errors = []
-            previous = db.execute(
-                "SELECT state_value FROM application_state WHERE state_key='findings_audit_receipts'"
-            ).fetchone()
-            receipts = json.loads(previous[0]) if previous else {}
-            initial_count = len(receipts)
-            for mode, stem, report_type, fields in (
-                (
-                    "kometa",
-                    "kometa-application-audit",
-                    "kometa_application_audit",
-                    ("metadata_items", "artwork_items"),
-                ),
-                ("plex", "plex-artwork-verification", "plex_artwork_verification", ("entries",)),
-            ):
-                cursor_key = "findings_audit_cursor:" + mode
-                cursor = db.execute(
-                    "SELECT state_value FROM application_state WHERE state_key=?", (cursor_key,)
-                ).fetchone()
-                for name, checked, events in _audit_events(
-                    folder, cursor[0] if cursor else "", cutoff, stem, report_type, fields, receipts
-                ):
-                    if checked is None:
-                        audit_errors.append(name)
-                        continue
-                    receipts[name] = True
-                    for record, operation, code, resolved, evidence in events:
-                        item = _finding({"settings": {"mode": mode}}, record, operation)
-                        _apply(db, opened, item, code, resolved, evidence, checked, run_id, changes)
-                    db.execute(
-                        "INSERT OR REPLACE INTO application_state(state_key,state_value,updated_at) VALUES(?,?,?)",
-                        (cursor_key, max(name, cursor[0]) if cursor else name, stamp),
-                    )
+            for cursor_key, name, mode, checked, events, cursor in audits:
+                if checked is None:
+                    audit_errors.append(name)
+                    continue
+                receipts[name] = True
+                for record, operation, code, resolved, evidence in events:
+                    item = _finding({"settings": {"mode": mode}}, record, operation)
+                    _apply(db, opened, item, code, resolved, evidence, checked, run_id, changes)
+                db.execute(
+                    "INSERT OR REPLACE INTO application_state(state_key,state_value,updated_at) VALUES(?,?,?)",
+                    (cursor_key, max(name, cursor[0]) if cursor else name, stamp),
+                )
             if len(receipts) != initial_count:
                 db.execute(
                     "INSERT OR REPLACE INTO application_state VALUES(?,?,?)",
                     ("findings_audit_receipts", json.dumps(receipts), stamp),
                 )
-            coverage = collect_coverage(db, config)
+            coverage = collect_coverage(db, config, plans)
             config["_coverage_summary"] = coverage
             readbacks = []
             # Consume in order with the incident updates in the same SQLite transaction.
@@ -445,13 +456,13 @@ def publish_findings(config, success, *, path, base_dir, now=None):
                         candidates = config.get("_verified_movie_destinations", {}).get(
                             (old["server_id"], old["library_uuid"]), {}
                         ).get(str(destination), [])
-                        if (destination and owner and owner.startswith("movie:plex:")
+                        if (destination in collision_paths and owner and owner.startswith("movie:plex:")
                                 and owner.removeprefix("movie:plex:") not in inventory and len(candidates) == 1
                                 and candidates[0]["rating_key"] == old["plex_rating_key"]
                                 and old["tmdb_id"] and str(candidates[0].get("tmdb_id")) == old["tmdb_id"]
                                 and not db.execute(
                             "SELECT 1 FROM asset_ownership WHERE destination=? AND cache_key!=?",
-                            (str(Path(destination).resolve()), f"movie:plex:{old['plex_rating_key']}"),
+                            (collision_paths[destination], f"movie:plex:{old['plex_rating_key']}"),
                         ).fetchone() and old["operation"] in {"poster", "background"} and old["media_type"] in {"movie", "Movie"}):
                             _apply(db, opened, old, "ownership_conflict_cleared", True,
                                    {"destination": destination, "previous_owner": owner}, stamp, run_id, changes)
@@ -483,7 +494,7 @@ def publish_findings(config, success, *, path, base_dir, now=None):
                 "plex_readback": readbacks,
                 "extraction_coverage": coverage,
                 "finished_at": stamp,
-                "build": build_info(),
+                "build": build,
                 "cleanup": {
                     k: getattr(cleanup, k, 0)
                     for k in (
