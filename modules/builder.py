@@ -1753,7 +1753,7 @@ async def _build_movie(
     metadata_action = "skipped" if run_metadata else "not_due"
     poster_action = "skipped" if run_poster else "not_due"
     background_action = "skipped" if run_background else "not_due"
-    result = {
+    result: dict[str, Any] = {
         "poster": {"size": 0},
         "background": {"size": 0},
         "artwork_providers": {},
@@ -1816,6 +1816,7 @@ async def _build_movie(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": "TMDb identity unresolved",
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             **result,
@@ -1827,6 +1828,7 @@ async def _build_movie(
     if not mapping_id and imdb_id:
         mapping_id = imdb_id
     if run_metadata and not mapping_id:
+        result["metadata_failure_reason"] = "No TMDb or IMDb match ID"
         log_builder_event("builder_missing_tmdb_and_imdb_id", media_type="Movie", full_title=full_title)
         metadata_action = "failed"
         return {
@@ -1867,6 +1869,7 @@ async def _build_movie(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": "TMDb details unavailable",
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             **result,
@@ -1920,6 +1923,7 @@ async def _build_movie(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": identity_reason,
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             **result,
@@ -2802,6 +2806,7 @@ async def _build_tv(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": "TMDb identity unresolved",
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             "seasons": {},
@@ -2837,6 +2842,7 @@ async def _build_tv(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": "TMDb details unavailable",
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             "seasons": {},
@@ -2902,6 +2908,7 @@ async def _build_tv(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": identity_reason,
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             "seasons": {},
@@ -2992,6 +2999,7 @@ async def _build_tv(
                 mapping_id = imdb_id_from_tmdb
 
     if run_metadata and mode_check(config, "kometa") and not mapping_id:
+        result["metadata_failure_reason"] = "No TVDB or IMDb match ID for Kometa"
         log_builder_event("builder_missing_tvdb_id_and_imdb_id", media_type="TV Show", full_title=full_title)
         metadata_action = "failed"
         run_metadata = False
@@ -3398,6 +3406,7 @@ async def _build_tv(
         all_total = len(filtered_fields) + episode_total
         grand_percent = round((all_filled / all_total) * 100) if all_total else 100
         is_complete = grand_percent >= 70
+        result["field_coverage_met"] = is_complete
 
         metadata_changed = False
         existing_metadata = (existing_yaml_data or {}).get("metadata", {}).get(
@@ -3468,6 +3477,12 @@ async def _build_tv(
             full_title=full_title, diagnostics=diagnostics,
         )
         if metadata_fetch_failed:
+            reasons = []
+            if failed_seasons:
+                reasons.append("Season data unavailable: " + ", ".join(map(str, sorted(failed_seasons))))
+            if unresolved_pairs:
+                reasons.append("Episode mapping unresolved: " + _episode_pair_labels(unresolved_pairs))
+            result["metadata_failure_reason"] = " | ".join(reasons)
             metadata_action = "failed"
             is_complete = False
 

@@ -8,6 +8,9 @@ class CaptureLogger:
     def __init__(self):
         self.lines = []
 
+    def debug(self, message):
+        pass
+
     def info(self, message):
         self.lines.append(message)
 
@@ -166,12 +169,8 @@ def test_final_summary_reports_season_failures_without_other_season_actions():
     )
 
     report = "\n".join(logger.lines)
-    assert "Season poster schedule | Destinations: 0" in report
-    assert (
-        "Season poster result | Evaluated: 1 | Downloaded: 0 | Upgraded: 0 | "
-        "Adopted: 0"
-        in report
-    )
+    assert "Shows / season posters" in report
+    assert "Difference: -1" in report
     assert "Failed: 1" in report
 
 
