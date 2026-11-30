@@ -775,8 +775,20 @@ move to `DEBUG`. Final library and overall summaries retain evaluated, threshold
 improvement, regression, and first-incomplete counts, so `INFO` remains concise
 without hiding coverage state.
 
-A Kometa library summary therefore reads as three separate questions rather
-than treating `100%` coverage as proof that a write occurred:
+At INFO the final summary leads with failures and unexplained artwork count differences.
+It shows up to five affected metadata titles per library with the recorded reason,
+then tables for metadata and artwork. Scheduled and evaluated describe processing.
+Checked, present and absent describe checks at the destination. A scheduled
+season with no recorded outcome is not counted as an absent file. The next
+eligible scan time uses the container timezone.
+
+TV field coverage is rounded across eligible show fields and the episodes the
+builder could evaluate. A season fetch failure or unresolved episode mapping can
+leave that score at 100% while the item remains eligible for recovery. The item
+log identifies the affected seasons or episodes when known.
+
+DEBUG adds the detailed scheduling, outcome, coverage and storage breakdowns.
+For example:
 
 ```text
 [Summary] Movies | Metadata schedule | Destinations: 2,000 | Required: 12 | Due: 31 | Forced: 7 | Not due: 1,950

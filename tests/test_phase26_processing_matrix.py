@@ -760,6 +760,17 @@ def test_process_item_plex_write_reload_cache_and_builder_failures(monkeypatch, 
     )
     assert result["metadata_action"] == "upgraded" and cached
 
+    async def api_failure(*_args, **_kwargs):
+        return {"writes": 0, "failures": 1}
+
+    monkeypatch.setattr(processing, "apply_plex_metadata", api_failure)
+    result = asyncio.run(processing.process_item(
+        item, {}, {"plex": {}, "settings": {"mode": "plex"}},
+        feature_flags={"plex_metadata": True},
+    ))
+    assert result["metadata_action"] == "failed"
+    assert result["metadata_failure_reason"] == result["_retry_error"] == "Plex metadata API failures: 1"
+
     async def no_result(*_args, **_kwargs):
         return None
 

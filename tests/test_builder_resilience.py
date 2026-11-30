@@ -885,6 +885,7 @@ def test_tv_partial_tmdb_failure_preserves_existing_season_and_manual_fields(
 
     entry = consolidated["metadata"]["Example Show (2021)"]
     assert result["metadata_action"] == "failed"
+    assert "Season data unavailable: 1" in result["metadata_failure_reason"]
     assert entry["manual_field"] == "keep"
     assert "country.sync" not in entry
     assert set(entry["seasons"]) == {0, 1}

@@ -579,6 +579,8 @@ async def process_item(
             if plex_result.get("failures")
             else ("upgraded" if plex_result.get("writes") else "skipped")
         )
+        if plex_result.get("failures"):
+            stats["metadata_failure_reason"] = f"Plex metadata API failures: {plex_result['failures']}"
     if plex_result.get("writes") and hasattr(plex_item, "reload"):
         await plex_operation(
             lambda: plex_item.reload(),
@@ -633,7 +635,7 @@ async def process_item(
                 "Identity or output path requires user correction"
             )
         else:
-            stats["_retry_error"] = stats.get("_retry_error") or (
+            stats["_retry_error"] = stats.get("metadata_failure_reason") or stats.get("_retry_error") or (
                 "Builder or Plex metadata action reported a recoverable failure"
             )
     item_cache_key = cache_key_for_meta(meta)
@@ -664,6 +666,7 @@ async def process_item(
     storage_files = []
     poster_evidence = {}
     artwork_file_counts = Counter()
+    file_counts_by_type = Counter()
     artwork_current_providers = Counter()
     if not effective_flags.get("dry_run", False):
         storage_targets = []
@@ -709,6 +712,7 @@ async def process_item(
                     "policy_missing", "policy_preserved"
                 } else "deferred"
                 poster_evidence[output] = [state, str(path) if path else None]
+            file_counts_by_type[asset_type + "_checked"] += 1
             artwork_file_counts["expected"] += 1
             if path is None:
                 artwork_file_counts["absent"] += 1
@@ -727,6 +731,7 @@ async def process_item(
                         "bytes": size,
                     }
                 )
+                file_counts_by_type[asset_type + "_present"] += 1
                 artwork_file_counts["present"] += 1
                 provider = _current_artwork_provider(
                     stats, cached_entry, asset_type, action, path, season_number=season_number
@@ -757,6 +762,7 @@ async def process_item(
             "metadata_deferred": stats.get("metadata_action") in {"failed", "deferred"},
         }
     stats["storage_files"] = storage_files
+    stats["file_counts_by_type"] = dict(file_counts_by_type)
     stats["artwork_file_counts"] = dict(artwork_file_counts)
     stats["artwork_current_providers"] = dict(artwork_current_providers)
     if artwork_file_counts.get("absent", 0):
@@ -1177,6 +1183,8 @@ async def process_library(
             consolidated_metadata = existing_yaml_data if existing_yaml_data else {"metadata": {}}
 
         existing_assets = set()
+        failure_examples = []
+        file_counts_by_type = Counter()
         all_stats = []
         successful_retry_keys = set()
         pending_incremental = []
@@ -1284,6 +1292,7 @@ async def process_library(
                         generated_entries
                     )
                 all_stats.append(stats)
+                file_counts_by_type.update(stats.get("file_counts_by_type", {}))
                 file_counts = stats.get("artwork_file_counts") or {}
                 artwork_file_expected += int(file_counts.get("expected", 0) or 0)
                 artwork_file_present += int(file_counts.get("present", 0) or 0)
@@ -1325,6 +1334,7 @@ async def process_library(
                     meta_skipped += 1
                 elif action == "failed":
                     meta_failed += 1
+                    failure_examples.append((_item_failure_label(item), stats.get("metadata_failure_reason", "See item log")))
                 plex_metadata_writes += stats.get("plex_metadata_writes", 0)
                 coverage_transition = stats.get("metadata_coverage_transition")
                 if coverage_transition == "improved":
@@ -1476,7 +1486,7 @@ async def process_library(
                     )
                     and stats.get("metadata_action") != "not_due"
                 ):
-                    is_complete = stats.get("is_complete", False)
+                    is_complete = stats.get("field_coverage_met", stats.get("is_complete", False))
                     if is_complete:
                         completed += 1
                     else:
@@ -1727,6 +1737,8 @@ async def process_library(
             "season_poster_preserved": season_poster_preserved, "season_poster_failed": season_poster_failed, "season_poster_missing": season_poster_missing, "season_poster_deferred": season_poster_deferred,
             "artwork_provider_writes": dict(sorted(artwork_provider_writes.items())),
             "incremental_skipped": total_library_items - total_items,
+            "file_counts_by_type": dict(file_counts_by_type),
+            "metadata_failure_examples": sorted(failure_examples + [(label, error.__class__.__name__) for label, error in item_errors])[:5],
             "item_failures": len(item_errors),
             "artwork_deferred": artwork_deferred,
             "artwork_automatic_relaxed": artwork_automatic_relaxed,

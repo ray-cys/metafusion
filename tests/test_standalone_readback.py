@@ -383,7 +383,7 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     assert len(diagnostic()["history"]) == 1
     lines = []
     log_final_summary(
-        SimpleNamespace(info=lines.append),
+        SimpleNamespace(info=lines.append, debug=lambda line: None),
         1,
         {},
         {},

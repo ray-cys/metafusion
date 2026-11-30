@@ -64,6 +64,9 @@ def test_effective_storage_threshold_drives_final_warning(monkeypatch):
         def info(self, message, *args):
             self.info_lines.append(message % args if args else message)
 
+        def debug(self, message):
+            pass
+
         def warning(self, message, *args):
             self.warning_lines.append(message % args if args else message)
 

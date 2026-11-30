@@ -976,6 +976,8 @@ def log_item_outcomes(
         except (TypeError, ValueError):
             missing = "unknown"
         details.append(f"Missing fields: {missing}")
+        if stats.get("metadata_failure_reason"):
+            details.insert(0, "Reason: " + stats["metadata_failure_reason"])
         if (
             metadata_action == "upgraded"
             and not feature_flags.get("plex_metadata", False)
@@ -1658,6 +1660,21 @@ def _storage_mounts(config):
     return list(mounts.values())
 
 
+def _summary_table(headers, rows):
+    widths = [max(len(value) for value in column) for column in zip(headers, *rows, strict=True)]
+    for row in [headers, *rows]:
+        yield "  ".join([row[0].ljust(widths[0]), *(
+            cell.rjust(width) for cell, width in zip(row[1:], widths[1:], strict=True)
+        )])
+
+
+def _local_slot(value):
+    try:
+        return datetime.datetime.fromisoformat(str(value)).astimezone().strftime("%d %b %H:%M %Z")
+    except ValueError:
+        return str(value)
+
+
 def log_final_summary(
     logger, elapsed_time, metadata_summaries, library_filesize, cleanup_result, cleanup_title_orphans,
     selected_libraries, libraries, config, feature_flags=None
@@ -1667,6 +1684,10 @@ def log_final_summary(
 
     box_width = None
     lines = []
+    attention = []
+    metadata_rows: list[tuple] = []
+    artwork_rows: list[tuple] = []
+    storage_rows = []
     storage_warnings = []
     reconciliation_warnings: list[str] = []
     log_section(logger, "Summary", "Final run summary")
@@ -1880,6 +1901,34 @@ def log_final_summary(
             else:
                 library_type = "unknown"
                 
+        if metadata_enabled:
+            count = Counter(libsum)
+            incomplete = count["metadata_incomplete"]
+            assessed = count["metadata_complete"] + incomplete
+            metadata_rows.append((lib, summary["total_items"], count["meta_downloaded"],
+                                  count["meta_upgraded"], count["meta_skipped"], count["meta_failed"],
+                                  incomplete, assessed))
+            if count["meta_failed"]:
+                attention.append(f"{lib} | Metadata failed: {count['meta_failed']}")
+                attention.extend(f"  {title} | {reason}" for title, reason in libsum.get("metadata_failure_examples", []))
+        for flag, prefix, label in (("poster", "poster", "posters"), ("background", "background", "backgrounds"),
+                                    ("season", "season_poster", "season posters")):
+            if not (feature_flags or {}).get(flag) or (flag == "season" and library_type not in ("tv", "show")):
+                continue
+            scheduled_count = libsum.get(prefix + "_schedule_destinations", 0)
+            evaluated = sum(libsum.get(prefix + "_" + key, 0) for key in (
+                "downloaded", "upgraded", "adopted", "skipped", "preserved", "missing",
+                "deferred", "failed", "policy_preserved", "policy_missing"))
+            file_counts = libsum.get("file_counts_by_type", {})
+            checked = file_counts.get(flag + "_checked", 0)
+            present = file_counts.get(flag + "_present", 0)
+            lane = f"{lib} / {label}"
+            not_due = libsum.get(prefix + "_schedule_not_due", 0)
+            artwork_rows.append((lane, scheduled_count, not_due, evaluated, checked, present, checked - present))
+            if checked > present or libsum.get(prefix + "_failed"):
+                attention.append(f"{lane} | Absent: {checked - present:,} | Failed: {libsum.get(prefix + '_failed', 0):,}")
+            if scheduled_count - evaluated not in (0, not_due):
+                attention.append(f"{lane} | Scheduled: {scheduled_count:,} | Evaluated: {evaluated:,} | Difference: {scheduled_count - evaluated:+,}")
         season_count = summary.get("season_count")
         episode_count = summary.get("episode_count")
         summary_line = (
@@ -2023,6 +2072,7 @@ def log_final_summary(
         else:
             metadata_storage = "Plex metadata: Server-managed (not measurable)"
             accounted = asset_size
+        storage_rows.append(f"{lib} | Artwork: {human_readable_size(asset_size)} | {metadata_storage} | {storage_scope}")
         lines.extend(
             box_line(
                 f"Library: {lib} | Storage | Scope: {storage_scope} | "
@@ -2060,6 +2110,7 @@ def log_final_summary(
                 f"Free percentage: {free_percent:.1f}%"
             )
         )
+        storage_rows.append(f"{'+'.join(mount['labels'])} | Free: {human_readable_size(usage.free)} ({free_percent:.1f}%)")
         if usage.free < effective_threshold:
             storage_warnings.append(
                 (
@@ -2184,8 +2235,40 @@ def log_final_summary(
             )
     if config["settings"].get("dry_run", False):
         lines.extend(box_line("Dry run | Completed | Files written: 0", box_width))
+    brief = [lines[0].removeprefix("[Summary] "), f"{scope} | Libraries: {', '.join(processed_libraries) or 'None'}"]
+    if attention:
+        brief.extend(["Needs attention", *attention])
+    if metadata_rows:
+        if len(metadata_rows) > 1:
+            metadata_rows.append(("Total", *map(sum, zip(*(row[1:] for row in metadata_rows), strict=True))))
+        rows = [(name, *(f"{n:,}" for n in numbers), f"{below:,} ({100 * below / max(1, assessed):.1f}%)")
+                for name, *numbers, below, assessed in metadata_rows]
+        target = "Plex" if feature_flags.get("plex_metadata") else "Kometa YAML"
+        brief.extend([f"Metadata · {target}", *_summary_table(
+            ("Library", "Titles", "Created", "Updated", "Unchanged", "Failed", "Below threshold"), rows)])
+    if artwork_rows:
+        if len(artwork_rows) > 1:
+            artwork_rows.append(("Total", *map(sum, zip(*(row[1:] for row in artwork_rows), strict=True))))
+        brief.extend(["Artwork · This run", *_summary_table(
+            ("Library / artwork", "Scheduled", "Not due", "Evaluated", "Checked", "Present", "Absent"),
+            [(name, *(f"{n:,}" for n in numbers)) for name, *numbers in artwork_rows])])
+        changes = [f"Written: {artwork_written:,}", f"Unchanged: {artwork_unchanged:,}", f"Failed: {artwork_failed:,}"]
+        changes.extend(f"{label}: {value:,}" for label, value in (
+            ("Adopted", artwork_adopted), ("Preserved", artwork_preserved), ("Policy preserved", artwork_policy_preserved),
+            ("Missing", artwork_missing), ("Policy missing", artwork_policy_missing), ("Deferred", artwork_deferred),
+            ("Automatic relaxation", overall["artwork_automatic_relaxed"]), ("Download failover", overall["artwork_download_failover"])) if value)
+        brief.append(" | ".join(changes))
+    brief.extend(line.removeprefix("[Summary] ") for line in lines if line.startswith((
+        "[Summary] Artwork current sources", "[Summary] Artwork write sources", "[Summary] Cleanup", "[Summary] Dry run")))
+    for name, reason, _last, _due, scheduled, _cleanup in config.get("_scan_summary", []):
+        brief.append(f"Scan | {name} | Reason: {reason} | Next eligible slot: {_local_slot(scheduled)}")
+    if config.get("_readback_summary"):
+        brief.append(config["_readback_summary"])
+    brief.extend(["Storage", *storage_rows, f"Runtime: {human_readable_size(sum(runtime_storage.values()))}"])
+    for line in brief:
+        logger.info(f"[Summary] {line}")
     for line in lines:
-        logger.info(line)
+        logger.debug(line)
     for filesystem, free, required in storage_warnings:
         logger.warning(
             "[Storage] Low free space | Filesystem: %s | Free: %s | Required: %s",
