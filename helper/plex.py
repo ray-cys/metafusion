@@ -926,6 +926,7 @@ async def get_plex_metadata(
                 season_number = int(season_number)
                 episode_evidence[(season_number, int(episode_number))] = {
                     "tmdb_id": _external_ids(episode)["tmdb"],
+                    "rating_key": getattr(episode, "ratingKey", None),
                     "date": str(getattr(episode, "originallyAvailableAt", "") or "")[:10],
                     "title": getattr(episode, "title", None),
                 }

@@ -17,6 +17,49 @@ def episode_evidence(plex, source):
     return "number"
 
 
+def slot_evidence(meta, pair, indexed, number, overrides, reviews):
+    """Keep a reviewed exception valid only for the exact records originally reviewed."""
+    evidence = meta.get("episode_evidence", {})
+    local = evidence.get(pair, {})
+    source = indexed.get(number) or {}
+    if pair in reviews:
+        review = reviews[pair]
+        fields = (
+            (local.get("rating_key"), review["rating_key"]),
+            (source.get("id"), review["tmdb_id"]),
+            (local.get("title"), review["title"]),
+            (source.get("name"), review["title"]),
+            (local.get("date"), review["air_date"]),
+            (source.get("air_date"), review["air_date"]),
+        )
+        if all(str(actual or "").strip().casefold() == str(expected).strip().casefold()
+               for actual, expected in fields):
+            if episode_evidence(local, source) == "id":
+                return "id"
+            if str(local.get("tmdb_id")) == str(review["plex_tmdb_id"]):
+                return "reviewed"
+        return "conflict"
+    result = episode_evidence(local, source)
+    if result != "missing" or overrides or number != pair[1] or number + 1 not in indexed:
+        return result
+    first = indexed.get(number - 1, {})
+    previous = evidence.get((pair[0], number - 1), {})
+    date = first.get("air_date")
+    if not date or date != previous.get("date") or date != local.get("date"):
+        return result
+    if episode_evidence(previous, first) not in {"id", "title_date"}:
+        return result
+    title = str(first.get("name") or "").strip().casefold()
+    prior_title = str(previous.get("title") or "").strip().casefold()
+    second = str(local.get("title") or "").strip().casefold()
+    parts = [part.strip() for part in title.split(";")]
+    if (title and prior_title == title and second == f"{title} (2)") or (
+        len(parts) == 2 and all(parts) and prior_title in {title, parts[0]} and second == parts[1]
+    ):
+        return "split_preserved"
+    return result
+
+
 async def anthology_sources(meta, mapping, fetch):
     """Resolve additional installments only with unique corroborating episode evidence."""
     ids = set(meta.get("plex_tmdb_ids") or ())
@@ -66,7 +109,7 @@ def episode_target(mapping, overrides, tmdb_id, season, episode):
     return str(source.get("tmdb_id") or tmdb_id), int(source_season), int(source_episode)
 
 
-def verified_group(meta, group, missing_pairs):
+def verified_group(meta, group, missing_pairs, preserved=()):
     if not group:
         return None
     direct = str(meta.get("episode_ordering") or "").casefold() in {
@@ -77,6 +120,8 @@ def verified_group(meta, group, missing_pairs):
     }
     selected = {}
     for pair, episode in group.get("episodes", {}).items():
+        if pair in preserved:
+            continue
         evidence = episode_evidence(meta.get("episode_evidence", {}).get(pair, {}), episode)
         if evidence == "conflict":
             return None

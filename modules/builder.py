@@ -13,8 +13,8 @@ from helper.config import get_image_upgrade_days, mode_check
 from helper.diagnostics import record_kometa_metadata_audit
 from helper.episode_identity import (
     anthology_sources,
-    episode_evidence,
     episode_target,
+    slot_evidence,
     verified_group,
 )
 from helper.fanart import fanart_artwork_candidates
@@ -33,6 +33,7 @@ from helper.plex import get_plex_country
 from helper.provider_mappings import (
     resolve_episode_overrides,
     resolve_split_series_mapping,
+    reviewed_episode_bindings,
 )
 from helper.report_identity import item_report_record
 from helper.runtime import DiskPressureError
@@ -3033,6 +3034,7 @@ async def _build_tv(
         tvdb_id=tvdb_id,
         imdb_id=imdb_id,
     )
+    reviews = reviewed_episode_bindings(config, tmdb_id=tmdb_id, tvdb_id=tvdb_id, imdb_id=imdb_id)
     season_info_by_number = {
         int(info["season_number"]): info
         for info in get_meta_field(details, "seasons", [])
@@ -3211,6 +3213,8 @@ async def _build_tv(
                 },
             }
 
+        split_pairs = set()
+
         async def process_season(season_info):
             season_number = season_info.get("season_number")
             if (
@@ -3254,8 +3258,11 @@ async def _build_tv(
                     if episode.get("episode_number") is not None
                 }
                 for plex_episode, target_episode in pairs:
-                    evidence = meta.get("episode_evidence", {}).get((season_number, plex_episode), {})
-                    if target_episode in indexed and episode_evidence(evidence, indexed[target_episode]) != "conflict":
+                    pair = (season_number, plex_episode)
+                    decision = slot_evidence(meta, pair, indexed, target_episode, episode_overrides, reviews)
+                    if decision == "split_preserved":
+                        split_pairs.add(pair)
+                    elif target_episode in indexed and decision != "conflict":
                         episodes[plex_episode] = episode_metadata(
                             indexed[target_episode]
                         )
@@ -3295,7 +3302,7 @@ async def _build_tv(
             for season, season_data in seasons_data.items()
             for episode in season_data.get("episodes", {})
         }
-        missing_pairs = wanted_pairs - generated_pairs
+        missing_pairs = wanted_pairs - generated_pairs - split_pairs
         pending_pairs = set()
         unresolved_pairs = set()
         if missing_pairs:
@@ -3306,7 +3313,7 @@ async def _build_tv(
                 episode_ordering=meta.get("episode_ordering"),
                 session=session,
             )
-            group_mapping = verified_group(meta, group_mapping, missing_pairs)
+            group_mapping = verified_group(meta, group_mapping, missing_pairs, split_pairs)
             if group_mapping:
                 for (season_number, episode_number), episode in sorted(
                     group_mapping["episodes"].items()
@@ -3352,7 +3359,7 @@ async def _build_tv(
                         )
                         if episode.get("episode_number") is not None
                     }
-                    if season_details and (
+                    if (season_number, episode_number) not in reviews and season_details and (
                         not available or target_episode > max(available)
                     ):
                         pending_pairs.add((season_number, episode_number))
@@ -3376,7 +3383,9 @@ async def _build_tv(
                        "title": full_title, "media_type": "tv", "tmdb_id": tmdb_id,
                        "season_number": season, "episode_number": episode}
             mapped = episode in seasons_data.get(season, {}).get("episodes", {})
-            if mapped or (season, episode) in pending_pairs or (season, episode) in unresolved_pairs:
+            if (season, episode) in split_pairs:
+                config.setdefault("_native_observations", []).append((subject, "episode_mapping", "split_preserved", True, {}))
+            elif mapped or (season, episode) in pending_pairs or (season, episode) in unresolved_pairs:
                 reason = "mapped" if mapped else "awaiting_provider_episode" if (season, episode) in pending_pairs else "episode_order_unresolved"
                 config.setdefault("_native_observations", []).append((subject, "episode_mapping", reason, mapped, {}))
         metadata_pending_count = len(pending_pairs)

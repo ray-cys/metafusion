@@ -71,7 +71,11 @@ def child_inventory_fingerprint(item, config=None, identity=None):
             counters[target] = str(value)
     if not isinstance(item, dict):
         from helper.plex import _external_ids, show_ordering
-        from helper.provider_mappings import resolve_episode_overrides, resolve_split_series_mapping
+        from helper.provider_mappings import (
+            resolve_episode_overrides,
+            resolve_split_series_mapping,
+            reviewed_episode_bindings,
+        )
         config = config or {}
         order = show_ordering(item) or config.get("plex", {}).get("_library_order")
         tmdb = config.get("tmdb", {})
@@ -84,6 +88,9 @@ def child_inventory_fingerprint(item, config=None, identity=None):
                 counters["mapping"] = mapping
             if overrides:
                 counters["overrides"] = sorted(overrides.items())
+                reviews = reviewed_episode_bindings(config, **ids)
+                if reviews:
+                    counters["episode_reviews"] = sorted(reviews.items())
         if order:
             counters["ordering"] = order
     if not counters:
@@ -562,12 +569,14 @@ def _media_type(value):
     return normalized
 
 
-def _season_destination_records(item, cached):
+def _season_destination_records(item, cached, live_numbers=None):
     """Return state records and whether Plex season inventory is unavailable."""
     cached = cached if isinstance(cached, dict) else {}
     seasons = cached.get("seasons") or {}
     if not isinstance(seasons, dict):
         seasons = {}
+    if live_numbers is not None:
+        return [seasons.get(str(n), seasons.get(n)) or cached for n in live_numbers], False
     inventory_counts = []
     for field_name in ("seasonCount", "childCount"):
         raw_value = getattr(item, field_name, None)
@@ -600,6 +609,7 @@ def artwork_schedule_summary(
     now=None,
     server_id=None,
     library_uuid=None,
+    live_seasons=None,
 ):
     """Classify every enabled artwork destination into one schedule state.
 
@@ -680,7 +690,7 @@ def artwork_schedule_summary(
             cached_record, "season", get_image_upgrade_days(config, "season")
         )
         season_records, inventory_unknown = _season_destination_records(
-            item, cached_record
+            item, cached_record, (live_seasons or {}).get(rating_key)
         )
         if inventory_unknown:
             summary["season_poster"]["inventory_unknown"] += 1

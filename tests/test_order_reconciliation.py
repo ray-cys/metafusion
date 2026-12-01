@@ -334,3 +334,94 @@ def test_claim_presence_alone_does_not_close_collision(tmp_path):
     ]:
         result = findings.publish_findings(config, True, path=tmp_path / "db", base_dir=tmp_path)
     assert result["resolved"] == 0
+
+
+def test_reviewed_episode_requires_all_evidence():
+    from helper.provider_mappings import reviewed_episode_bindings, validate_provider_mapping_config
+
+    review = {"rating_key": "12", "tmdb_id": "9", "plex_tmdb_id": "10", "title": "Leopards",
+              "air_date": "2025-07-11"}
+    rule = {"season": 1, "episode": 4, "review": review}
+    config = {"tmdb": {"episode_overrides": {"tmdb:20": {"S01E04": rule}}}}
+    pair = (1, 4)
+    reviews = reviewed_episode_bindings(config, tmdb_id=20)
+    local = {"rating_key": "12", "tmdb_id": "10", "title": "Leopards", "date": "2025-07-11"}
+    source = {4: {"id": 9, "name": "Leopards", "air_date": "2025-07-11"}}
+    def decide():
+        return ep.slot_evidence({"episode_evidence": {pair: local}}, pair, source, 4, {}, reviews)
+    assert not validate_provider_mapping_config(config["tmdb"])
+    assert decide() == "reviewed"
+    show = Obj(type="show", guids=[], leafCount=4)
+    first = child_inventory_fingerprint(show, config=config, identity={"tmdb_id": "20"})
+    review["rating_key"] = "13"
+    assert child_inventory_fingerprint(show, config=config, identity={"tmdb_id": "20"}) != first
+    assert decide() == "conflict"
+    review["rating_key"] = "12"
+    local["tmdb_id"] = "9"
+    assert decide() == "id"
+    local["tmdb_id"] = "999"
+    assert decide() == "conflict"
+    source.clear()
+    assert decide() == "conflict"
+    del review["title"]
+    assert validate_provider_mapping_config(config["tmdb"])
+
+
+def test_split_broadcast_preserves_local_metadata_and_reports_reason(monkeypatch, tmp_path):
+    from test_phase26_builder_matrix import _config, _flags, _patch_identity, _show_meta
+
+    from helper import mapping_diagnostics as diag
+    from modules import builder
+
+    _patch_identity(monkeypatch)
+    first = {"title": "Free Falling; She's Gone", "date": "2011-09-22", "tmdb_id": "1"}
+    second = {"title": "She's Gone", "date": "2011-09-22"}
+    one = {"name": first["title"], "id": 1, "air_date": first["date"], "episode_number": 1}
+    three = {"name": "Take the Lead", "id": 3, "episode_number": 3}
+    meta = _show_meta(seasons_episodes={1: [1, 2, 3]}, plex_seasons=[1],
+                      episode_evidence={(1, 1): first, (1, 2): second})
+
+    async def get_meta(*args, **kwargs):
+        return meta
+
+    async def fetch(*args, **kwargs):
+        return {"episodes": [one, three]}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", fetch)
+    monkeypatch.setattr(diag, "tmdb_api_request", fetch)
+    monkeypatch.setattr(diag, "get_plex_metadata", get_meta)
+    cfg = _config(tmp_path)
+    flags = _flags(metadata_basic=True, season=False, poster=False, background=False, dry_run=True)
+    existing = {"metadata": {"Example Show (2020)": {"seasons": {1: {"episodes": {
+        2: {"title": "My separate second part"}
+    }}}}}}
+    output = {"metadata": {}}
+    asyncio.run(builder._build_tv(cfg, output, feature_flags=flags, existing_yaml_data=existing,
+                                  meta=meta, session=object()))
+    assert output["metadata"]["Example Show (2020)"]["seasons"][1]["episodes"][2]["title"] == "My separate second part"
+    assert any(row[2:4] == ("split_preserved", True) for row in cfg["_native_observations"])
+    diagnosis = asyncio.run(diag.diagnose_mapping(Obj(), cfg))
+    assert diagnosis["status"] == "split_broadcast"
+    group = {"episodes": {(1, 2): {"id": 99}, (1, 4): {"id": 4}}}
+    assert ep.verified_group(meta, group, {(1, 4)}, {(1, 2)})["episodes"] == {(1, 4): {"id": 4}}
+    def decide():
+        return ep.slot_evidence(meta, (1, 2), {1: one, 3: three}, 2, {}, {})
+    second["title"] = "Unrelated"
+    assert decide() == "missing"
+    one["name"] = first["title"] = "The Other Side of This Life"
+    second["title"] = one["name"] + " (2)"
+    assert decide() == "split_preserved"
+    first["tmdb_id"] = "999"
+    assert decide() == "missing"
+    second["date"] = "2011-09-23"
+    assert decide() == "missing"
+
+
+def test_season_schedule_limits_cache_to_verified_inventory():
+    from helper.incremental import _season_destination_records
+
+    cached = {"seasons": {"1": {"season_last_checked": "old"}, "8": {"season_last_checked": "new"}}}
+    item = Obj(seasonCount=2)
+    assert _season_destination_records(item, cached, [8]) == ([cached["seasons"]["8"]], False)
+    assert _season_destination_records(item, cached, []) == ([], False)
+    assert len(_season_destination_records(item, cached)[0]) == 2

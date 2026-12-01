@@ -881,17 +881,6 @@ async def process_library(
             change_rating_keys=change_rating_keys,
             now=schedule_now,
         )
-        artwork_schedule = artwork_schedule_summary(
-            all_items,
-            incremental_cache,
-            planned_items,
-            config,
-            feature_flags=feature_flags,
-            rating_keys=rating_keys,
-            now=schedule_now,
-            server_id=server_id,
-            library_uuid=library_uuid,
-        )
         metadata_schedule = metadata_schedule_summary(
             all_items,
             incremental_cache,
@@ -1003,6 +992,22 @@ async def process_library(
                 metadata_errors.append((item, e))
                 log_processing_event("processing_failed_metadata", title=title, year=year, media_type=media_type, error=str(e))
 
+        artwork_schedule = artwork_schedule_summary(
+            all_items,
+            incremental_cache,
+            planned_items,
+            config,
+            feature_flags=feature_flags,
+            rating_keys=rating_keys,
+            now=schedule_now,
+            server_id=server_id,
+            library_uuid=library_uuid,
+            live_seasons={
+                str(meta.get("ratingKey")): meta["plex_seasons"]
+                for meta in preloaded_metadata
+                if meta.get("child_inventory_complete") and "plex_seasons" in meta
+            },
+        )
         if metadata_errors:
             if persistent_recovery:
                 for failed_item, failure in metadata_errors:

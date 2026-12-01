@@ -9,14 +9,15 @@ from helper.build_info import build_info
 from helper.config import BASE_CONFIG_DIR, report_retention
 from helper.episode_identity import (
     anthology_sources,
-    episode_evidence,
     episode_target,
+    slot_evidence,
     verified_group,
 )
 from helper.plex import get_plex_metadata, load_plex_library_inventory, read_library_order
 from helper.provider_mappings import (
     resolve_episode_overrides,
     resolve_split_series_mapping,
+    reviewed_episode_bindings,
 )
 from helper.report_identity import item_report_record, item_report_records
 from helper.reporting import retain_diagnostic_reports, write_diagnostic_report
@@ -144,6 +145,7 @@ async def diagnose_mapping(item, config, session=None):
         tvdb_id=meta.get("tvdb_id"),
         imdb_id=meta.get("imdb_id"),
     )
+    reviews = reviewed_episode_bindings(config, tmdb_id=tmdb_id, tvdb_id=meta.get("tvdb_id"), imdb_id=meta.get("imdb_id"))
     cache = {}
     async def season_data(identifier, season):
         key = (str(identifier), season)
@@ -156,6 +158,7 @@ async def diagnose_mapping(item, config, session=None):
     indexes = {}
     decisions = []
     missing_pairs = set()
+    preserved = set()
     record["episode_sources"] = decisions
     record["episode_ordering"] = meta.get("episode_ordering")
     if split_mapping:
@@ -168,9 +171,10 @@ async def diagnose_mapping(item, config, session=None):
             key = (source_id, season)
             if key not in indexes:
                 indexes[key] = _numbered_episodes(await season_data(source_id, season))
-            source = indexes[key].get(number)
-            result = episode_evidence(meta.get("episode_evidence", {}).get(pair, {}), source)
+            result = slot_evidence(meta, pair, indexes[key], number, overrides, reviews)
         decisions.append({"plex": _pair_label(pair), "tmdb": target, "evidence": result})
+        if result == "split_preserved":
+            preserved.add(pair)
         if result in {"missing", "conflict", "unverified_installment"}:
             missing_pairs.add(pair)
     standard_pairs = {
@@ -182,6 +186,9 @@ async def diagnose_mapping(item, config, session=None):
         record["configured_overrides"] = {_pair_label(k): _pair_label(v) for k, v in overrides.items()}
     if not missing_pairs:
         status = "split_series" if split_mapping else "configured_override" if overrides else "aligned"
+        if preserved:
+            record.update(status="split_broadcast", explanation="Verified episodes can update. Separate Plex parts of a combined broadcast keep their own metadata.")
+            return record
         record.update(status=status, explanation="All Plex episode slots have provider sources under the effective mapping.")
         return record
 
@@ -193,7 +200,7 @@ async def diagnose_mapping(item, config, session=None):
         session=session,
         cache=False,
     )
-    episode_group = verified_group(meta, episode_group, missing_pairs)
+    episode_group = verified_group(meta, episode_group, missing_pairs, preserved)
     if episode_group:
         for decision, pair in zip(decisions, sorted(plex_pairs), strict=True):
             if pair in episode_group["episodes"]:
