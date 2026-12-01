@@ -440,6 +440,7 @@ def log_cache_event(event, logger=None, **kwargs):
         "cache_empty": "[Cache] No cache file found at {cache_file}, starting with empty cache.",
         "cache_load_failed": "[Cache] Failed to load {cache_file}: {error}. Starting with an empty cache.",
         "cache_saved": "[Cache] Saved {count} entries to {cache_file}",
+        "cache_flush_metrics": "[Performance] Media state flush | Duration: {elapsed:.3f}s | SQLite rows changed: {rows} | Ownership paths resolved: {paths}",
         "cache_updated": "[Cache] Updated cache for key '{cache_key}' ({media_type}): {title} ({year})",
     }
     levels = {
@@ -447,6 +448,7 @@ def log_cache_event(event, logger=None, **kwargs):
         "cache_empty": "debug",
         "cache_load_failed": "error",
         "cache_saved": "debug",
+        "cache_flush_metrics": "info",
         "cache_updated": "debug",
     }
     msg = messages.get(event, "[Cache] Unknown event")

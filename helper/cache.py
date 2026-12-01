@@ -3,6 +3,7 @@ import copy
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 
 from helper.logging import log_cache_event
 from helper.state_db import STATE_DATABASE, MediaStateStore
@@ -64,9 +65,11 @@ def mark_cache_dirty():
 
 def flush_cache():
     store = load_cache()
-    changed = store.flush()
-    if changed:
-        log_cache_event("cache_saved", count=len(store), cache_file=store.path)
+    metrics: dict[str, int] = {}
+    started = perf_counter()
+    changed = store.flush(metrics=metrics)
+    log_cache_event("cache_flush_metrics", elapsed=perf_counter() - started,
+                    rows=metrics.get("rows_changed", 0), paths=metrics.get("ownership_paths_resolved", 0))
     return changed
 
 

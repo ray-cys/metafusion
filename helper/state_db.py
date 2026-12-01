@@ -1388,7 +1388,8 @@ class MediaStateStore(MutableMapping):
             "SELECT cache_key, media_type, tmdb_id, asset_type, season_number, source_path, destination, checksum "
             "FROM asset_ownership WHERE cache_key = ?", (key,)
         )}
-        for row in _asset_rows(key, entry, seasons):
+        asset_rows = _asset_rows(key, entry, seasons)
+        for row in asset_rows:
             if old_assets.pop((row[3], row[4]), None) != row:
                 connection.execute(
                     "INSERT INTO asset_ownership(cache_key, media_type, tmdb_id, asset_type, season_number, "
@@ -1399,14 +1400,17 @@ class MediaStateStore(MutableMapping):
                 )
         connection.executemany("DELETE FROM asset_ownership WHERE cache_key=? AND asset_type=? AND season_number=?",
                                ((key, kind, number) for kind, number in old_assets))
+        return len(asset_rows)
 
-    def flush(self):
+    def flush(self, *, metrics=None):
         if (
             not self.writable
             or self._connection is None
             or (not self._pending and not self._deleted)
         ):
             return False
+        rows_before = self._connection.total_changes if metrics is not None else 0
+        paths_resolved = 0
         try:
             with self._connection:
                 if self._deleted:
@@ -1415,7 +1419,7 @@ class MediaStateStore(MutableMapping):
                         ((key,) for key in self._deleted),
                     )
                 for key, raw_entry in self._pending.items():
-                    entry = copy.deepcopy(raw_entry)
+                    entry = dict(raw_entry)
                     seasons = entry.pop("seasons", {})
                     if entry.get("media_type") == "tv":
                         entry.pop("season_average", None)
@@ -1439,6 +1443,14 @@ class MediaStateStore(MutableMapping):
                             plex_updated_at = excluded.plex_updated_at,
                             config_fingerprint = excluded.config_fingerprint,
                             payload = excluded.payload
+                        WHERE (media_state.server_id, media_state.library_uuid, media_state.library_name,
+                               media_state.rating_key, media_state.media_type, media_state.tmdb_id,
+                               media_state.title, media_state.year, media_state.plex_updated_at,
+                               media_state.config_fingerprint, media_state.payload)
+                           IS NOT
+                              (excluded.server_id, excluded.library_uuid, excluded.library_name,
+                               excluded.rating_key, excluded.media_type, excluded.tmdb_id, excluded.title,
+                               excluded.year, excluded.plex_updated_at, excluded.config_fingerprint, excluded.payload)
                         """,
                         (
                             key,
@@ -1457,7 +1469,10 @@ class MediaStateStore(MutableMapping):
                             _json_dump(entry),
                         ),
                     )
-                    self._sync_child_rows(key, entry, seasons)
+                    paths_resolved += self._sync_child_rows(key, entry, seasons)
+            if metrics is not None:
+                metrics.update(rows_changed=self._connection.total_changes - rows_before,
+                               ownership_paths_resolved=paths_resolved)
             self._pending.clear()
             self._deleted.clear()
             return True

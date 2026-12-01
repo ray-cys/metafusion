@@ -302,3 +302,9 @@ every run. Logs, reports, and quarantine totals are sampled at startup's first
 summary, on the first summary each local day, and after a change to the cleanup
 quarantine directory. The summary prints the sample time. This cache is held
 in memory and requires no configuration.
+
+A season-only change leaves the show row untouched when its stored fields
+match. The run log reports the media-state flush duration, logical SQLite rows
+changed, and artwork ownership paths resolved during the flush. These counts
+help identify database work that produces no changes. Logical row counts do
+not measure physical disk writes.

@@ -160,7 +160,7 @@ def test_cache_scope_destination_history_and_upgrade_observations(tmp_path, monk
     class Store(dict):
         path = tmp_path / "db"
 
-        def flush(self):
+        def flush(self, *, metrics=None):
             return True
 
         def replace_all(self, values):

@@ -22,8 +22,10 @@ def test_child_deltas_restart_and_atomic_retry(tmp_path):
     updated["seasons"]["5"]["summary"] = "one edit"
     store["show"] = updated
     before = connection.total_changes
-    store.flush()
-    assert connection.total_changes - before == 2  # parent and one season
+    metrics = {}
+    store.flush(metrics=metrics)
+    assert connection.total_changes - before == 1  # one season only
+    assert metrics == {"rows_changed": 1, "ownership_paths_resolved": 30}
     updated["seasons"].pop("2")
     updated["seasons"]["6"]["season_path"] = str(tmp_path / "replacement")
     store["show"] = updated
