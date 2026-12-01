@@ -483,7 +483,7 @@ def test_attention_summary_keeps_metadata_failures_and_missing_files_separate(mo
     assert "Field coverage: 100%" in logger.records[-1][1]
     counts = {"meta_failed": 1, "metadata_complete": 1, "metadata_failure_examples": [("Example", reason)],
               "season_poster_schedule_destinations": 816, "season_poster_skipped": 806,
-              "file_counts_by_type": {"season_checked": 806, "season_present": 806}}
+              "file_counts_by_type": {"season_checked": 806, "season_present": 805, "season_unreadable": 1}}
     app_logging.log_final_summary(logger, 3, {"TV": {"library_type": "tv", "total_items": 1,
         "library_summary": counts}}, {}, None, None, ["TV"], [{"title": "TV"}],
         {"settings": {}, "_scan_summary": [("TV", "incremental", "none", "none", "2026-12-02T11:35:00+00:00", "")]},
@@ -492,5 +492,5 @@ def test_attention_summary_keeps_metadata_failures_and_missing_files_separate(mo
     assert info.index("[Summary] Needs attention") < info.index("[Summary] Metadata · Kometa YAML")
     assert any("Example | " + reason in line for line in info)
     assert any("Difference: +10" in line for line in info)
-    assert any(line.split()[-6:] == ["816", "0", "806", "806", "806", "0"] for line in info)
+    assert any(line.split()[-7:] == ["816", "0", "806", "806", "805", "0", "1"] for line in info)
     assert not any("Metadata schedule |" in line for line in info)

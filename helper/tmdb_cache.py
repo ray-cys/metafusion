@@ -18,7 +18,8 @@ class PersistentTTLCache(MutableMapping):
     FILE_MODE = 0o664
     COMPRESSION_LEVEL = 1
 
-    def __init__(self):
+    def __init__(self, *, adaptive_touches=False):
+        self.adaptive_touches = adaptive_touches
         self.path: Path | None = None
         self.ttl_seconds: float = 24 * 3600
         self.max_entries: int = 0
@@ -40,6 +41,7 @@ class PersistentTTLCache(MutableMapping):
         self._evictions = 0
         self._expired = 0
         self._recoveries = 0
+        self._touch_rows_written = 0
         self._last_error = None
 
     def configure(
@@ -273,6 +275,7 @@ class PersistentTTLCache(MutableMapping):
         self._evictions = 0
         self._expired = 0
         self._recoveries = 0
+        self._touch_rows_written = 0
         self._last_error = None
 
     @staticmethod
@@ -438,7 +441,12 @@ class PersistentTTLCache(MutableMapping):
 
         if record_stats:
             self._hits += 1
-        touch_interval = max(60.0, min(3600.0, self.ttl_seconds / 4))
+        # Recency only orders eviction. It never extends the response expiry.
+        touch_cap = 3600.0
+        if (self.adaptive_touches and self._entry_count * 5 < self.max_entries * 4
+                and self._stored_bytes * 5 < self.max_bytes * 4):
+            touch_cap = 12 * 3600.0
+        touch_interval = max(60.0, min(touch_cap, self.ttl_seconds / 4))
         if self.writable and now - float(row[2]) >= touch_interval:
             self._pending_touches[key] = now
         return value
@@ -626,6 +634,7 @@ class PersistentTTLCache(MutableMapping):
             "evictions": self._evictions,
             "expired": self._expired,
             "recoveries": self._recoveries,
+            "touch_rows_written": self._touch_rows_written,
             "stored_bytes": self._stored_bytes,
             "disk_bytes": disk_bytes,
             "stored_mib": self._stored_bytes / (1024 * 1024),
@@ -646,14 +655,16 @@ class PersistentTTLCache(MutableMapping):
         ):
             return False
         try:
+            touch_rows = 0
             if self._pending_touches:
-                self._connection.executemany(
+                cursor = self._connection.executemany(
                     "UPDATE tmdb_cache SET touched_at = ? WHERE cache_key = ?",
                     (
                         (touched_at, key)
                         for key, touched_at in self._pending_touches.items()
                     ),
                 )
+                touch_rows = cursor.rowcount
             self._pending_touches.clear()
             self._delete_expired(time.time())
             self._trim_database()
@@ -663,6 +674,7 @@ class PersistentTTLCache(MutableMapping):
                 (self._entry_count, self._stored_bytes),
             )
             self._connection.commit()
+            self._touch_rows_written += touch_rows
             if self._evictions:
                 self._connection.execute("PRAGMA incremental_vacuum(128)")
             self._dirty = False
@@ -755,4 +767,4 @@ class PersistentTTLCache(MutableMapping):
             return result
 
 
-tmdb_response_cache = PersistentTTLCache()
+tmdb_response_cache = PersistentTTLCache(adaptive_touches=True)

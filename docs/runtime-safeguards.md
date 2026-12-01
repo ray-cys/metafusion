@@ -246,3 +246,21 @@ MetaFusion does not wait for a shared Kometa output lock during startup or shutd
 When a TMDb detail response omits or malforms its requested credits, external IDs, certification or image lists, MetaFusion requests the affected section once with the original locale settings. A valid empty list needs no extra request. If recovery fails, a previous valid section may be used for the same TMDb ID. An incomplete response does not replace the good cached detail. An outstanding credits, certification or external-ID failure defers metadata for that item while artwork can continue independently.
 
 A missing poster can try one other eligible image from the same provider after an image-specific failure such as a removed or undecodable image. The download sequence has a five-attempt ceiling. A provider outage takes the ordinary retry path. The alternate-download path only applies while the destination is missing.
+
+## Disk I/O during ordinary runs
+
+Kometa processing parses the opening YAML and calculates its checksum from the
+same read. Before replacing a changed file, MetaFusion reads it again to detect
+an intervening edit. An unchanged document requires no rewrite.
+
+The artwork summary obtains file type and size from a single status check per
+destination. A deleted file counts as absent. A failed inspection or a
+non-regular destination counts as unreadable. This check does not open the
+image or grant permission to repair or replace it.
+
+TMDb cache hits coalesce updates to the timestamp used for eviction. Below
+80% of both the entry and byte limits, the interval is one quarter of the
+configured cache lifetime, capped at 12 hours. At or above either threshold,
+the cap drops to one hour. Both intervals have a one-minute floor. Reading a
+cached response never extends its expiry. The DEBUG cache statistics include
+`Access timestamp rows written` to measure this bookkeeping during a run.

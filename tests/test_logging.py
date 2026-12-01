@@ -368,6 +368,7 @@ def test_provider_cache_statistics_share_one_debug_format(caplog):
         "misses": 3,
         "evictions": 1,
         "recoveries": 0,
+        "touch_rows_written": 2,
     }
 
     with caplog.at_level(logging.DEBUG):

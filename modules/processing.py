@@ -1,6 +1,8 @@
 import asyncio
 import copy
+import hashlib
 import math
+import stat
 import time
 from collections import Counter
 from pathlib import Path
@@ -29,7 +31,6 @@ from helper.incremental import (
     scoped_cache_by_rating_key,
     utc_now,
 )
-from helper.io import sha256_file
 from helper.logging import (
     PlexMetadataProgress,
     format_fields,
@@ -130,11 +131,6 @@ def annotate_metadata_coverage(
     stats["metadata_previous_percent"] = previous
     stats["metadata_coverage_transition"] = transition
     return current
-
-
-def _output_snapshot(path):
-    exists = path.exists()
-    return exists, sha256_file(path) if exists else None
 
 
 def _normalized_artwork_provider(value):
@@ -246,7 +242,7 @@ def _record_artwork_evaluation(
                 "action": action,
                 "provider": provider,
                 "destination_state": "present",
-                "destination": str(path.resolve()),
+                "destination": str(path),
             },
             meta,
             season_number=season_number,
@@ -255,11 +251,14 @@ def _record_artwork_evaluation(
 
 
 def _read_existing_metadata(path, validate_schema):
-    with path.open("r", encoding="utf-8") as stream:
-        document = yaml.safe_load(stream) or {}
+    try:
+        source = path.read_bytes()
+    except FileNotFoundError:
+        return {}, (False, None)
+    document = yaml.safe_load(source.decode("utf-8")) or {}
     if validate_schema:
         validate_metadata_document(document)
-    return document
+    return document, (True, hashlib.sha256(source).hexdigest())
 
 
 def apply_cached_tmdb_recovery(meta, cache):
@@ -722,38 +721,45 @@ async def process_item(
                 artwork_file_counts["absent"] += 1
                 continue
             try:
-                if not path.is_file():
-                    artwork_file_counts["absent"] += 1
-                    continue
-                size = path.stat().st_size
-                if output in poster_evidence and size and action not in {"failed", "deferred"}:
-                    poster_evidence[output][0] = "policy_protected" if action in {"preserved", "policy_preserved"} else "verified"
-                storage_files.append(
-                    {
-                        "asset_type": asset_type,
-                        "path": str(path.resolve()),
-                        "bytes": size,
-                    }
-                )
-                file_counts_by_type[asset_type + "_present"] += 1
-                artwork_file_counts["present"] += 1
-                provider = _current_artwork_provider(
-                    stats, cached_entry, asset_type, action, path, season_number=season_number
-                )
-                artwork_current_providers[provider] += 1
-                _record_artwork_evaluation(
-                    config,
-                    meta,
-                    library_name,
-                    asset_type,
-                    action,
-                    path,
-                    provider=provider,
-                    season_number=season_number,
-                )
-            except OSError:
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError("artwork destination is not a regular file")
+                resolved = path.resolve()
+            except (FileNotFoundError, NotADirectoryError):
                 artwork_file_counts["absent"] += 1
                 continue
+            except OSError:
+                artwork_file_counts["unreadable"] += 1
+                file_counts_by_type[asset_type + "_unreadable"] += 1
+                if output in poster_evidence:
+                    poster_evidence[output][0] = "deferred"
+                continue
+            size = info.st_size
+            if output in poster_evidence and size and action not in {"failed", "deferred"}:
+                poster_evidence[output][0] = "policy_protected" if action in {"preserved", "policy_preserved"} else "verified"
+            storage_files.append(
+                {
+                    "asset_type": asset_type,
+                    "path": str(resolved),
+                    "bytes": size,
+                }
+            )
+            file_counts_by_type[asset_type + "_present"] += 1
+            artwork_file_counts["present"] += 1
+            provider = _current_artwork_provider(
+                stats, cached_entry, asset_type, action, path, season_number=season_number
+            )
+            artwork_current_providers[provider] += 1
+            _record_artwork_evaluation(
+                config,
+                meta,
+                library_name,
+                asset_type,
+                action,
+                resolved,
+                provider=provider,
+                season_number=season_number,
+            )
     if "_coverage_items" in config:
         child_inventory = meta.get("seasons_episodes")
         children = None if child_inventory is None or not meta.get("child_inventory_complete", True) else {
@@ -769,7 +775,7 @@ async def process_item(
     stats["file_counts_by_type"] = dict(file_counts_by_type)
     stats["artwork_file_counts"] = dict(artwork_file_counts)
     stats["artwork_current_providers"] = dict(artwork_current_providers)
-    if artwork_file_counts.get("absent", 0):
+    if artwork_file_counts["absent"] or artwork_file_counts["unreadable"]:
         log_processing_event(
             "processing_artwork_reconciliation",
             library_name=library_name,
@@ -777,6 +783,7 @@ async def process_item(
             expected=artwork_file_counts.get("expected", 0),
             present=artwork_file_counts.get("present", 0),
             absent=artwork_file_counts.get("absent", 0),
+            unreadable=artwork_file_counts["unreadable"],
         )
     log_item_outcomes(
         library_name,
@@ -1183,19 +1190,13 @@ async def process_library(
             if not feature_flags["dry_run"]:
                 metadata_dir.mkdir(parents=True, exist_ok=True)
             output_path = metadata_dir / f"{library_type}_metadata.yml"
-            output_snapshot = await asyncio.to_thread(_output_snapshot, output_path)
-            if output_path.exists():
-                try:
-                    existing_yaml_data = await asyncio.to_thread(
-                        _read_existing_metadata,
-                        output_path,
-                        config.get("output", {}).get("validate_schema", True),
-                    )
-                except Exception as e:
-                    log_processing_event("processing_failed_parse_yaml", output_path=output_path, error=str(e))
-                    raise LibraryProcessingError(
-                        f"Unable to parse existing metadata file: {output_path}"
-                    ) from e
+            try:
+                existing_yaml_data, output_snapshot = await asyncio.to_thread(
+                    _read_existing_metadata, output_path, config.get("output", {}).get("validate_schema", True)
+                )
+            except Exception as e:
+                log_processing_event("processing_failed_parse_yaml", output_path=output_path, error=str(e))
+                raise LibraryProcessingError(f"Unable to parse existing metadata file: {output_path}") from e
             original_yaml_data = copy.deepcopy(existing_yaml_data)
             remove_deprecated_metadata_fields(existing_yaml_data, library_type)
             normalized_metadata_order = normalize_metadata_order(existing_yaml_data)
@@ -1766,6 +1767,7 @@ async def process_library(
             "artwork_file_expected": artwork_file_expected,
             "artwork_file_present": artwork_file_present,
             "artwork_file_absent": artwork_file_absent,
+            "artwork_file_unreadable": sum(file_counts_by_type[k + "_unreadable"] for k in ("poster", "background", "season")),
             "artwork_current_providers": dict(sorted(artwork_current_provider_counts.items())),
             "poster_bytes": poster_size,
             "background_bytes": background_size,

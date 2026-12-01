@@ -461,8 +461,9 @@ def test_processing_uses_storage_inventory_and_clears_retries(monkeypatch, tmp_p
     assert summaries["Movies"]["library_summary"]["storage_scope"] == "full inventory"
 
 
+@pytest.mark.parametrize("poster_status", ["present", "permission_denied", "directory"])
 def test_item_artwork_reconciliation_is_independent_of_action_counters(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, poster_status
 ):
     item = SimpleNamespace(
         ratingKey="1",
@@ -497,8 +498,22 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
             "artwork_providers": {"poster": "fanart"},
         }
 
+    probes = []
+    class Destination:
+        def stat(self):
+            probes.append(poster_status)
+            if poster_status == "permission_denied":
+                raise PermissionError("denied")
+            return (tmp_path if poster_status == "directory" else poster).stat()
+
+        def resolve(self):
+            return poster
+
+        def __fspath__(self):
+            return str(poster)
+
     def asset_path(_config, _meta, *, asset_type, **_kwargs):
-        return poster if asset_type == "poster" else background
+        return Destination() if asset_type == "poster" else background
 
     events = []
     monkeypatch.setattr(processing, "get_plex_metadata", metadata)
@@ -539,6 +554,12 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
         )
     )
 
+    assert probes == [poster_status]
+    if poster_status != "present":
+        assert stats["artwork_file_counts"] == {"expected": 2, "absent": 1, "unreadable": 1}
+        assert stats["file_counts_by_type"]["poster_unreadable"] == 1
+        assert events[-1][1]["unreadable"] == 1
+        return
     assert stats["artwork_file_counts"] == {
         "expected": 2,
         "present": 1,
@@ -551,11 +572,11 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
 
 def test_processing_identity_failure_and_inventory_helpers(monkeypatch, tmp_path):
     missing = tmp_path / "missing.yml"
-    assert processing._output_snapshot(missing) == (False, None)
+    assert processing._read_existing_metadata(missing, True) == ({}, (False, None))
     existing = tmp_path / "metadata.yml"
     existing.write_text("metadata: {}\n", encoding="utf-8")
-    assert processing._output_snapshot(existing)[0] is True
-    assert processing._read_existing_metadata(existing, True) == {"metadata": {}}
+    document, snapshot = processing._read_existing_metadata(existing, True)
+    assert snapshot[0] and document == {"metadata": {}}
 
     assert not processing.apply_cached_tmdb_recovery(None, {})
     meta = {"title": "Movie", "year": 2020, "library_type": "movie", "tmdb_id": "1"}

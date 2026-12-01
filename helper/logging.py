@@ -520,7 +520,7 @@ def log_tmdb_event(event, logger=None, **kwargs):
         "tmdb_retrying": "[TMDb] Retrying in {sleep_time}s... (Attempt {next_attempt}/{retries})",
         "tmdb_failed": "[TMDb] Failed after {retries} attempts for {url} with params {query}",
         "tmdb_cache_removals": "[Cache] Provider: TMDb | Expired entries removed: {expired} | Evictions: {evictions}",
-        "tmdb_cache_stats": "[Cache] Provider: TMDb | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries}",
+        "tmdb_cache_stats": "[Cache] Provider: TMDb | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries} | Access timestamp rows written: {touch_rows_written}",
         "tmdb_cache_degraded": "[Cache] Provider: TMDb | Status: Degraded | Fallback: Memory | Error: {error}",
     }
     levels = {
@@ -566,7 +566,7 @@ def log_fanart_event(event, logger=None, **kwargs):
         "fanart_request_failed": "[Fanart.tv] Request failed for {resource_type}:{resource_id} on attempt {attempt}/{retries}: {error}",
         "fanart_retrying": "[Fanart.tv] Retrying in {sleep_time}s (attempt {next_attempt}/{retries}).",
         "fanart_failed": "[Fanart.tv] Provider unavailable after {retries} attempts for {resource_type}:{resource_id}; continuing fallback.",
-        "fanart_cache_stats": "[Cache] Provider: Fanart.tv | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries}",
+        "fanart_cache_stats": "[Cache] Provider: Fanart.tv | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries} | Access timestamp rows written: {touch_rows_written}",
         "fanart_cache_degraded": "[Cache] Provider: Fanart.tv | Status: Degraded | Fallback: Memory | Error: {error}",
     }
     levels = {
@@ -614,7 +614,7 @@ def log_processing_event(event, logger=None, **kwargs):
         "processing_selection_summary": "[Processing] Selection summary for {library_name} | Selected: {selected} | Unchanged/not due: {skipped} | Causes: {causes}",
         "processing_ambiguous_editions": "[Processing] Unsafe duplicate editions in '{library_name}': {description}",
         "processing_ambiguous_editions_allowed": "[Processing] Ambiguous editions allowed in '{library_name}': {description}",
-        "processing_artwork_reconciliation": "[Artwork] {library_name} | {full_title} | Destination reconciliation | Expected: {expected} | Present: {present} | Absent: {absent}",
+        "processing_artwork_reconciliation": "[Artwork] {library_name} | {full_title} | Destination reconciliation | Expected: {expected} | Present: {present} | Absent: {absent} | Unreadable: {unreadable}",
     }
     levels = {
         "processing_no_item": "warning",
@@ -1865,7 +1865,7 @@ def log_final_summary(
             f"Artwork files | Scope: {reconciliation_scope} | Evaluated destinations: "
             f"{overall['artwork_file_expected']} | Present: "
             f"{overall['artwork_file_present']} | Absent: "
-            f"{overall['artwork_file_absent']}",
+            f"{overall['artwork_file_absent']} | Unreadable: {overall['artwork_file_unreadable']}",
             box_width,
         ))
     if artwork_enabled and current_providers:
@@ -1924,9 +1924,11 @@ def log_final_summary(
             present = file_counts.get(flag + "_present", 0)
             lane = f"{lib} / {label}"
             not_due = libsum.get(prefix + "_schedule_not_due", 0)
-            artwork_rows.append((lane, scheduled_count, not_due, evaluated, checked, present, checked - present))
+            unreadable = file_counts.get(flag + "_unreadable", 0)
+            absent = checked - present - unreadable
+            artwork_rows.append((lane, scheduled_count, not_due, evaluated, checked, present, absent, unreadable))
             if checked > present or libsum.get(prefix + "_failed"):
-                attention.append(f"{lane} | Absent: {checked - present:,} | Failed: {libsum.get(prefix + '_failed', 0):,}")
+                attention.append(f"{lane} | Absent: {absent:,} | Unreadable: {unreadable:,} | Failed: {libsum.get(prefix + '_failed', 0):,}")
             if scheduled_count - evaluated not in (0, not_due):
                 attention.append(f"{lane} | Scheduled: {scheduled_count:,} | Evaluated: {evaluated:,} | Difference: {scheduled_count - evaluated:+,}")
         season_count = summary.get("season_count")
@@ -2039,7 +2041,7 @@ def log_final_summary(
                 f"{libsum.get('storage_scope', 'processed items')} | "
                 f"Evaluated destinations: {libsum.get('artwork_file_expected', 0)} | "
                 f"Present: {libsum.get('artwork_file_present', 0)} | "
-                f"Absent: {libsum.get('artwork_file_absent', 0)}",
+                f"Absent: {libsum.get('artwork_file_absent', 0)} | Unreadable: {libsum.get('artwork_file_unreadable', 0)}",
                 box_width,
             ))
         library_current_providers = libsum.get("artwork_current_providers") or {}
@@ -2250,7 +2252,7 @@ def log_final_summary(
         if len(artwork_rows) > 1:
             artwork_rows.append(("Total", *map(sum, zip(*(row[1:] for row in artwork_rows), strict=True))))
         brief.extend(["Artwork · This run", *_summary_table(
-            ("Library / artwork", "Scheduled", "Not due", "Evaluated", "Checked", "Present", "Absent"),
+            ("Library / artwork", "Scheduled", "Not due", "Evaluated", "Checked", "Present", "Absent", "Unreadable"),
             [(name, *(f"{n:,}" for n in numbers)) for name, *numbers in artwork_rows])])
         changes = [f"Written: {artwork_written:,}", f"Unchanged: {artwork_unchanged:,}", f"Failed: {artwork_failed:,}"]
         changes.extend(f"{label}: {value:,}" for label, value in (

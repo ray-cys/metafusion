@@ -154,3 +154,27 @@ def test_episode_readback_reuses_parents_until_next_pass():
     with pytest.raises(KeyError):
         asyncio.run(follow.plex_node(config, session, "1", "episode:1:2"))
     assert "2" not in config["_readback_parent_cache"]
+
+
+def test_yaml_opening_read_and_concurrent_edit(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from modules.kometa import write_kometa_metadata
+
+    path = tmp_path / "movie_metadata.yml"
+    path.write_text("metadata: {}\n")
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def read(p):
+        reads.append(p)
+        return read_bytes(p)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    document, snapshot = processing._read_existing_metadata(path, True)
+    assert reads == [path]
+    edited = "metadata: {} # user edit\n"
+    path.write_text(edited)
+    with pytest.raises(RuntimeError, match="changed while"):
+        write_kometa_metadata(path, document, expected_snapshot=snapshot)
+    assert path.read_text() == edited
