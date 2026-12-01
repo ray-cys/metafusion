@@ -64,6 +64,23 @@ class InventoryIndex:
         return False if identity[0] in self.complete else None
 
 
+def _restored_entry(entry):
+    """JSON object keys are strings; restore canonical Kometa season/episode numbers."""
+    restored = copy.deepcopy(entry)
+    def numbered(mapping):
+        return {
+            int(k) if isinstance(k, str) and k.isascii() and k.isdecimal() and str(int(k)) == k else k: v
+            for k, v in mapping.items()
+        }
+    seasons = restored.get("seasons")
+    if isinstance(seasons, dict):
+        restored["seasons"] = numbered(seasons)
+        for season in seasons.values():
+            if isinstance(season, dict) and isinstance(season.get("episodes"), dict):
+                season["episodes"] = numbered(season["episodes"])
+    return restored
+
+
 def reconcile_kometa_metadata(config, inventories, *, complete):
     """Run even on incremental jobs, but never infer absence from partial scans.
 
@@ -95,15 +112,6 @@ def reconcile_kometa_metadata(config, inventories, *, complete):
         isinstance(state.get(k), dict) for k in ("owned", "deferred")
     ):
         raise ValueError("Unsupported Kometa reconciliation catalogue; originals preserved")
-    state = copy.deepcopy(state)
-    saved_state = copy.deepcopy(state)
-
-    def persist_state():
-        nonlocal saved_state
-        if state != saved_state:
-            atomic_write_json(state_path, state, backup=True)
-            saved_state = copy.deepcopy(state)
-
     for kind in ("movie", "tv"):
         records = [r for r in inventories if r.get("media_type") == kind]
         path = root / "metadata" / f"{kind}_metadata.yml"
@@ -117,13 +125,18 @@ def reconcile_kometa_metadata(config, inventories, *, complete):
         validate_metadata_document(document)
         snapshot = (True, hashlib.sha256(source).hexdigest())
         entries = document.get("metadata") or {}
+        catalogue_changed = kind not in state["owned"] or kind not in state["deferred"]
         owned = state["owned"].setdefault(kind, {})
         pending = state["deferred"].setdefault(kind, {})
         for name, claim in config.get("_kometa_generated_definitions", {}).get(kind, {}).items():
-            if name in entries and entries[name].get("match") == claim["match"]:
+            if name in entries and entries[name].get("match") == claim["match"] and owned.get(name) != claim:
                 owned[name] = copy.deepcopy(claim)
-        active = copy.deepcopy(entries)
-        compact = copy.deepcopy(pending)
+                catalogue_changed = True
+        # Reconciliation only adds/removes whole titles. Never edit the parsed
+        # entries in place or compare two mutable views to decide whether to write.
+        restore = {}
+        already_restored = set()
+        defer = {}
 
         def target(match, kind=kind):
             edition = match.get("edition")
@@ -141,10 +154,21 @@ def reconcile_kometa_metadata(config, inventories, *, complete):
         }
         for name, entry in pending.items():
             match = entry.get("match") or {}
-            if name in active or target(match) in current_matches:
-                continue  # Never overwrite a fresh/manual definition or alias.
+            if name in entries:
+                # A restart can occur after the YAML replacement and before catalogue
+                # compaction. Retire only an exact copy with a confirmed owner.
+                claim = owned.get(name, {})
+                scope = claim.get("scope")
+                if (claim.get("match") == match and scope in scoped_indexes
+                        and scope not in config.get("_held_inventory_scopes", ())
+                        and scoped_indexes[scope].present(match, kind) is True
+                        and _restored_entry(entry) == entries[name]):
+                    already_restored.add(name)
+                continue
+            if target(match) in current_matches:
+                continue  # Never overwrite a fresh/manual alias.
             if global_index.present(match, kind) is True:
-                active[name] = copy.deepcopy(entry)
+                restore[name] = _restored_entry(entry)
                 identity = _identity(match, kind)
                 matches = global_index.matches[identity]
                 libraries = {r.get("library_name") for r in matches}
@@ -154,7 +178,7 @@ def reconcile_kometa_metadata(config, inventories, *, complete):
                     "library": next(iter(libraries)) if len(libraries) == 1 else None,
                     "scope": next(iter(scopes)) if len(scopes) == 1 else None,
                 }
-                compact.pop(name, None)
+                catalogue_changed = True
                 result["restored"] += 1
                 result["actions"].append(f"Restored {kind} definition: {name}")
         for name, claim in list(owned.items()):
@@ -169,17 +193,19 @@ def reconcile_kometa_metadata(config, inventories, *, complete):
             held = scope in config.get("_held_inventory_scopes", ())
             present = index.present(match, kind) if index and not held else None
             if present is False:
-                compact[name] = copy.deepcopy(entries[name])
-                active.pop(name, None)
+                defer[name] = copy.deepcopy(entries[name])
                 result["deferred"] += 1
                 result["actions"].append(f"Deferred absent {kind} definition: {name}")
             elif present is None:
                 result["protected"] += 1
         # Durable preservation precedes YAML removal; restoration precedes prune.
-        pending.update(compact)
-        state["deferred"][kind] = pending
-        persist_state()
-        if active != entries:
+        pending.update(defer)
+        if catalogue_changed or defer:
+            atomic_write_json(state_path, state, backup=True)
+        active = entries
+        if restore or defer:
+            active = {name: entry for name, entry in entries.items() if name not in defer}
+            active.update(restore)
             document["metadata"] = active
             output = config.get("output", {})
             write_kometa_metadata(
@@ -191,8 +217,10 @@ def reconcile_kometa_metadata(config, inventories, *, complete):
             )
         if "_readback_documents" in config:
             config["_readback_documents"][kind] = active
-        state["deferred"][kind] = compact
-        persist_state()
+        if restore or already_restored:
+            for name in already_restored.union(restore):
+                del pending[name]
+            atomic_write_json(state_path, state, backup=True)
     result["status"] = "ok"
     result["catalogue_sha256"] = hashlib.sha256(
         json.dumps(state, sort_keys=True).encode()

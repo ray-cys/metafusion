@@ -189,3 +189,37 @@ def test_hold_preserves_owned_and_manual_compound_edition(tmp_path):
     result = module.reconcile_kometa_metadata(config, records, complete=True)
     assert result["protected"] == 1 and not result["actions"]
     assert path.read_bytes() == original
+
+
+def test_interrupt_after_yaml_restore_retires_only_an_exact_nested_copy(tmp_path, monkeypatch):
+    config, path, entry, records = setup(tmp_path, "tv")
+    entry["seasons"] = {1: {"episodes": {1: {"summary": "Saved episode"}}}}
+    document = read(path)
+    document["Owned"] = entry
+    path.write_text(yaml.safe_dump({"metadata": document}))
+    records[0]["tvdb_id"] = "2"
+    module.reconcile_kometa_metadata(config, records, complete=True)
+    records[0]["tvdb_id"] = "1"
+    writer = module.atomic_write_json
+
+    def fail_compaction(path, state, **kwargs):
+        if "Owned" not in state["deferred"]["tv"]:
+            raise OSError("interrupted after YAML replacement")
+        return writer(path, state, **kwargs)
+
+    monkeypatch.setattr(module, "atomic_write_json", fail_compaction)
+    with pytest.raises(OSError, match="interrupted"):
+        module.reconcile_kometa_metadata(config, records, complete=True)
+    assert read(path)["Owned"] == entry
+    monkeypatch.setattr(module, "atomic_write_json", writer)
+    state_path = tmp_path / ".metafusion/metadata-reconciliation.json"
+    document = read(path)
+    document["Owned"]["seasons"][1]["episodes"][1]["summary"] = "Manual edit"
+    path.write_text(yaml.safe_dump({"metadata": document}))
+    module.reconcile_kometa_metadata(config, records, complete=True)
+    assert json.loads(state_path.read_bytes())["deferred"]["tv"]["Owned"] == json.loads(json.dumps(entry))
+    assert read(path) == document
+    document["Owned"] = entry
+    path.write_text(yaml.safe_dump({"metadata": document}))
+    module.reconcile_kometa_metadata(config, records, complete=True)
+    assert json.loads(state_path.read_bytes())["deferred"]["tv"] == {}

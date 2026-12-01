@@ -178,3 +178,85 @@ def test_yaml_opening_read_and_concurrent_edit(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="changed while"):
         write_kometa_metadata(path, document, expected_snapshot=snapshot)
     assert path.read_text() == edited
+
+
+@pytest.mark.parametrize("collect_results,fail_second", [(True, False), (False, False), (False, True)])
+def test_nested_edit_is_isolated_and_committed_even_without_replacement(monkeypatch, tmp_path, collect_results, fail_second):
+    import yaml
+    from test_processing import FakeSection, config, feature_flags, metadata_for
+
+    flags = {**feature_flags(), "metadata_basic": True}
+    cfg = config(tmp_path, mode="kometa")
+    section = FakeSection([1, 2])
+    section.type = "show"
+    section.title = "Shows"
+    path = tmp_path / "metadata/tv_metadata.yml"
+    path.parent.mkdir()
+    original = {"seasons": {1: {"episodes": {1: {"summary": "Original"}}}}}
+    # An actual YAML anchor shares the episode object across both titles on load.
+    path.write_text(yaml.safe_dump({"metadata": {f"Movie {i} (2020)": original for i in [1, 2]}}))
+
+    async def meta(item, **kwargs):
+        return {**metadata_for(item), "library_type": "tv"}
+
+    async def edit(plex_item, existing_yaml_data, **kwargs):
+        entry = existing_yaml_data["metadata"][f"Movie {plex_item} (2020)"]
+        episode = entry["seasons"][1]["episodes"][1]
+        assert episode["summary"] == "Original"
+        if str(plex_item) == "1":
+            episode["summary"] = "Edited episode"
+        elif fail_second:
+            episode["summary"] = "Discard this edit"
+            raise RuntimeError("interrupted edit")
+        return {"metadata_action": "skipped"}
+
+    monkeypatch.setattr(processing, "get_plex_metadata", meta)
+    monkeypatch.setattr(processing, "process_item", edit)
+    # Use Plex-like objects for enabled-work selection.
+    class Item:
+        type = "show"
+        def __init__(self, key):
+            self.ratingKey = str(key)
+        def __str__(self):
+            return self.ratingKey
+    section._items = [Item(1), Item(2)]
+    run = processing.process_library(section, cfg, feature_flags=flags, collect_item_results=collect_results)
+    if fail_second:
+        with pytest.raises(processing.LibraryProcessingError, match="items failed"):
+            asyncio.run(run)
+    else:
+        assert len(asyncio.run(run)) == (2 if collect_results else 0)
+    entries = yaml.safe_load(path.read_text())["metadata"]
+    assert entries["Movie 1 (2020)"]["seasons"][1]["episodes"][1]["summary"] == "Edited episode"
+    assert entries["Movie 2 (2020)"] == original
+
+
+def test_raw_episode_released_and_extracted_evidence_reused(monkeypatch):
+    import gc
+    import weakref
+
+    from helper import plex
+
+    class Episode:
+        parentIndex = 0
+        index = 1
+        ratingKey = "101"
+        parentThumb = "/library/season-art"
+        media = []
+        title = "Special"
+        guids = []
+
+    refs = []
+    def episodes():
+        episode = Episode()
+        refs.append(weakref.ref(episode))
+        return [episode]
+
+    show = SimpleNamespace(type="show", title="Demo", ratingKey="100", guids=[], episodes=episodes)
+    monkeypatch.setattr(plex, "_plex_cache", {})
+    meta = asyncio.run(plex.get_plex_metadata(show))
+    gc.collect()
+    assert refs[0]() is None
+    assert meta["seasons_episodes"] == {0: [1]} and meta["child_inventory_complete"]
+    assert meta["episode_evidence"][0, 1]["title"] == "Special"
+    assert asyncio.run(plex.get_plex_metadata(show)) is meta and len(refs) == 1

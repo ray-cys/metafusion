@@ -799,7 +799,7 @@ async def process_library(
     season_cache=None, episode_cache=None, movie_cache=None, session=None, ignored_fields=None,
     full_scan=True, rating_keys=None, incremental_fingerprint=None,
     all_items=None, global_identity_counts=None, global_edition_counts=None,
-    explain_selection=False, change_rating_keys=None,
+    explain_selection=False, change_rating_keys=None, collect_item_results=True,
 ):
     global plex_metadata_dict
 
@@ -807,7 +807,7 @@ async def process_library(
     if ignored_fields is None:
         ignored_fields = {"runtime", "guest"}
     existing_yaml_data = {}
-    original_yaml_data = {}
+    output_changed = False
     normalized_metadata_order = 0
 
     if library_item_counts is not None:
@@ -1197,10 +1197,10 @@ async def process_library(
             except Exception as e:
                 log_processing_event("processing_failed_parse_yaml", output_path=output_path, error=str(e))
                 raise LibraryProcessingError(f"Unable to parse existing metadata file: {output_path}") from e
-            original_yaml_data = copy.deepcopy(existing_yaml_data)
-            remove_deprecated_metadata_fields(existing_yaml_data, library_type)
+            removed_fields = remove_deprecated_metadata_fields(existing_yaml_data, library_type)
             normalized_metadata_order = normalize_metadata_order(existing_yaml_data)
-            consolidated_metadata = existing_yaml_data if existing_yaml_data else {"metadata": {}}
+            output_changed = bool(removed_fields or normalized_metadata_order or not existing_yaml_data)
+            consolidated_metadata = existing_yaml_data or {"metadata": {}}
 
         existing_assets = set()
         failure_examples = []
@@ -1210,7 +1210,7 @@ async def process_library(
         pending_incremental = []
 
         async def process_and_collect(planned):
-            nonlocal poster_size, background_size, season_poster_size, total_asset_size
+            nonlocal consolidated_metadata, output_changed, poster_size, background_size, season_poster_size, total_asset_size
             nonlocal completed, incomplete, season_count, episode_count
             nonlocal meta_downloaded, meta_upgraded, meta_skipped, meta_failed
             nonlocal metadata_coverage_improved, metadata_coverage_regressed
@@ -1239,9 +1239,19 @@ async def process_library(
             )
             writable_state = persistent_recovery
             try:
+                # A worker may edit nested season, episode or tag values. Give it
+                # an isolated title only when it actually has metadata work.
+                working_entries = {}
+                entries = existing_yaml_data.get("metadata", {})
+                if entries and "metadata" in planned.reasons:
+                    item_meta = meta_by_rating_key.get(str(getattr(item, "ratingKey", item)))
+                    if item_meta:
+                        title_key = metadata_key_for_meta(item_meta)
+                        if title_key in entries:
+                            working_entries[title_key] = copy.deepcopy(entries[title_key])
                 stats = await process_item(
                     plex_item=item, consolidated_metadata=item_metadata, config=config,
-                    feature_flags=feature_flags, existing_yaml_data=existing_yaml_data,
+                    feature_flags=feature_flags, existing_yaml_data={"metadata": working_entries},
                     library_name=library_name, existing_assets=existing_assets,
                     session=session, ignored_fields=ignored_fields,
                     incremental_fingerprint=incremental_fingerprint,
@@ -1308,11 +1318,21 @@ async def process_library(
                     elif incremental_success:
                         successful_retry_keys.add(str(rating_key))
                 generated_entries = item_metadata.get("metadata", {})
+                # Include in-place edits even when a builder returns no replacement.
+                # No worker has a reference into the shared output document.
+                working_entries = {name: entry for name, entry in working_entries.items() if entry != entries[name]}
                 if isinstance(generated_entries, dict):
-                    consolidated_metadata.setdefault("metadata", {}).update(
-                        generated_entries
-                    )
-                all_stats.append(stats)
+                    working_entries.update(generated_entries)
+                for name, entry in working_entries.items():
+                    destination = consolidated_metadata.get("metadata", {})
+                    if name not in destination or destination[name] != entry:
+                        if consolidated_metadata is existing_yaml_data:
+                            destination = destination.copy()
+                            consolidated_metadata = {**existing_yaml_data, "metadata": destination}
+                        destination[name] = copy.deepcopy(entry)
+                        output_changed = True
+                if collect_item_results:
+                    all_stats.append(stats)
                 file_counts_by_type.update(stats.get("file_counts_by_type", {}))
                 file_counts = stats.get("artwork_file_counts") or {}
                 artwork_file_expected += int(file_counts.get("expected", 0) or 0)
@@ -1642,10 +1662,6 @@ async def process_library(
         if library_filesize is not None:
             library_filesize[library_name] = total_asset_size
 
-        output_changed = (
-            consolidated_metadata != original_yaml_data
-            or normalized_metadata_order > 0
-        )
         if (
             mode_check(config, "kometa")
             and not feature_flags["dry_run"]

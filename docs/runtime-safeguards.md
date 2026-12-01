@@ -264,3 +264,14 @@ configured cache lifetime, capped at 12 hours. At or above either threshold,
 the cap drops to one hour. Both intervals have a one-minute floor. Reading a
 cached response never extends its expiry. The DEBUG cache statistics include
 `Access timestamp rows written` to measure this bookkeeping during a run.
+
+Scheduled runs keep library totals and release each detailed item result after
+counting it. TV processing releases the raw Plex episode objects after extracting
+the episode and season information needed later in the run.
+
+Each Kometa metadata worker edits a private copy of its title. A change to a
+single episode is detected even when the input YAML uses an anchor to share data
+between titles. If a worker fails, its edits are discarded while successful
+titles can still be saved. Deferred entries stay in the recovery catalogue until
+the YAML write succeeds. After an interruption, reconciliation compares the full
+restored entry, including nested episodes, before clearing its recovery copy.

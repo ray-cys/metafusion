@@ -1656,9 +1656,9 @@ async def metafusion_main(config, logger):
                                 library_item_counts=library_item_counts,
                                 metadata_summaries=metadata_summaries,
                                 library_filesize=library_filesize,
-                                season_cache={},
-                                episode_cache={},
-                                movie_cache={},
+                                # Extraction keeps the normalized item in the per-run Plex cache.
+                                # Raw parts, episodes and seasons only need to live for one extraction.
+                                collect_item_results=False,
                                 session=session,
                                 feature_flags=library_flags,
                                 full_scan=section_full_scan,
