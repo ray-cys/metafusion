@@ -260,3 +260,74 @@ def test_raw_episode_released_and_extracted_evidence_reused(monkeypatch):
     assert meta["seasons_episodes"] == {0: [1]} and meta["child_inventory_complete"]
     assert meta["episode_evidence"][0, 1]["title"] == "Special"
     assert asyncio.run(plex.get_plex_metadata(show)) is meta and len(refs) == 1
+
+
+def test_processing_hands_unchanged_document_to_reconciliation(monkeypatch, tmp_path):
+    import yaml
+    from test_kometa_reconciliation import setup
+    from test_processing import FakeSection, config, feature_flags
+
+    from helper import kometa_reconciliation
+
+    reconciliation_config, path, _entry, records = setup(tmp_path)
+    # Both manual and owned entries already have canonical key order.
+    shared = {}
+    section = FakeSection([])
+    asyncio.run(processing.process_library(section, config(tmp_path, mode="kometa"),
+                                          feature_flags=feature_flags(), unchanged_documents=shared))
+    assert path in shared
+    reads = []
+    original = yaml.safe_load
+
+    def counted(source):
+        reads.append(source)
+        return original(source)
+
+    monkeypatch.setattr(yaml, "safe_load", counted)
+    reconciliation_config["_readback_documents"] = {}
+    for manual_edit in (False, True):
+        if manual_edit:
+            path.write_text(path.read_text().replace("manual addition retained", "manual addition revised"))
+        kometa_reconciliation.reconcile_kometa_metadata(reconciliation_config, records, complete=True,
+                                                        unchanged_documents=shared)
+        summary = reconciliation_config["_readback_documents"]["movie"]["Owned"]["summary"]
+        assert summary == ("manual addition revised" if manual_edit else "manual addition retained")
+        assert len(reads) == int(manual_edit)
+
+
+def test_destination_diagnostics_use_one_snapshot_and_recheck_new_owner(tmp_path):
+    import copy
+
+    from helper.diagnostics import write_destination_history_report
+    from helper.io import sha256_file
+    from helper.state_db import MediaStateStore
+
+    store = MediaStateStore(tmp_path / "meta_db")
+    try:
+        assets = tmp_path / "assets"
+        assets.mkdir()
+        old, new = assets / "old.jpg", assets / "new.jpg"
+        old.write_bytes(b"original")
+        new.write_bytes(b"replacement")
+        store["movie:1"] = {"poster_path": str(new), "poster_checksum": sha256_file(new)}
+        store.flush()
+        queries = []
+        store._connection.set_trace_callback(queries.append)
+        snapshot = dict(store.items())
+        cfg = {"settings": {"path": str(tmp_path)}}
+        assert write_destination_history_report(store, snapshot=snapshot, config=cfg) is None
+        assert sum("SELECT cache_key, payload FROM media_state" in q for q in queries) == 1
+        entry = store["movie:1"]
+        entry["destination_history"] = [{"asset_type": "poster", "previous_destination": str(old),
+                                         "new_destination": str(new), "previous_checksum": sha256_file(old)}]
+        store["movie:1"] = entry
+        snapshot = dict(store.items())
+        original = copy.deepcopy(snapshot)
+        store["movie:2"] = {"poster_path": str(old)}
+        store["movie:1"] = {**entry, "title": "New title"}
+        write_destination_history_report(store, snapshot=snapshot, config=cfg, base_dir=tmp_path)
+        assert old.read_bytes() == b"original" and snapshot == original
+        assert store["movie:1"]["title"] == "New title"
+        assert "still claimed" in store["movie:1"]["destination_history"][0]["reconciliation_reason"]
+    finally:
+        store.close()

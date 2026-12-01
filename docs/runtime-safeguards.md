@@ -275,3 +275,14 @@ between titles. If a worker fails, its edits are discarded while successful
 titles can still be saved. Deferred entries stay in the recovery catalogue until
 the YAML write succeeds. After an interruption, reconciliation compares the full
 restored entry, including nested episodes, before clearing its recovery copy.
+
+At the end of a run, artwork-gap and destination-history diagnostics share one
+snapshot of SQLite media state. When a destination-history entry needs attention,
+MetaFusion reads the current title record. Before removing an obsolete file it
+also checks live ownership and both file checksums. A new claim preserves the file.
+
+During Kometa reconciliation, MetaFusion reads the current YAML bytes and checks
+their SHA-256 checksum. If library processing left that file unchanged and the
+checksum still matches, reconciliation reuses the parsed document from this run.
+A changed file is parsed again. Reconciliation still validates the document and
+checks for intervening edits before replacing it.

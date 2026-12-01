@@ -1074,6 +1074,7 @@ def missed_schedule_due(run_times, recent_runs, max_hours=24, now=None):
 
 
 async def metafusion_main(config, logger):
+    unchanged_documents = {}
     _plex_cache.clear()
     plex_metadata_dict.clear()
     try:
@@ -1659,6 +1660,7 @@ async def metafusion_main(config, logger):
                                 # Extraction keeps the normalized item in the per-run Plex cache.
                                 # Raw parts, episodes and seasons only need to live for one extraction.
                                 collect_item_results=False,
+                                unchanged_documents=unchanged_documents,
                                 session=session,
                                 feature_flags=library_flags,
                                 full_scan=section_full_scan,
@@ -1863,7 +1865,9 @@ async def metafusion_main(config, logger):
                 config,
                 [{**record, "library_name": name, "scope": reconciliation_scopes.get(name)} for name, records in section_inventory_records.items() for record in records],
                 complete=not failures and not targeted and not missing_discovered_libraries,
+                unchanged_documents=unchanged_documents,
             )
+            unchanged_documents.clear()
             logger.info("[Kometa] Metadata reconciliation | %s", reconciliation)
 
             if not targeted:
@@ -2040,7 +2044,8 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 log_main_event("main_unhandled_exception", error=error, logger=logger)
             if not config.get("settings", {}).get("dry_run", False):
                 try:
-                    cache_snapshot = dict(load_cache().items())
+                    media_store = load_cache()
+                    cache_snapshot = dict(media_store.items())
                     recorded_gaps = recorded_missing_artwork_gaps(
                         cache_snapshot,
                         config,
@@ -2063,7 +2068,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
                     )
                     write_artwork_gap_report(config.get("_artwork_gaps"), snapshot=gap_snapshot, record_only=True)
                     log_artwork_gap_snapshot(logger, gap_snapshot, "--export-report artwork-gaps")
-                    write_destination_history_report(load_cache(), config=config, record_only=True)
+                    write_destination_history_report(media_store, snapshot=cache_snapshot, config=config, record_only=True)
                     reconcile_identity_reviews(config.get("_artwork_gaps"))
                     audit_policy = config.get("output", {}).get(
                         "adoption_audit", "anomalies"

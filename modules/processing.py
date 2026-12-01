@@ -799,7 +799,7 @@ async def process_library(
     season_cache=None, episode_cache=None, movie_cache=None, session=None, ignored_fields=None,
     full_scan=True, rating_keys=None, incremental_fingerprint=None,
     all_items=None, global_identity_counts=None, global_edition_counts=None,
-    explain_selection=False, change_rating_keys=None, collect_item_results=True,
+    explain_selection=False, change_rating_keys=None, collect_item_results=True, unchanged_documents=None,
 ):
     global plex_metadata_dict
 
@@ -1190,6 +1190,8 @@ async def process_library(
             if not feature_flags["dry_run"]:
                 metadata_dir.mkdir(parents=True, exist_ok=True)
             output_path = metadata_dir / f"{library_type}_metadata.yml"
+            if unchanged_documents is not None:
+                unchanged_documents.pop(output_path, None)
             try:
                 existing_yaml_data, output_snapshot = await asyncio.to_thread(
                     _read_existing_metadata, output_path, config.get("output", {}).get("validate_schema", True)
@@ -1697,6 +1699,9 @@ async def process_library(
                 ) from e
         elif mode_check(config, "kometa") and feature_flags["dry_run"]:
             log_processing_event("processing_metadata_dry_run", library_name=library_name)
+
+        if unchanged_documents is not None and output_snapshot and output_snapshot[0] and not output_changed:
+            unchanged_documents[output_path] = (output_snapshot, existing_yaml_data)
 
         for meta, metadata_pending_count, plex_child_fingerprint in pending_incremental:
             if not meta:

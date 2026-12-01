@@ -81,7 +81,7 @@ def _restored_entry(entry):
     return restored
 
 
-def reconcile_kometa_metadata(config, inventories, *, complete):
+def reconcile_kometa_metadata(config, inventories, *, complete, unchanged_documents=None):
     """Run even on incremental jobs, but never infer absence from partial scans.
 
     Freshly generated entries establish ownership. Restore deferred definitions
@@ -121,9 +121,13 @@ def reconcile_kometa_metadata(config, inventories, *, complete):
             source = path.read_bytes()
         except FileNotFoundError:
             continue
-        document = yaml.safe_load(source) or {}
-        validate_metadata_document(document)
         snapshot = (True, hashlib.sha256(source).hexdigest())
+        cached = (unchanged_documents or {}).get(path)
+        if cached and cached[0] == snapshot:
+            document = cached[1]
+        else:
+            document = yaml.safe_load(source) or {}
+        validate_metadata_document(document)
         entries = document.get("metadata") or {}
         catalogue_changed = kind not in state["owned"] or kind not in state["deferred"]
         owned = state["owned"].setdefault(kind, {})
