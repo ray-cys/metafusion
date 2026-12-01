@@ -1345,6 +1345,61 @@ class MediaStateStore(MutableMapping):
                     records.append(dict(row))
         return records
 
+    def destination_claimed(self, destination):
+        """Check the current destination index and the unflushed session overlay."""
+        path = str(destination)
+        overlays = self._memory | self._pending
+        for key, entry in overlays.items():
+            if key not in self._deleted and any(
+                row[6] == path for row in _asset_rows(key, entry, entry.get("seasons"))
+            ):
+                return True
+        if self._connection is None:
+            return False
+        try:
+            owners = self._connection.execute(
+                "SELECT cache_key FROM asset_ownership WHERE destination = ?", (path,)
+            )
+            return any(row[0] not in overlays and row[0] not in self._deleted for row in owners)
+        except sqlite3.OperationalError:
+            # Older read-only databases may lack the index table.
+            return None
+
+    def _sync_child_rows(self, key, entry, seasons):
+        connection = self._connection
+        old_seasons = dict(connection.execute(
+            "SELECT season_number, payload FROM season_state WHERE cache_key = ?", (key,)
+        ))
+        for number, season in (seasons or {}).items():
+            if not isinstance(season, dict):
+                continue
+            number = str(number)
+            payload = _json_dump(season)
+            if old_seasons.pop(number, None) != payload:
+                connection.execute(
+                    "INSERT INTO season_state(cache_key, season_number, payload) VALUES (?, ?, ?) "
+                    "ON CONFLICT(cache_key, season_number) DO UPDATE SET payload=excluded.payload",
+                    (key, number, payload),
+                )
+        connection.executemany("DELETE FROM season_state WHERE cache_key=? AND season_number=?",
+                               ((key, number) for number in old_seasons))
+
+        old_assets = {(row[3], row[4]): tuple(row) for row in connection.execute(
+            "SELECT cache_key, media_type, tmdb_id, asset_type, season_number, source_path, destination, checksum "
+            "FROM asset_ownership WHERE cache_key = ?", (key,)
+        )}
+        for row in _asset_rows(key, entry, seasons):
+            if old_assets.pop((row[3], row[4]), None) != row:
+                connection.execute(
+                    "INSERT INTO asset_ownership(cache_key, media_type, tmdb_id, asset_type, season_number, "
+                    "source_path, destination, checksum) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(cache_key, asset_type, season_number) DO UPDATE SET media_type=excluded.media_type, "
+                    "tmdb_id=excluded.tmdb_id, source_path=excluded.source_path, destination=excluded.destination, "
+                    "checksum=excluded.checksum", row,
+                )
+        connection.executemany("DELETE FROM asset_ownership WHERE cache_key=? AND asset_type=? AND season_number=?",
+                               ((key, kind, number) for kind, number in old_assets))
+
     def flush(self):
         if (
             not self.writable
@@ -1402,31 +1457,7 @@ class MediaStateStore(MutableMapping):
                             _json_dump(entry),
                         ),
                     )
-                    self._connection.execute(
-                        "DELETE FROM season_state WHERE cache_key = ?", (key,)
-                    )
-                    if isinstance(seasons, dict):
-                        self._connection.executemany(
-                            "INSERT INTO season_state(cache_key, season_number, payload) "
-                            "VALUES (?, ?, ?)",
-                            (
-                                (key, str(number), _json_dump(season_entry))
-                                for number, season_entry in seasons.items()
-                                if isinstance(season_entry, dict)
-                            ),
-                        )
-                    self._connection.execute(
-                        "DELETE FROM asset_ownership WHERE cache_key = ?", (key,)
-                    )
-                    asset_rows = _asset_rows(key, entry, seasons)
-                    if asset_rows:
-                        self._connection.executemany(
-                            "INSERT INTO asset_ownership("
-                            "cache_key, media_type, tmdb_id, asset_type, "
-                            "season_number, source_path, destination, checksum) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            asset_rows,
-                        )
+                    self._sync_child_rows(key, entry, seasons)
             self._pending.clear()
             self._deleted.clear()
             return True

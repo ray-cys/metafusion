@@ -2,8 +2,8 @@ import asyncio
 import copy
 from contextvars import ContextVar
 from datetime import datetime
+from pathlib import Path
 
-from helper.asset_registry import normalize_destination
 from helper.logging import log_cache_event
 from helper.state_db import STATE_DATABASE, MediaStateStore
 
@@ -106,8 +106,9 @@ def _record_destination_change(
 ):
     if not previous or not current:
         return
-    old_path = normalize_destination(previous)
-    new_path = normalize_destination(current)
+    # Preserve the original path so reconciliation can recognize a symlink.
+    old_path = str(Path(previous).expanduser().absolute())
+    new_path = str(Path(current).expanduser().absolute())
     if not old_path or old_path == new_path:
         return
     history = entry.get("destination_history")

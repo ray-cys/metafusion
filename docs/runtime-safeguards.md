@@ -286,3 +286,19 @@ their SHA-256 checksum. If library processing left that file unchanged and the
 checksum still matches, reconciliation reuses the parsed document from this run.
 A changed file is parsed again. Reconciliation still validates the document and
 checks for intervening edits before replacing it.
+
+When artwork moves, destination history retains the original pathname. Cleanup
+preserves symbolic links and checks both the old file and its replacement
+against the configured managed roots. It rechecks file identity after hashing
+and checks the SQLite destination index, including unflushed ownership changes,
+before removal. If the index is unavailable it checks the full media state.
+
+SQLite commits season and artwork ownership changes in the same transaction as
+their title. Changing only a show timestamp does not rewrite its season or
+ownership rows. An interrupted transaction can be retried as a unit.
+
+The storage summary measures database files and available filesystem space on
+every run. Logs, reports, and quarantine totals are sampled at startup's first
+summary, on the first summary each local day, and after a change to the cleanup
+quarantine directory. The summary prints the sample time. This cache is held
+in memory and requires no configuration.

@@ -4,6 +4,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import sys
 import time
 from collections import Counter
@@ -1600,8 +1601,9 @@ def _file_group_bytes(paths):
     total = 0
     for path in paths:
         try:
-            if path.is_file():
-                total += path.stat().st_size
+            info = path.stat()
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
         except OSError:
             continue
     return total
@@ -1619,12 +1621,33 @@ def _runtime_storage_bytes():
         result[label] = _file_group_bytes(
             [path, Path(f"{path}-wal"), Path(f"{path}-shm")]
         )
-    result["Logs"] = _file_group_bytes(LOGS_DIR.glob("*"))
-    result["Reports"] = _file_group_bytes((BASE_CONFIG_DIR / "reports").glob("*"))
-    result["Quarantine"] = _file_group_bytes(
-        (BASE_CONFIG_DIR / "quarantine").rglob("*")
-    )
     return result
+
+
+_directory_sample = None
+
+
+def _diagnostic_storage_sample():
+    global _directory_sample
+    now = datetime.datetime.now().astimezone()
+    quarantine = BASE_CONFIG_DIR / "quarantine"
+    quarantine_stamp: tuple[int, int, int, int] | str | None
+    try:
+        info = (quarantine / "cleanup").stat()
+        quarantine_stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+    except FileNotFoundError:
+        quarantine_stamp = None
+    except OSError:
+        quarantine_stamp = "unreadable"
+    key = (BASE_CONFIG_DIR, LOGS_DIR, now.date(), quarantine_stamp)
+    if _directory_sample is None or _directory_sample[0] != key:
+        sizes = {
+            "Logs": _file_group_bytes(LOGS_DIR.glob("*")),
+            "Reports": _file_group_bytes((BASE_CONFIG_DIR / "reports").glob("*")),
+            "Quarantine": _file_group_bytes(quarantine.rglob("*")),
+        }
+        _directory_sample = (key, now, sizes)
+    return _directory_sample[1], _directory_sample[2]
 
 
 def _nearest_existing_path(path):
@@ -2086,7 +2109,9 @@ def log_final_summary(
             )
         )
 
-    runtime_storage = _runtime_storage_bytes()
+    measured_at, directory_sizes = _diagnostic_storage_sample()
+    sample_label = f"Logs/reports/quarantine measured: {measured_at:%Y-%m-%d %H:%M %z}"
+    runtime_storage = {**_runtime_storage_bytes(), **directory_sizes}
     lines.extend(
         box_line(
             "Runtime storage | "
@@ -2094,7 +2119,7 @@ def log_final_summary(
                 f"{label}: {human_readable_size(size)}"
                 for label, size in runtime_storage.items()
             )
-            + f" | Total: {human_readable_size(sum(runtime_storage.values()))}"
+            + f" | Total: {human_readable_size(sum(runtime_storage.values()))} | {sample_label}"
         )
     )
     for mount in _storage_mounts(config):
@@ -2266,7 +2291,7 @@ def log_final_summary(
         brief.append(f"Scan | {name} | Reason: {reason} | Next eligible slot: {_local_slot(scheduled)}")
     if config.get("_readback_summary"):
         brief.append(config["_readback_summary"])
-    brief.extend(["Storage", *storage_rows, f"Runtime: {human_readable_size(sum(runtime_storage.values()))}"])
+    brief.extend(["Storage", *storage_rows, f"Runtime: {human_readable_size(sum(runtime_storage.values()))} | {sample_label}"])
     for line in brief:
         logger.info(f"[Summary] {line}")
     for line in lines:

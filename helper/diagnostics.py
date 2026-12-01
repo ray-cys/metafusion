@@ -1171,6 +1171,22 @@ def _current_asset_destinations(cache):
     return destinations
 
 
+def _destination_claimed(cache, path):
+    if hasattr(cache, "destination_claimed"):
+        claimed = cache.destination_claimed(path)
+        if claimed is not None:
+            return claimed
+    return path in _current_asset_destinations(cache)
+
+
+def _stat_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+def _file_identity(path):
+    return _stat_identity(path.lstat())
+
+
 def _reconcile_managed_destination(
     event,
     config,
@@ -1183,10 +1199,12 @@ def _reconcile_managed_destination(
         return "preserved", "reconciliation was not enabled"
     if str(config.get("assets", {}).get("update_policy", "managed")).lower() != "managed":
         return "preserved", "artwork policy is not managed"
-    old_path = Path(str(event.get("previous_destination") or "")).resolve(
-        strict=False
-    )
-    new_path = Path(str(event.get("new_destination") or "")).resolve(strict=False)
+    old_input = Path(str(event.get("previous_destination") or ""))
+    new_input = Path(str(event.get("new_destination") or ""))
+    if old_input.is_symlink() or new_input.is_symlink():
+        return "preserved", "artwork destination is a symbolic link"
+    old_path = old_input.resolve(strict=False)
+    new_path = new_input.resolve(strict=False)
     if old_path == new_path:
         return "preserved", "old and current destinations resolve to the same file"
     if old_path in (claimed_destinations or set()):
@@ -1194,6 +1212,14 @@ def _reconcile_managed_destination(
     roots = _managed_asset_roots(config)
     if not any(old_path.is_relative_to(root) for root in roots):
         return "preserved", "old destination is outside configured managed roots"
+    if not any(new_path.is_relative_to(root) for root in roots):
+        return "preserved", "current destination is outside configured managed roots"
+    for original in (old_input, new_input):
+        for directory in original.absolute().parents:
+            if directory.resolve() in roots:
+                break
+            if directory.is_symlink():
+                return "preserved", "artwork directory is a symbolic link"
     if not new_path.is_file() or new_path.is_symlink():
         return "preserved", "current destination is not a regular installed file"
     if not old_path.exists():
@@ -1206,13 +1232,23 @@ def _reconcile_managed_destination(
     if not current_checksum:
         return "preserved", "no current managed checksum is available"
     try:
+        identities = (_file_identity(old_input), _file_identity(new_input))
         if sha256_file(new_path) != str(current_checksum):
             return "preserved", "current destination no longer matches managed state"
         if sha256_file(old_path) != previous_checksum:
             return "preserved", "old destination was modified after MetaFusion wrote it"
-        if live_cache is not None and old_path in _current_asset_destinations(live_cache):
+        if live_cache is not None and _destination_claimed(live_cache, old_path):
             return "preserved", "old destination is still claimed by managed state"
-        old_path.unlink()
+        parent_fd = os.open(old_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            current = os.stat(old_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (old_input.resolve() != old_path or new_input.resolve() != new_path
+                    or _stat_identity(current) != identities[0]
+                    or identities != (_file_identity(old_input), _file_identity(new_input))):
+                return "preserved", "artwork changed during verification"
+            os.unlink(old_path.name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
     except OSError as error:
         return "preserved", f"safe removal failed: {type(error).__name__}"
     return "removed", "checksum-proven obsolete managed destination"
@@ -1260,6 +1296,7 @@ def write_destination_history_report(
         "",
     ]
     results = []
+    # Resolve snapshot aliases once per batch. The final per-file check uses the live index.
     claimed_destinations = _current_asset_destinations(source)
     changed = {}
     for cache_key, entry, event in sorted(

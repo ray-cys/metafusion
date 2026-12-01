@@ -452,7 +452,7 @@ def test_storage_helpers_and_full_summary_cover_plex_provider_paths(tmp_path, mo
 
 def test_storage_helpers_tolerate_os_errors_and_missing_mounts(monkeypatch, tmp_path):
     class BrokenFile:
-        def is_file(self):
+        def stat(self):
             raise OSError("unreadable")
 
     class BrokenMount:
