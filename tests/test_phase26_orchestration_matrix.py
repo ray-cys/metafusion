@@ -780,6 +780,7 @@ def test_private_lock_released_after_cache_initialization_failure(monkeypatch, t
 
 
 def test_tv_library_audit_integrates_order_and_inventory_guard(monkeypatch, tmp_path):
+    monkeypatch.setattr("helper.state_db.STATE_DATABASE", tmp_path / "meta_db")
     show = _Section("Shows", "show", [_item("20", "show")])
     _patch_runtime(monkeypatch, [show], ["Shows"], [{"title": "Shows", "type": "show"}],
                    inventory={"Shows": [_record("20", "tv")]})

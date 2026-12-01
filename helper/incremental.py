@@ -576,7 +576,8 @@ def _season_destination_records(item, cached, live_numbers=None):
     if not isinstance(seasons, dict):
         seasons = {}
     if live_numbers is not None:
-        return [seasons.get(str(n), seasons.get(n)) or cached for n in live_numbers], False
+        fallback = cached if not seasons and cached.get("season_last_checked") else None
+        return [seasons.get(str(n), seasons.get(n, fallback)) for n in live_numbers], False
     inventory_counts = []
     for field_name in ("seasonCount", "childCount"):
         raw_value = getattr(item, field_name, None)

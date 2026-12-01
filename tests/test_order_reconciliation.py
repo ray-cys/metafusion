@@ -406,6 +406,9 @@ def test_split_broadcast_preserves_local_metadata_and_reports_reason(monkeypatch
     assert ep.verified_group(meta, group, {(1, 4)}, {(1, 2)})["episodes"] == {(1, 4): {"id": 4}}
     def decide():
         return ep.slot_evidence(meta, (1, 2), {1: one, 3: three}, 2, {}, {})
+    second["tmdb_id"] = "3"
+    assert decide() == "conflict"
+    second["tmdb_id"] = "999"
     second["title"] = "Unrelated"
     assert decide() == "missing"
     one["name"] = first["title"] = "The Other Side of This Life"

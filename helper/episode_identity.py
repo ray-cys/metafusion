@@ -42,6 +42,8 @@ def slot_evidence(meta, pair, indexed, number, overrides, reviews):
     result = episode_evidence(local, source)
     if result != "missing" or overrides or number != pair[1] or number + 1 not in indexed:
         return result
+    if local.get("tmdb_id") and any(str(e.get("id")) == str(local["tmdb_id"]) for e in indexed.values()):
+        return "conflict"
     first = indexed.get(number - 1, {})
     previous = evidence.get((pair[0], number - 1), {})
     date = first.get("air_date")

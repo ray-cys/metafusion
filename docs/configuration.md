@@ -250,6 +250,38 @@ only which TMDb episode supplies metadata; generated output remains under the
 original Plex season and episode number. Add overrides only after confirming a
 stable provider mismatch.
 
+### Reviewed episode IDs
+
+When Plex has the correct episode title, date and number but a stale TMDb episode ID,
+a reviewed binding can identify that specific Plex episode. Compare the media file
+with the provider listing before adding the binding under the show's TMDb ID.
+
+```yaml
+tmdb:
+  episode_overrides:
+    "tmdb:230935":
+      S01E04:
+        season: 1
+        episode: 4
+        review:
+          rating_key: "65470"        # Replace with your local Plex episode key
+          plex_tmdb_id: "6156131"    # ID currently attached to that Plex episode
+          tmdb_id: "6156130"         # Verified TMDb episode at the target slot
+          title: Leopards
+          air_date: "2025-07-11"
+```
+
+Run `--mapping-diagnose --library "TV Shows" --rating-key SHOW_KEY` to see the
+decision for each episode. A reviewed binding requires matching titles and dates
+on both sides. A changed identity returns to review. If Plex corrects its ID,
+the episode qualifies as a direct match.
+
+A Plex second part can also occupy a gap inside a TMDb season. When the preceding
+episode matches the combined broadcast by identity, date and title, and the second
+part has the same air date and a corroborating title, the diagnostic reports
+`split_preserved`. MetaFusion keeps that part's metadata and continues processing
+the show. A missing slot alone is insufficient evidence.
+
 ## Artwork selection
 
 The `MAX` settings are preferred high-resolution thresholds, not hard download
@@ -318,35 +350,3 @@ Only `image_upgrades` and `plex_metadata` are accepted inside a library
 override. `ASSET_UPDATE_POLICY` remains global. Blank per-type artwork values
 inherit `IMAGE_UPGRADE_DAYS`. `--doctor` rejects unknown override keys,
 invalid policies, and library overwrite settings without acknowledgement.
-
-### Reviewed episode IDs
-
-When Plex has the correct episode title, date and number but a stale TMDb episode ID,
-a reviewed binding can identify that specific Plex episode. Compare the media file
-with the provider listing before adding the binding under the show's TMDb ID.
-
-```yaml
-tmdb:
-  episode_overrides:
-    "tmdb:230935":
-      S01E04:
-        season: 1
-        episode: 4
-        review:
-          rating_key: "65470"        # Replace with your local Plex episode key
-          plex_tmdb_id: "6156131"    # ID currently attached to that Plex episode
-          tmdb_id: "6156130"         # Verified TMDb episode at the target slot
-          title: Leopards
-          air_date: "2025-07-11"
-```
-
-Run `--mapping-diagnose --library "TV Shows" --rating-key SHOW_KEY` to see the
-decision for each episode. A reviewed binding requires matching titles and dates
-on both sides. A changed identity returns to review. If Plex corrects its ID,
-the episode qualifies as a direct match.
-
-A Plex second part can also occupy a gap inside a TMDb season. When the preceding
-episode matches the combined broadcast by identity, date and title, and the second
-part has the same air date and a corroborating title, the diagnostic reports
-`split_preserved`. MetaFusion keeps that part's metadata and continues processing
-the show. A missing slot alone is insufficient evidence.
