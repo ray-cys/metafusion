@@ -148,7 +148,12 @@ from helper.recovery import (
     create_recovery_bundle,
     verify_recovery_bundle,
 )
-from helper.report_archive import RECORDED_REPORTS, export_recorded_report, sweep_reports
+from helper.report_archive import (
+    RECORDED_REPORTS,
+    export_recorded_report,
+    record_run_selection,
+    sweep_reports,
+)
 from helper.reporting import configure_reporting
 from helper.run_history import write_run_history_report
 from helper.runtime import (
@@ -1281,6 +1286,9 @@ async def metafusion_main(config, logger):
                     + ", ".join(sorted(missing_selected))
                 )
 
+            if "_run_selection" in config:
+                config["_run_selection_libraries"] = [section.title for section in sections] + sorted(missing_selected)
+                config["_run_selection_extensions"] = sorted(formula1_names)
             if not sections and not formula1_sections:
                 log_main_event("main_no_libraries")
                 failures.append("No configured Plex libraries were available")
@@ -1667,6 +1675,7 @@ async def metafusion_main(config, logger):
                                 rating_keys=execution.get("rating_keys"),
                                 incremental_fingerprint=config_fingerprint(library_config),
                                 all_items=selected_inventory,
+                                library_available=len(inventory),
                                 global_identity_counts=identity_counts,
                                 global_edition_counts=edition_counts,
                                 explain_selection=explain_selection,
@@ -1982,6 +1991,9 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_provider_shapes"] = {}
     config["_job_library_results"] = {}
     config["_artwork_gaps"] = []
+    config["_run_selection"] = {}
+    config["_run_selection_libraries"] = []
+    config["_run_selection_extensions"] = []
     config["_artwork_evaluations"] = []
     config["_asset_audit_records"] = []
     config["_library_audit_records"] = []
@@ -2210,6 +2222,18 @@ def run_metafusion_job(config, logger, runtime_status=None):
             log_performance_summary(logger, performance_tracker)
             tmdb_response_cache.reset_memory()
             fanart_response_cache.reset_memory()
+        if not config.get("settings", {}).get("dry_run", False):
+            try:
+                record_run_selection(
+                    config["_run_selection"],
+                    mode=config.get("settings", {}).get("mode", "unknown"),
+                    commit=build_info()["commit"],
+                    success=success,
+                    expected_libraries=config["_run_selection_libraries"],
+                    extension_libraries=config["_run_selection_extensions"],
+                )
+            except (OSError, StateDatabaseError) as caught:
+                logger.warning("[Diagnostics] Unable to record run selection: %s", caught)
         try:
             if not config.get("settings", {}).get("dry_run", False):
                 try:

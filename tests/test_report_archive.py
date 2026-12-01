@@ -90,6 +90,7 @@ def test_recorded_exports_no_live_writes(tmp_path, monkeypatch, capsys):
         reporter.enabled
         and plex_metadata.finish_plex_metadata_run(config, record_only=True) is None
     )
+    report_archive.record_run_selection({}, mode="plex", commit="abc", success=False, expected_libraries=["Movies"])
     assert not (tmp_path / "reports").exists()
     monkeypatch.setattr(
         diagnostics,
@@ -144,3 +145,24 @@ def test_historical_verification_expires_without_reopening_old_findings(tmp_path
     publish_findings({}, True, path=db, base_dir=tmp_path, now=NOW)
     assert state_db.load_application_record("findings_audit_receipts", path=db) == {name: True}
     assert json.loads((folder / "findings-latest.json").read_text())["open"] == []
+
+
+def test_run_selection_exports_all_library_totals_and_partial_scope(tmp_path):
+    db = tmp_path / "state"
+    report_archive.record_run_selection({
+        "Movies": {"scan": "incremental", "available": 9, "eligible": 9, "selected": 2,
+                   "causes": {"poster_refresh_due": 2}, "operations": {"poster": 2}},
+        "TV Shows": {"scan": "incremental", "available": 7, "eligible": 7, "selected": 1,
+                     "causes": {"poster_refresh_due": 1, "plex_updated_at_changed": 1},
+                     "operations": {"metadata": 1, "poster": 1}},
+    }, mode="kometa", commit="abc", success=False,
+        expected_libraries=["Movies", "TV Shows", "Unavailable"], extension_libraries=["Sports"], path=db)
+    snap = state_db.load_application_record("report_snapshot:run-selection", path=db)
+    assert snap["data"]["totals"] == {"available": 16, "eligible": 16, "selected": 3,
+                                     "causes": {"poster_refresh_due": 3, "plex_updated_at_changed": 1},
+                                     "operations": {"metadata": 1, "poster": 3}}
+    assert snap["data"]["libraries_without_plan"] == ["Unavailable"]
+    assert snap["data"]["extension_libraries"] == ["Sports"]
+    path = report_archive.export_recorded_report("run-selection", tmp_path, path=db)
+    assert "Sports" in path.read_text()
+    assert "Result incomplete" in path.read_text()

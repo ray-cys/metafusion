@@ -3,7 +3,7 @@
 import re
 from collections import defaultdict
 
-RECORDED_REPORTS = ("artwork-gaps", "adoption-audit", "destination-history", "plex-metadata")
+RECORDED_REPORTS = ("artwork-gaps", "adoption-audit", "destination-history", "plex-metadata", "run-selection")
 AUDITS = {"plex-artwork-verification", "kometa-application-audit"}
 REPORT_TYPES = (
     AUDITS

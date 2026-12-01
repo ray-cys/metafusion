@@ -18,7 +18,18 @@ Review it for open issues and verified recoveries. Use `--export-report` to writ
 | `--export-report adoption-audit` | Most recent run with verification records meeting the adoption audit policy. |
 | `--export-report destination-history` | Most recent run that reconciled renamed artwork destinations. Exporting reads the saved decisions. |
 | `--export-report plex-metadata` | Latest recorded direct Plex metadata run, including field actions and policy skips. |
+| `--export-report run-selection` | Latest recorded run plan with totals and selection reasons for all libraries. |
 | `--export-report unresolved-work` or `--identity-review-queue` | Current SQLite ledger or review queue. |
+
+Use `docker exec metafusion metafusion --export-report run-selection` to see
+why titles were selected across the whole run. The report counts available,
+eligible, and selected titles by library, then shows the triggers and operations
+for each library and in total. One title can have several triggers, so the
+trigger counts can exceed the selected count. Libraries without a recorded plan
+and libraries routed to the Formula 1 extension are identified in the report.
+This is a record of what the planner selected before processing. If the run
+failed after planning, the report marks it incomplete. MetaFusion keeps the
+latest recorded plan in SQLite and creates the report file when requested.
 
 The first four exports use a single replaceable SQLite snapshot per type. Check its
 observation time, especially after changing mode or disabling a feature. On upgrade,

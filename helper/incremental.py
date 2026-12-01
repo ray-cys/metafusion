@@ -35,13 +35,22 @@ def utc_now():
     return datetime.now(timezone.utc)
 
 
+def normalize_plex_updated_at(value):
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        text = str(value)
+        try:
+            value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
 def item_updated_at(item):
-    value = getattr(item, "updatedAt", None)
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.isoformat()
-    return None if value is None else str(value)
+    return normalize_plex_updated_at(getattr(item, "updatedAt", None))
 
 
 def child_inventory_fingerprint(item, config=None, identity=None):
@@ -900,7 +909,8 @@ def plan_items(
         else:
             if updated_at is None:
                 selection_causes.add("missing_plex_update_marker")
-            elif cached.get("plex_updated_at") != updated_at:
+            elif (cached.get("plex_updated_at") != updated_at
+                    and normalize_plex_updated_at(cached.get("plex_updated_at")) != updated_at):
                 selection_causes.add("plex_updated_at_changed")
             if cached.get("config_fingerprint") != fingerprint:
                 selection_causes.add("configuration_changed")

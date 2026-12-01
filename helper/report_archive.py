@@ -1,5 +1,6 @@
 """On-demand report snapshots and daily retention for core reports."""
 
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,6 +20,46 @@ def record_report(kind, text, data, *, path=None):
         },
         path=path,
     )
+
+
+def record_run_selection(libraries, *, mode, commit, success, expected_libraries, extension_libraries=(), path=None):
+    """Keep one aggregate of the last run that reached the library planner."""
+    if not libraries and not expected_libraries and not extension_libraries:
+        return
+    totals = {key: sum(counts[key] for counts in libraries.values()) for key in ("available", "eligible", "selected")}
+    unplanned = sorted(set(expected_libraries) - set(libraries))
+    lines = [
+        "MetaFusion run selection",
+        f"Mode {mode} | Commit {commit} | Result {'completed' if success else 'incomplete'}",
+        f"Total selected {totals['selected']} of {totals['eligible']} eligible across recorded plans",
+        "Counts describe decisions made before processing. A title can have multiple triggers and operations.",
+    ]
+    aggregate = {}
+    for label, key in (("Triggers", "causes"), ("Operations", "operations")):
+        counts = Counter()
+        for library in libraries.values():
+            counts.update(library[key])
+        aggregate[key] = dict(counts)
+        values = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+        lines.append(f"All libraries {label.lower()} | {values or 'none'}")
+    for name, counts in sorted(libraries.items()):
+        lines.extend((
+            "",
+            f"{name} | {counts['scan']} | Selected {counts['selected']} of {counts['eligible']} eligible "
+            f"({counts['available']} in library)",
+        ))
+        for label, key in (("Triggers", "causes"), ("Operations", "operations")):
+            values = ", ".join(f"{reason}={count}" for reason, count in sorted(counts[key].items()))
+            lines.append(f"  {label} | {values or 'none'}")
+    if unplanned:
+        lines.append("Libraries without a recorded plan | " + ", ".join(unplanned))
+    if extension_libraries:
+        lines.append("Libraries routed to the Formula 1 extension | " + ", ".join(extension_libraries))
+    record_report("run-selection", "\n".join(lines), {
+        "mode": mode, "commit": commit, "success": success, "libraries": libraries,
+        "libraries_without_plan": unplanned, "extension_libraries": list(extension_libraries),
+        "totals": {**totals, **aggregate},
+    }, path=path)
 
 
 def export_recorded_report(kind, base_dir, *, path=None):

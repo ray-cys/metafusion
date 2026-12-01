@@ -220,12 +220,15 @@ def test_nested_edit_is_isolated_and_committed_even_without_replacement(monkeypa
         def __str__(self):
             return self.ratingKey
     section._items = [Item(1), Item(2)]
+    cfg["_run_selection"] = {}
     run = processing.process_library(section, cfg, feature_flags=flags, collect_item_results=collect_results)
     if fail_second:
         with pytest.raises(processing.LibraryProcessingError, match="items failed"):
             asyncio.run(run)
     else:
         assert len(asyncio.run(run)) == (2 if collect_results else 0)
+    assert cfg["_run_selection"]["Shows"]["causes"] == {"full_scan": 2}
+    assert cfg["_run_selection"]["Shows"]["operations"] == {"metadata": 2}
     entries = yaml.safe_load(path.read_text())["metadata"]
     assert entries["Movie 1 (2020)"]["seasons"][1]["episodes"][1]["summary"] == "Edited episode"
     assert entries["Movie 2 (2020)"] == original
@@ -331,3 +334,18 @@ def test_destination_diagnostics_use_one_snapshot_and_recheck_new_owner(tmp_path
         assert "still claimed" in store["movie:1"]["destination_history"][0]["reconciliation_reason"]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("cached_time", ["2026-12-01T03:19:49", "2026-12-01T03:19:49Z", "2026-12-01T11:19:49+08:00"])
+def test_same_plex_timestamp_never_forces_metadata_or_artwork(cached_time):
+    item = SimpleNamespace(ratingKey="1", type="movie", updatedAt=datetime(2026, 12, 1, 3, 19, 49, tzinfo=timezone.utc).replace(tzinfo=None))
+    now = datetime(2026, 12, 1, 20, tzinfo=timezone.utc)
+    cached = {"rating_key": "1", "plex_updated_at": cached_time, "config_fingerprint": "stable",
+              "poster_last_checked": now.isoformat()}
+    def plan():
+        return incremental.plan_items([item], {}, "stable", now=now, config={"image_upgrades": {"default_days": 30}},
+                                      feature_flags={"metadata_basic": True, "poster": True},
+                                      cache_by_rating_key={"1": cached})
+    assert not plan()
+    item.updatedAt = item.updatedAt.replace(second=50)
+    assert plan()[0].selection_causes == {"plex_updated_at_changed"}

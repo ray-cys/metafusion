@@ -27,6 +27,7 @@ from helper.incremental import (
     artwork_schedule_summary,
     child_inventory_fingerprint,
     metadata_schedule_summary,
+    normalize_plex_updated_at,
     plan_items,
     scoped_cache_by_rating_key,
     utc_now,
@@ -800,6 +801,7 @@ async def process_library(
     full_scan=True, rating_keys=None, incremental_fingerprint=None,
     all_items=None, global_identity_counts=None, global_edition_counts=None,
     explain_selection=False, change_rating_keys=None, collect_item_results=True, unchanged_documents=None,
+    library_available=None,
 ):
     global plex_metadata_dict
 
@@ -948,6 +950,17 @@ async def process_library(
             total_items=total_items,
             scan_mode="full" if full_scan else "incremental",
         )
+        selection_reports = config.get("_run_selection")
+        if selection_reports is not None:
+            selection_reports[library_name] = {
+                "scan": "targeted" if target_keys or config.get("_execution", {}).get("tmdb_ids")
+                else "full" if full_scan else "incremental",
+                "available": total_library_items if library_available is None else library_available,
+                "eligible": len(scope_items),
+                "selected": total_items,
+                "causes": dict(Counter(cause for planned in planned_items for cause in planned.selection_causes)),
+                "operations": dict(Counter(reason for planned in planned_items for reason in planned.reasons)),
+            }
         if explain_selection:
             target_keys = {
                 str(value) for value in (rating_keys or []) if str(value).strip()
@@ -1721,7 +1734,7 @@ async def process_library(
                 tvdb_id=meta.get("tvdb_id"),
                 edition=meta.get("edition_title"),
                 identity_source=meta.get("identity_source"),
-                plex_updated_at=meta.get("updatedAt"),
+                plex_updated_at=normalize_plex_updated_at(meta.get("updatedAt")),
                 plex_child_fingerprint=plex_child_fingerprint,
                 config_fingerprint=incremental_fingerprint,
                 metadata_pending_count=metadata_pending_count,

@@ -322,7 +322,10 @@ def test_metafusion_incremental_cleanup_skip_and_missing_kometa_output(
     config = _config(tmp_path)
     config["settings"]["mode"] = "kometa"
     config["_library_discovery_auto"] = auto_discovery
+    config["_run_selection"] = {}
     asyncio.run(metafusion.metafusion_main(config, logging.getLogger("incremental")))
+    assert config["_run_selection_libraries"] == ["Movies"]
+    assert config["_run_selection_extensions"] == []
     reason = config["_cleanup_result"].skipped_reason
     if auto_discovery:
         assert reason.startswith("previously discovered")
@@ -513,8 +516,12 @@ def test_run_job_handles_busy_lock_initialization_cancel_and_report_failures(
     assert metafusion.run_metafusion_job(config, logging.getLogger("report")) is False
 
 
-def test_run_job_degrades_optional_reports_and_maintenance(monkeypatch, tmp_path):
+def test_run_job_degrades_optional_reports_and_maintenance(monkeypatch, tmp_path, caplog):
     _patch_job_services(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        metafusion, "record_run_selection",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("selection report")),
+    )
     config = {
         "settings": {"mode": "plex", "dry_run": False},
         "plex": {},
@@ -543,6 +550,7 @@ def test_run_job_degrades_optional_reports_and_maintenance(monkeypatch, tmp_path
         lambda _records: (_ for _ in ()).throw(sqlite3.OperationalError("busy")),
     )
     assert metafusion.run_metafusion_job(config, logging.getLogger("degraded")) is True
+    assert "Unable to record run selection" in caplog.text
 
     _patch_job_services(monkeypatch, tmp_path)
     monkeypatch.setattr(
