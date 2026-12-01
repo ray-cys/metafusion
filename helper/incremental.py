@@ -28,6 +28,7 @@ class PlannedItem:
     item: object
     reasons: frozenset[str]
     selection_causes: frozenset[str] = field(default_factory=frozenset)
+    premiere_seasons: frozenset[int] = field(default_factory=frozenset)
 
 
 def utc_now():
@@ -538,7 +539,7 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
     return causes
 
 
-def _scoped_cache_by_rating_key(
+def scoped_cache_by_rating_key(
     cache, items, *, server_id=None, library_uuid=None
 ):
     """Return the relevant durable records indexed by Plex rating key."""
@@ -611,6 +612,7 @@ def artwork_schedule_summary(
     server_id=None,
     library_uuid=None,
     live_seasons=None,
+    cache_by_rating_key=None,
 ):
     """Classify every enabled artwork destination into one schedule state.
 
@@ -628,12 +630,10 @@ def artwork_schedule_summary(
         for item in items
         if not target_keys or str(getattr(item, "ratingKey", "")) in target_keys
     ]
-    cache_by_rating_key = _scoped_cache_by_rating_key(
-        cache,
-        candidates,
-        server_id=server_id,
-        library_uuid=library_uuid,
-    )
+    if cache_by_rating_key is None:
+        cache_by_rating_key = scoped_cache_by_rating_key(
+            cache, candidates, server_id=server_id, library_uuid=library_uuid
+        )
     planned_by_rating_key = {
         str(getattr(planned.item, "ratingKey", "")): planned
         for planned in planned_items
@@ -695,7 +695,13 @@ def artwork_schedule_summary(
         )
         if inventory_unknown:
             summary["season_poster"]["inventory_unknown"] += 1
-        for season_record in season_records:
+        numbers = (live_seasons or {}).get(rating_key)
+        limited = planned.premiere_seasons if planned is not None and numbers is not None else ()
+        for index, season_record in enumerate(season_records):
+            if limited and numbers[index] not in limited:
+                summary["season_poster"]["destinations"] += 1
+                summary["season_poster"]["not_due"] += 1
+                continue
             timestamp = None
             if season_record is not None:
                 timestamp = (
@@ -724,6 +730,7 @@ def metadata_schedule_summary(
     now=None,
     server_id=None,
     library_uuid=None,
+    cache_by_rating_key=None,
 ):
     """Classify each enabled metadata destination into one schedule state."""
     flags = feature_flags or {}
@@ -744,12 +751,10 @@ def metadata_schedule_summary(
         for item in items
         if not target_keys or str(getattr(item, "ratingKey", "")) in target_keys
     ]
-    cache_by_rating_key = _scoped_cache_by_rating_key(
-        cache,
-        candidates,
-        server_id=server_id,
-        library_uuid=library_uuid,
-    )
+    if cache_by_rating_key is None:
+        cache_by_rating_key = scoped_cache_by_rating_key(
+            cache, candidates, server_id=server_id, library_uuid=library_uuid
+        )
     planned_by_rating_key = {
         str(getattr(planned.item, "ratingKey", "")): planned
         for planned in planned_items
@@ -845,6 +850,7 @@ def plan_items(
     library_uuid=None,
     retry_rating_keys=None,
     change_rating_keys=None,
+    cache_by_rating_key=None,
 ):
     """Plan selected items without losing which operations made them eligible."""
     target_keys = {str(value) for value in (rating_keys or []) if str(value).strip()}
@@ -874,12 +880,10 @@ def plan_items(
             for item in candidates
         ]
 
-    cache_by_rating_key = _scoped_cache_by_rating_key(
-        cache,
-        candidates,
-        server_id=server_id,
-        library_uuid=library_uuid,
-    )
+    if cache_by_rating_key is None:
+        cache_by_rating_key = scoped_cache_by_rating_key(
+            cache, candidates, server_id=server_id, library_uuid=library_uuid
+        )
     planned = []
     for item in candidates:
         rating_key = str(getattr(item, "ratingKey", ""))
@@ -927,12 +931,21 @@ def plan_items(
             reasons.update("repair_only_" + lane for lane in lanes - reasons)
             reasons.update(lanes)
             selection_causes.add("managed_poster_missing")
+        premiere_seasons = frozenset()
+        if "season_premiere_due" in selection_causes and selection_causes <= {
+            "season_premiere_due", "poster_refresh_due", "background_refresh_due",
+            "metadata_pending_recheck", "plex_metadata_recheck",
+        }:
+            premiere_seasons = frozenset(
+                int(n) for n in premiere_due_seasons(cached, now or utc_now()) if str(n).isdigit()
+            )
         if reasons:
             planned.append(
                 PlannedItem(
                     item,
                     frozenset(reasons),
                     frozenset(selection_causes),
+                    premiere_seasons,
                 )
             )
     return planned

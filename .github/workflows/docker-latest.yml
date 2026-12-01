@@ -241,8 +241,11 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      - name: Install runtime dependencies
-        run: python -m pip install --require-hashes -r requirements.txt
+      - name: Install regression test dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.txt
+
+      - name: Replay incremental work and readback request budgets
+        run: python -m pytest -q tests/test_incremental_work_budget.py
 
       - name: Measure the representative large-library workload
         run: |

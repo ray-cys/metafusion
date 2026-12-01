@@ -3066,9 +3066,10 @@ async def _build_tv(
             or (seasons_episodes or {}).keys()
         )
     }
+    selected_seasons = config.get("_repair_seasons", config.get("_premiere_seasons", plex_season_numbers))
     artwork_season_infos = [
         season_info_by_number.get(number, {"season_number": number})
-        for number in sorted(plex_season_numbers.intersection(config.get("_repair_seasons", plex_season_numbers)))
+        for number in sorted(plex_season_numbers.intersection(selected_seasons))
     ]
     if mapped_inventory_seasons:
         log_builder_event(
@@ -3099,7 +3100,8 @@ async def _build_tv(
             int(source.get("season_number", season_number)),
         )
 
-    premiere_due = premiere_due_seasons(load_cache().get(cache_key, {}), datetime.now(timezone.utc))
+    season_state = load_cache().get(cache_key, {})
+    premiere_due = premiere_due_seasons(season_state, datetime.now(timezone.utc))
     gap_air_dates = {}
 
     async def get_season_details(season_number, target_season_number=None):
@@ -4338,6 +4340,8 @@ async def _build_tv(
         and feature_flags.get("season", True)
         and not feature_flags.get("dry_run", False)
         and "_repair_seasons" not in config
+        and meta.get("child_inventory_complete", True)
+        and "_premiere_seasons" not in config
         and not {"failed", "deferred"}.intersection(
             season_poster_actions.values()
         )
@@ -4353,6 +4357,21 @@ async def _build_tv(
                 action == "missing" for action in season_poster_actions.values()
             ),
         )
+
+    if config.get("_premiere_seasons") and feature_flags.get("season") and not feature_flags.get("dry_run"):
+        # Consume only finished premiere checks; retain other dates and the full-season clock.
+        remaining = dict(season_state.get("season_gap_air_dates") or {})
+        for number in config["_premiere_seasons"]:
+            if number not in plex_season_numbers or season_poster_actions.get(number) in {
+                "downloaded", "upgraded", "skipped", "adopted", "missing", "preserved", "not_due",
+            }:
+                remaining.pop(str(number), None)
+                revised = gap_air_dates.get(str(number))
+                if revised and revised > datetime.now(timezone.utc).date().isoformat():
+                    remaining[str(number)] = revised
+        if remaining != season_state.get("season_gap_air_dates"):
+            await meta_cache_async(cache_key, tmdb_id, title, year, "tv", update_timestamp=False,
+                                   season_gap_air_dates=remaining)
 
     return {
         "percent": grand_percent,

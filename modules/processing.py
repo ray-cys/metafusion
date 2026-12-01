@@ -26,6 +26,7 @@ from helper.incremental import (
     child_inventory_fingerprint,
     metadata_schedule_summary,
     plan_items,
+    scoped_cache_by_rating_key,
     utc_now,
 )
 from helper.io import sha256_file
@@ -448,6 +449,7 @@ async def process_item(
     plex_item, consolidated_metadata, config, feature_flags=None, existing_yaml_data=None,  library_name="Unknown",
     existing_assets=None, session=None, ignored_fields=None, incremental_fingerprint=None,
     work_reasons=None,
+    premiere_seasons=(),
 ):
     if ignored_fields is None:
         ignored_fields = set()
@@ -485,6 +487,8 @@ async def process_item(
             item_config["plex_metadata"]["enabled"] = False
             effective_flags["plex_metadata"] = False
         item_config["_excluded_seasons"] = _item_exception_seasons(config, meta)
+    if premiere_seasons and meta.get("child_inventory_complete"):
+        item_config = {**item_config, "_premiere_seasons": premiere_seasons}
     artwork_gaps = config.get("_artwork_gaps")
     gap_start = len(artwork_gaps) if isinstance(artwork_gaps, list) else 0
     if work_reasons is not None:
@@ -866,6 +870,13 @@ async def process_library(
             else {}
         )
         incremental_cache = load_cache()
+        target_keys = {str(key) for key in (rating_keys or ()) if str(key).strip()}
+        scope_items = all_items if not target_keys else [
+            item for item in all_items if str(getattr(item, "ratingKey", "")) in target_keys
+        ]
+        snapshot = scoped_cache_by_rating_key(
+            incremental_cache, scope_items, server_id=server_id, library_uuid=library_uuid
+        ) if scope_items else {}
         schedule_now = utc_now()
         planned_items = plan_items(
             all_items,
@@ -880,6 +891,7 @@ async def process_library(
             retry_rating_keys=due_retries,
             change_rating_keys=change_rating_keys,
             now=schedule_now,
+            cache_by_rating_key=snapshot,
         )
         metadata_schedule = metadata_schedule_summary(
             all_items,
@@ -889,6 +901,7 @@ async def process_library(
             feature_flags=feature_flags,
             rating_keys=rating_keys,
             now=schedule_now,
+            cache_by_rating_key=snapshot,
             server_id=server_id,
             library_uuid=library_uuid,
         )
@@ -1000,6 +1013,7 @@ async def process_library(
             feature_flags=feature_flags,
             rating_keys=rating_keys,
             now=schedule_now,
+            cache_by_rating_key=snapshot,
             server_id=server_id,
             library_uuid=library_uuid,
             live_seasons={
@@ -1231,6 +1245,7 @@ async def process_library(
                     session=session, ignored_fields=ignored_fields,
                     incremental_fingerprint=incremental_fingerprint,
                     work_reasons=planned.reasons,
+                    premiere_seasons=getattr(planned, "premiere_seasons", ()),
                 )
             except asyncio.CancelledError:
                 if writable_state and rating_key is not None:

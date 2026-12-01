@@ -44,6 +44,13 @@ date. A later observed premiere date reschedules the extra check; an absent
 or invalid date leaves ordinary retries in place. The normal language, quality,
 fallback, and ownership rules still apply.
 
+With a complete Plex season inventory, a premiere-only artwork check visits
+just the due seasons. Other seasons keep their regular upgrade schedule. A
+full scan, broader season refresh, or incomplete inventory checks the wider
+set. Incomplete inventory and failed or deferred checks leave the premiere
+eligible for another run. The planner and both summaries reuse one library
+state lookup per run.
+
 TMDb change windows use calendar dates and can overlap between scheduled runs.
 The run log therefore reports selected movie and television Plex-item counts
 separately. MetaFusion compares the refreshed result semantically before
@@ -119,7 +126,7 @@ MetaFusion queues changed, verifiable metadata and downloaded or upgraded artwor
 
 MetaFusion verifies each changed field against the generated YAML at the correct movie, show, season or episode. A manually managed studio or genre can differ while a changed summary still confirms. Each field and artwork destination has its own first-check time and retry schedule. Older queue records retain their deadlines; a legacy record without field names expands to the verifiable fields in that YAML entry.
 
-The budget is shared across libraries: up to four groups of due work in a five-second observation window per job. Due fields on the same Plex node share one group and one response. Artwork destinations are budgeted separately. No due work means no readback requests. Mismatches and unavailable results retry after 2, 4, 8, 16, then 24 hours. A Plex outage leaves work pending. Updating a poster does not postpone a summary check.
+The budget is shared across libraries: up to four groups of due work in a five-second observation window per job. Due fields on the same Plex node share one group and one response. Episode checks within one observation window also reuse successful show and season listings. Each episode still gets its own verification. Artwork destinations are budgeted separately. No due work means no readback requests. Mismatches and unavailable results retry after 2, 4, 8, 16, then 24 hours. A Plex outage leaves work pending. Updating a poster does not postpone a summary check.
 
 The final summary shows **Confirmed**, **Different in Plex** and **Unverifiable** for outputs observed during this run. **Due remaining** counts pending outputs whose deadline has passed, including work held by inventory safeguards. **Pending outputs** also includes outputs waiting for their grace period or retry time. **Oldest pending age** measures minutes since the oldest outstanding output was written, across the libraries included in the readback summary. Confirmation counters count fields and artwork destinations, so a single Plex response can confirm multiple fields. A pending result does not establish whether Kometa ran.
 

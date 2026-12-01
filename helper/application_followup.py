@@ -83,8 +83,11 @@ async def plex_node(config, session, rating, child):
         return ElementTree.fromstring(data)
 
     parts = child.split(":")
+    parents = config.get("_readback_parent_cache", {})
     for index in parts[1:]:
-        children = await nodes(rating, "/children")
+        if rating not in parents:
+            parents[rating] = await nodes(rating, "/children")
+        children = parents[rating]
         match = next((node for node in children if node.get("index") == index), None)
         if match is None:
             return None
@@ -279,7 +282,9 @@ async def verify_changed(config, sections, inventories, session, logger):
                     due.append((min(entry[o]["due"] for o in members), key, rating, group, members))
 
         # Cache only for this observation window. The next run must read fresh Plex state.
-        probe_config = {**config, "_readback_node_cache": {}, "_readback_entry_cache": {}}
+        probe_config = {
+            **config, "_readback_node_cache": {}, "_readback_entry_cache": {}, "_readback_parent_cache": {},
+        }
         for _, key, rating, _, outputs in heapq.nsmallest(MAX_PROBES, due):
             if time.monotonic() >= deadline:
                 break
