@@ -238,10 +238,6 @@ def match_event_to_schedule(event_name, race, learned=None):
     return EventMatch(False, round(score, 3), "no safe schedule identity", alias, scheduled)
 
 
-def event_matches_schedule(event_name, race):
-    return match_event_to_schedule(event_name, race).accepted
-
-
 def parse_episode_filename(
     path,
     expected_season=None,

@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import urljoin
 
-from helper.asset_registry import AssetDestinationRegistry, normalize_destination
+from helper.asset_registry import AssetDestinationRegistry
 from helper.cache import load_cache, meta_cache_async
 from helper.concurrency import bounded_callables, bounded_map
 from helper.config import get_image_upgrade_days, mode_check
@@ -937,10 +937,6 @@ def _episode_pair_labels(pairs, limit=12):
     if len(ordered) > limit:
         labels.append(f"+{len(ordered) - limit} more")
     return ", ".join(labels)
-
-
-def _normalized_destination(path):
-    return normalize_destination(path)
 
 
 def _asset_registry(config):

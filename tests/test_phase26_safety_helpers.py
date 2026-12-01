@@ -187,7 +187,6 @@ def test_cache_scope_destination_history_and_upgrade_observations(tmp_path, monk
     assert cache.flush_cache() is True
     cache.save_cache({"movie:2": {"title": "Other"}})
     assert "movie:2" in store
-    assert cache.mark_cache_dirty() is None
 
 
 def test_identity_destination_and_report_edge_paths(tmp_path):

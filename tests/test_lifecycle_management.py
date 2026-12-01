@@ -411,7 +411,6 @@ def test_cleanup_requires_distinct_scans_and_plex_artwork_opt_in(monkeypatch, tm
         }
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
     config = {
         "settings": {"mode": "plex", "path": str(tmp_path / "kometa")},
         "plex": {"path_mappings": [f"/plex=>{media_root}"]},
@@ -736,7 +735,6 @@ def test_cleanup_cancels_pending_candidate_when_media_returns(monkeypatch, tmp_p
     )
     cache = {"movie:plex:10": dict(record)}
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
             {

@@ -70,7 +70,6 @@ from extensions.formula1.show_artwork import (
     _episode_text_side,
     _episode_title_layout,
     _existing_episode_outputs,
-    _grade_photo,
     _managed_episode_action,
     _pair_integrity,
     _poster_photo_profile,
@@ -2092,16 +2091,9 @@ def test_episode_concept_a_renders_right_aligned_copy(
         assert image.info["MetaFusion design"] == "cinematic-broadcast-minimal-v4"
 
 
-def test_photo_grade_compresses_bright_background_and_episode_ownership(
+def test_episode_artwork_ownership(
     tmp_path, config, show, race
 ):
-    bright = Image.new("RGB", (1600, 900), (250, 245, 235))
-    draw = ImageDraw.Draw(bright)
-    draw.rectangle((700, 350, 1450, 720), fill=(220, 20, 45))
-    graded = _grade_photo(bright, (1280, 720), centering=(0.62, 0.5), strong=True)
-    assert sum(graded.getpixel((100, 100))) < sum(bright.getpixel((100, 100))) * 0.8
-    assert graded.getpixel((1000, 450))[0] > graded.getpixel((1000, 450))[1] * 2
-
     state = Formula1State(config["paths"]["database"])
     destination = tmp_path / "episode.png"
     fingerprint = _episode_fingerprint(
@@ -2136,10 +2128,9 @@ def test_photo_grade_compresses_bright_background_and_episode_ownership(
 def test_show_poster_grade_adapts_exposure_without_clipping_team_colours():
     dark = Image.new("RGB", (1600, 900), (36, 38, 42))
     ImageDraw.Draw(dark).rectangle((650, 300, 1450, 720), fill=(78, 12, 20))
-    legacy_dark = _grade_photo(dark, (1280, 720), contain=True)
     showcased_dark = _poster_showcase_grade(dark, (1280, 720))
     assert sum(showcased_dark.getpixel((900, 450))) > sum(
-        legacy_dark.getpixel((900, 450))
+        dark.getpixel((1125, 562))
     ) * 1.35
     assert showcased_dark.getpixel((900, 450))[0] > (
         showcased_dark.getpixel((900, 450))[1] * 3

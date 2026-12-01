@@ -751,31 +751,3 @@ def test_learned_identity_reuses_only_changed_high_confidence_binding(monkeypatc
     assert processing.apply_learned_tmdb_identity(None) is False
     monkeypatch.setattr(processing, "plex_identity_fingerprint", lambda _meta: "")
     assert processing.apply_learned_tmdb_identity({"ratingKey": "1"}) is False
-
-
-def test_find_ambiguous_editions_groups_only_duplicate_movie_editions():
-    metadata = [
-        {"library_type": "show", "title": "Same", "year": 2020},
-        {
-            "library_type": "movie",
-            "title": "Same",
-            "year": 2020,
-            "edition_title": None,
-        },
-        {
-            "library_type": "movie",
-            "title": "Same",
-            "year": 2020,
-            "edition_title": None,
-        },
-        {
-            "library_type": "movie",
-            "title": "Same",
-            "year": 2020,
-            "edition_title": "Director's Cut",
-        },
-    ]
-
-    assert processing.find_ambiguous_editions(metadata) == [
-        "Same (2020): duplicate editions blank"
-    ]

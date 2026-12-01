@@ -27,7 +27,6 @@ def test_cleanup_preserves_disabled_and_unmanaged_assets(monkeypatch, tmp_path):
         },
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -56,13 +55,8 @@ def test_cleanup_preserves_disabled_and_unmanaged_assets(monkeypatch, tmp_path):
 
 
 def test_cleanup_dry_run_does_not_persist_cache(monkeypatch, tmp_path):
-    dirty_calls = []
-    monkeypatch.setattr(
-        cleanup_module,
-        "load_cache",
-        lambda: {"movie:Old Movie:2000": {"title": "Old Movie", "year": 2000}},
-    )
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: dirty_calls.append(True))
+    cache = {"movie:Old Movie:2000": {"title": "Old Movie", "year": 2000}}
+    monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -80,7 +74,7 @@ def test_cleanup_dry_run_does_not_persist_cache(monkeypatch, tmp_path):
         )
     )
 
-    assert dirty_calls == []
+    assert "movie:Old Movie:2000" in cache
     assert result.dry_run is True
     assert result.titles == 1
     assert result.cache_entries == 1
@@ -88,11 +82,7 @@ def test_cleanup_dry_run_does_not_persist_cache(monkeypatch, tmp_path):
 
 def test_cleanup_requires_an_explicit_complete_inventory(monkeypatch, tmp_path):
     cache = {"movie:Old Movie:2000": {"media_type": "movie"}}
-    dirty_calls = []
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(
-        cleanup_module, "mark_cache_dirty", lambda: dirty_calls.append(True)
-    )
 
     removed = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -105,7 +95,6 @@ def test_cleanup_requires_an_explicit_complete_inventory(monkeypatch, tmp_path):
     assert removed.titles == 0
     assert removed.skipped_reason
     assert "movie:Old Movie:2000" in cache
-    assert dirty_calls == []
 
 
 def test_cleanup_only_removes_cache_for_safe_library_types(monkeypatch, tmp_path):
@@ -114,7 +103,6 @@ def test_cleanup_only_removes_cache_for_safe_library_types(monkeypatch, tmp_path
         "tv:Old Show:2001": {"media_type": "tv"},
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -156,7 +144,6 @@ def test_cleanup_handles_shared_canonical_asset_owners(monkeypatch, tmp_path):
         },
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(

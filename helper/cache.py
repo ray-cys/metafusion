@@ -58,11 +58,6 @@ def save_cache(cache):
     log_cache_event("cache_saved", count=len(store), cache_file=store.path)
 
 
-def mark_cache_dirty():
-    """Compatibility hook; assignments to the state mapping track changes directly."""
-    return None
-
-
 def flush_cache():
     store = load_cache()
     metrics: dict[str, int] = {}

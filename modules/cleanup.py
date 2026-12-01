@@ -7,7 +7,7 @@ from typing import Optional
 
 import yaml
 
-from helper.cache import load_cache, mark_cache_dirty
+from helper.cache import load_cache
 from helper.identity import cache_key_for_meta, metadata_key_for_meta
 from helper.io import sha256_file
 from helper.logging import log_cleanup_event
@@ -481,14 +481,12 @@ async def cleanup_title_orphans(
                 result.cache_entries += 1
                 log_cleanup_event("cleanup_dry_run", description="cache entry", path=key)
             return
-        changed = False
         for key in cache_keys_to_remove:
             if key in cache and key not in held_titles:
                 identity = _cache_identity(key, cache.get(key))
                 del cache[key]
                 result.cache_entries += 1
                 record_title(identity, removal_type="cache", title_removed=True)
-                changed = True
                 log_cleanup_event("cleanup_removed_cache_entry", key=key)
                 record = title_candidate_records.get(key) or candidate_record(
                     key, None, reason="confirmed stale title"
@@ -510,7 +508,6 @@ async def cleanup_title_orphans(
                 removed_seasons.add((*identity, str(removal["season"])))
                 record_title(identity, removal_type="cache")
             result.cache_entries += 1
-            changed = True
             log_cleanup_event(
                 "cleanup_removed_orphaned_season_cache",
                 show=removal["show"],
@@ -523,8 +520,6 @@ async def cleanup_title_orphans(
                 reason="confirmed absent from Plex",
             )
             complete_cleanup_candidate(removal["candidate_key"])
-        if changed:
-            mark_cache_dirty()
 
     def apply_cache_changes():
         try:

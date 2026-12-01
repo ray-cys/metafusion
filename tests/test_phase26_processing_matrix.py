@@ -631,14 +631,6 @@ def test_processing_identity_failure_and_inventory_helpers(monkeypatch, tmp_path
     ]
     assert "... and 2 more" in processing.format_item_failures(failures)
 
-    ambiguous = processing.find_ambiguous_editions(
-        [
-            {"library_type": "movie", "title": "Movie", "year": 2020, "edition_title": None},
-            {"library_type": "movie", "title": "Movie", "year": 2020, "edition_title": None},
-            {"library_type": "tv", "title": "Show", "year": 2020},
-        ]
-    )
-    assert "duplicate editions blank" in ambiguous[0]
     errors = processing.cleanup_inventory_errors(
         [
             {"library_type": "movie", "title": "Movie"},

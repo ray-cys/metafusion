@@ -62,7 +62,6 @@ from extensions.formula1.inventory import (
     canonical_event,
     canonical_program,
     discover_formula1_inventory,
-    event_matches_schedule,
     match_event_to_schedule,
     parse_episode_filename,
 )
@@ -405,8 +404,8 @@ def test_event_schedule_match_and_unknown_program_warning(
     tmp_path, core, schedule_payload
 ):
     race = parse_schedule(schedule_payload, 2026)[0]
-    assert event_matches_schedule("Australia Grand Prix", race)
-    assert not event_matches_schedule("Bahrain Grand Prix", race)
+    assert match_event_to_schedule("Australia Grand Prix", race).accepted
+    assert not match_event_to_schedule("Bahrain Grand Prix", race).accepted
     media = tmp_path / "S01E01 - Australia Grand Prix - Studio.Special.mkv"
     section = Section("Formula 1", [Show("F1 2026", [Season(1, [Episode(1, media)])])])
     config = load_formula1_config(core, tmp_path / "config")

@@ -318,58 +318,6 @@ def _episode_circuit_box(width, height, text_side):
     return (width * 0.755, height * 0.20, width * 0.955, height * 0.40)
 
 
-def _photo_band(photo, size):
-    contained = ImageOps.contain(photo.convert("RGB"), size, Image.Resampling.LANCZOS)
-    layer = Image.new("RGB", size, (8, 9, 12))
-    layer.paste(contained, ((size[0] - contained.width) // 2, (size[1] - contained.height) // 2))
-    return layer
-
-
-def _grade_photo(photo, size, *, contain=False, centering=(0.5, 0.5), strong=False):
-    """Contain bright trackside scenery without flattening the car or team colours."""
-    if contain:
-        image = _photo_band(photo, size)
-    else:
-        image = ImageOps.fit(
-            photo.convert("RGB"), size, Image.Resampling.LANCZOS, centering=centering
-        )
-    image = ImageEnhance.Color(image).enhance(0.90)
-    image = ImageEnhance.Contrast(image).enhance(1.03)
-    shoulder = 0.54
-    strength = 0.58 if strong else 0.66
-    exposure = 0.84 if strong else 0.88
-    lookup = []
-    for value in range(256):
-        normalized = value / 255
-        compressed = (
-            normalized
-            if normalized <= shoulder
-            else shoulder + (normalized - shoulder) * strength
-        )
-        lookup.append(round(min(1.0, compressed * exposure) * 255))
-    image = image.point(lookup * 3)
-
-    width, height = size
-    top_alpha = 62 if strong else 50
-    bottom_alpha = 20 if strong else 16
-    shade = Image.new("L", (1, height))
-    shade.putdata(
-        [
-            round(top_alpha + (bottom_alpha - top_alpha) * y / max(1, height - 1))
-            for y in range(height)
-        ]
-    )
-    black = Image.new("RGB", size, (3, 5, 9))
-    image = Image.composite(black, image, shade.resize(size))
-
-    vignette = Image.new("L", size, 0)
-    vignette_draw = ImageDraw.Draw(vignette)
-    border = max(12, round(min(size) * 0.08))
-    vignette_draw.rectangle((0, 0, width - 1, height - 1), outline=38, width=border)
-    vignette = vignette.filter(ImageFilter.GaussianBlur(border * 1.4))
-    return Image.composite(black, image, vignette)
-
-
 def _poster_photo_profile(photo):
     """Measure light and composition without requiring a model or source metadata."""
     sample = photo.convert("RGB").resize((160, 90), Image.Resampling.BILINEAR)

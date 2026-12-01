@@ -389,31 +389,6 @@ def format_item_failures(item_errors):
     return "; ".join(details)
 
 
-def find_ambiguous_editions(metadata):
-    groups = {}
-    for meta in metadata:
-        if (meta.get("library_type") or "").lower() != "movie":
-            continue
-        key = (meta.get("title"), meta.get("year"))
-        groups.setdefault(key, []).append(meta)
-
-    ambiguous = []
-    for (title, year), entries in groups.items():
-        if len(entries) < 2:
-            continue
-        edition_counts = Counter(entry.get("edition_title") for entry in entries)
-        duplicate_editions = [
-            "blank" if edition is None else str(edition)
-            for edition, count in edition_counts.items()
-            if count > 1
-        ]
-        if duplicate_editions:
-            ambiguous.append(
-                f"{title} ({year}): duplicate editions {', '.join(duplicate_editions)}"
-            )
-    return ambiguous
-
-
 def cleanup_inventory_errors(metadata, feature_flags):
     errors = []
     asset_cleanup_enabled = any(

@@ -336,19 +336,6 @@ def test_stale_artwork_does_not_downgrade_quality(monkeypatch, tmp_path):
     )[0:2] == (False, "STALE_CANDIDATE_DOWNGRADE")
 
 
-def test_asset_destination_claims_reject_different_cache_keys(tmp_path):
-    registry = {}
-    destination = tmp_path / "poster.jpg"
-
-    assert utils.claim_asset_destination(registry, "movie:1", destination)[0]
-    assert utils.claim_asset_destination(registry, "movie:1", destination)[0]
-    claimed, owner = utils.claim_asset_destination(
-        registry, "movie:2", destination
-    )
-    assert claimed is False
-    assert owner == "movie:1"
-
-
 def test_season_asset_upgrade_decision_matrix(monkeypatch, tmp_path):
     config = selection_config()
     asset = tmp_path / "Season00.jpg"

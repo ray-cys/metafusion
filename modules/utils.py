@@ -799,16 +799,6 @@ def asset_write_allowed(
     return True, "managed"
 
 
-def claim_asset_destination(registry, cache_key, asset_path):
-    """Reserve a destination synchronously so concurrent builders cannot collide."""
-    normalized = _normalized_asset_path(asset_path)
-    existing_owner = registry.get(normalized)
-    if existing_owner not in (None, cache_key):
-        return False, existing_owner
-    registry[normalized] = cache_key
-    return True, cache_key
-
-
 def _canonical_upgrade_decision(
     cached,
     new_image_data,

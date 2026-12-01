@@ -42,7 +42,6 @@ def _patch_state(monkeypatch):
     monkeypatch.setattr(cleanup, "record_cleanup_history", lambda *_a, **_k: True)
     monkeypatch.setattr(cleanup, "complete_cleanup_candidate", lambda *_a, **_k: True)
     monkeypatch.setattr(cleanup, "cancel_cleanup_candidate", lambda *_a, **_k: True)
-    monkeypatch.setattr(cleanup, "mark_cache_dirty", lambda: None)
 
 
 def test_cleanup_input_guards_and_cache_failure(monkeypatch, tmp_path):

@@ -119,7 +119,6 @@ def test_process_item_retry_and_storage_path_matrix(monkeypatch, tmp_path):
 
 
 def test_failure_helpers_exception_records_and_show_inventory_failure(monkeypatch, tmp_path):
-    assert processing.find_ambiguous_editions([_meta(_item())]) == []
     section = _Section([_item(None, media_type="show", title="Show")])
     section.title = "TV Shows"
     section.type = "show"

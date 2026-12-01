@@ -3,6 +3,7 @@ import copy
 
 import pytest
 
+from helper.asset_registry import normalize_destination
 from helper.tmdb import tmdb_response_cache
 from modules import builder
 
@@ -421,8 +422,8 @@ def test_movie_editions_share_managed_artwork_without_duplicate_writes(
         if (
             expected_path
             and expected_checksum
-            and builder._normalized_destination(expected_path)
-            == builder._normalized_destination(asset_path)
+            and normalize_destination(expected_path)
+            == normalize_destination(asset_path)
             and expected_checksum == builder.sha256_file(asset_path)
         ):
             return True, "managed"
