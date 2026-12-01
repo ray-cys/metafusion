@@ -14,6 +14,7 @@ from helper.diagnostics import record_kometa_metadata_audit
 from helper.episode_identity import (
     anthology_sources,
     episode_target,
+    reciprocal_episode_ids,
     slot_evidence,
     verified_group,
 )
@@ -3257,9 +3258,10 @@ async def _build_tv(
                     for episode in get_meta_field(target_details, "episodes", [])
                     if episode.get("episode_number") is not None
                 }
+                swapped = reciprocal_episode_ids(meta, target_season, indexed, episode_overrides, series_mapping)
                 for plex_episode, target_episode in pairs:
                     pair = (season_number, plex_episode)
-                    decision = slot_evidence(meta, pair, indexed, target_episode, episode_overrides, reviews)
+                    decision = slot_evidence(meta, pair, indexed, target_episode, episode_overrides, reviews, swapped if season_number == target_season else ())
                     if decision == "split_preserved":
                         split_pairs.add(pair)
                     elif target_episode in indexed and decision != "conflict":

@@ -10,6 +10,7 @@ from helper.config import BASE_CONFIG_DIR, report_retention
 from helper.episode_identity import (
     anthology_sources,
     episode_target,
+    reciprocal_episode_ids,
     slot_evidence,
     verified_group,
 )
@@ -156,6 +157,7 @@ async def diagnose_mapping(item, config, session=None):
 
     split_mapping = await anthology_sources(meta, split_mapping, lambda identifier: season_data(identifier, 1))
     indexes = {}
+    swaps = {}
     decisions = []
     missing_pairs = set()
     preserved = set()
@@ -171,7 +173,8 @@ async def diagnose_mapping(item, config, session=None):
             key = (source_id, season)
             if key not in indexes:
                 indexes[key] = _numbered_episodes(await season_data(source_id, season))
-            result = slot_evidence(meta, pair, indexes[key], number, overrides, reviews)
+                swaps[key] = reciprocal_episode_ids(meta, season, indexes[key], overrides, split_mapping)
+            result = slot_evidence(meta, pair, indexes[key], number, overrides, reviews, swaps[key] if season == pair[0] else ())
         decisions.append({"plex": _pair_label(pair), "tmdb": target, "evidence": result})
         if result == "split_preserved":
             preserved.add(pair)

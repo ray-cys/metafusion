@@ -1,6 +1,12 @@
 """Evidence for matching a Plex episode to the provider episode at a numbered slot."""
 
 
+import re
+from collections import Counter
+
+TMDB_AIRED = {"tmdb", "tmdbaired", "tmdbairing", "tmdb_aired"}
+
+
 def episode_evidence(plex, source):
     if not source:
         return "missing"
@@ -17,7 +23,46 @@ def episode_evidence(plex, source):
     return "number"
 
 
-def slot_evidence(meta, pair, indexed, number, overrides, reviews):
+def reciprocal_episode_ids(meta, season, indexed, overrides, mapping):
+    """Recognize two exchanged IDs only when each numbered record corroborates the other."""
+    if (mapping or not meta.get("child_inventory_complete")
+            or str(meta.get("episode_ordering") or "").casefold() not in TMDB_AIRED):
+        return set()
+    inventory = Counter((meta.get("seasons_episodes") or {}).get(season, []))
+    evidence = meta.get("episode_evidence", {})
+    blocked = set(overrides) | set(overrides.values())
+    provider_ids = Counter(str(row.get("id") or "") for row in indexed.values())
+    local_ids = Counter(str(evidence.get((season, n), {}).get("tmdb_id") or "") for n in inventory)
+    def signature(title, date):
+        return str(title or "").strip().casefold(), date
+
+    local_signatures = Counter(
+        signature(row.get("title"), row.get("date"))
+        for n in inventory
+        if (row := evidence.get((season, n)))
+    )
+    source_signatures = Counter(signature(row.get("name"), row.get("air_date")) for row in indexed.values())
+    candidates = {}
+    for n, count in inventory.items():
+        local = evidence.get((season, n), {})
+        remote = indexed.get(n, {})
+        old, new = str(local.get("tmdb_id") or ""), str(remote.get("id") or "")
+        if (count != 1 or (season, n) in blocked or not old or not new or old == new
+                or local_ids[old] != 1 or provider_ids[new] != 1):
+            continue
+        key = signature(local.get("title"), local.get("date"))
+        title, date = key
+        if (title and date and key == signature(remote.get("name"), remote.get("air_date"))
+                and local_signatures[key] == source_signatures[key] == 1
+                and not re.fullmatch(r"(?:episode|ep|part)\s*[.#:-]?\s*\d+|s\d+e\d+|\d+", title)):
+            candidates[new] = (old, n)
+    return {
+        n for new, (old, n) in candidates.items()
+        if old in candidates and candidates[old][0] == new
+    }
+
+
+def slot_evidence(meta, pair, indexed, number, overrides, reviews, swapped=()):
     """Keep a reviewed exception valid only for the exact records originally reviewed."""
     evidence = meta.get("episode_evidence", {})
     local = evidence.get(pair, {})
@@ -39,6 +84,8 @@ def slot_evidence(meta, pair, indexed, number, overrides, reviews):
             if str(local.get("tmdb_id")) == str(review["plex_tmdb_id"]):
                 return "reviewed"
         return "conflict"
+    if number == pair[1] and number in swapped:
+        return "reciprocal_id_swap"
     result = episode_evidence(local, source)
     if result != "missing" or overrides or number != pair[1] or number + 1 not in indexed:
         return result
@@ -114,12 +161,7 @@ def episode_target(mapping, overrides, tmdb_id, season, episode):
 def verified_group(meta, group, missing_pairs, preserved=()):
     if not group:
         return None
-    direct = str(meta.get("episode_ordering") or "").casefold() in {
-        "tmdb",
-        "tmdbaired",
-        "tmdbairing",
-        "tmdb_aired",
-    }
+    direct = str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED
     selected = {}
     for pair, episode in group.get("episodes", {}).items():
         if pair in preserved:

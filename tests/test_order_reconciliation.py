@@ -428,3 +428,51 @@ def test_season_schedule_limits_cache_to_verified_inventory():
     assert _season_destination_records(item, cached, [8]) == ([cached["seasons"]["8"]], False)
     assert _season_destination_records(item, cached, []) == ([], False)
     assert len(_season_destination_records(item, cached)[0]) == 2
+
+
+def test_reciprocal_swap_needs_two_independent_slot_matches(monkeypatch, tmp_path):
+    from test_phase26_builder_matrix import _config, _flags, _patch_identity, _show_meta
+
+    from helper import mapping_diagnostics as diag
+    from modules import builder
+
+    _patch_identity(monkeypatch)
+    source = {i: {"id": 30 + i, "episode_number": i, "name": title, "air_date": "2025-07-11"}
+              for i, title in [(4, "Leopards"), (5, "Gorillas")]}
+    local = {(1, i): {"tmdb_id": str(39 - i), "title": row["name"], "date": row["air_date"]}
+             for i, row in source.items()}
+    meta = _show_meta(plex_seasons=[1], seasons_episodes={1: [4, 5]}, child_inventory_complete=True,
+                      episode_evidence=local, episode_ordering="tmdbAiring")
+
+    async def read(*args, **kwargs):
+        return meta
+
+    async def fetch(*args, **kwargs):
+        return {"episodes": list(source.values())}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", fetch)
+    monkeypatch.setattr(diag, "tmdb_api_request", fetch)
+    monkeypatch.setattr(diag, "get_plex_metadata", read)
+    for mode in ("kometa", "plex"):
+        config = _config(tmp_path, mode=mode)
+        result = asyncio.run(builder._build_tv(
+            config, {"metadata": {}}, feature_flags=_flags(metadata_basic=True, season=False,
+            poster=False, background=False, dry_run=True), meta=meta, session=object()))
+        assert [result["seasons"][1]["episodes"][i]["title"] for i in (4, 5)] == ["Leopards", "Gorillas"]
+        diagnosis = asyncio.run(diag.diagnose_mapping(Obj(), config))
+        assert [e["evidence"] for e in diagnosis["episode_sources"]] == ["reciprocal_id_swap"] * 2
+
+    def swaps(**changes):
+        return ep.reciprocal_episode_ids({**meta, **changes}, 1, source, {}, None)
+
+    assert swaps() == {4, 5}
+    assert not swaps(episode_ordering="tvdbAiring")
+    assert not swaps(child_inventory_complete=False)
+    assert not swaps(seasons_episodes={1: [4, 4, 5]})
+    assert not ep.reciprocal_episode_ids(meta, 1, source, {(1, 5): (1, 7)}, None)
+    for field, changed in [("date", ""), ("title", "Wrong"), ("tmdb_id", "999")]:
+        assert not swaps(episode_evidence={**local, (1, 5): {**local[1, 5], field: changed}})
+    source[5]["name"] = local[1, 5]["title"] = "Episode 5"
+    assert not swaps()
+    source[5]["name"] = local[1, 5]["title"] = "Leopards"
+    assert not swaps()

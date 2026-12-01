@@ -250,6 +250,20 @@ only which TMDb episode supplies metadata; generated output remains under the
 original Plex season and episode number. Add overrides only after confirming a
 stable provider mismatch.
 
+### Automatic episode ID swaps
+
+With TMDb aired ordering, MetaFusion checks for two episodes in the same show
+and season whose Plex TMDb IDs point to each other. If both numbered slots
+have matching titles and air dates across providers, distinct identities, unique
+IDs and complete Plex inventory, both use the TMDb metadata for their numbered
+slots. This happens during normal processing in Kometa and Plex modes, without
+a configuration entry or extra provider requests. MetaFusion rechecks the evidence
+whenever it processes those episodes. Plex provider IDs are left intact.
+
+Use `--mapping-diagnose` to see `reciprocal_id_swap` for the two episodes.
+A one-sided conflict, ambiguous pair, different ordering, or incomplete inventory
+remains subject to the existing mapping checks. Explicit bindings take precedence.
+
 ### Reviewed episode IDs
 
 When Plex has the correct episode title, date and number but a stale TMDb episode ID,
