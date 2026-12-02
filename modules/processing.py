@@ -22,7 +22,6 @@ from helper.identity import (
     cache_key_for_meta,
     item_identity,
     metadata_key_for_meta,
-    metadata_title_group,
     plex_identity_fingerprint,
 )
 from helper.incremental import (
@@ -1113,7 +1112,7 @@ async def process_library(
             for item in all_items
         ]
         identity_groups = global_identity_counts or Counter(
-            metadata_title_group(
+            (
                 ("tv" if (meta.get("library_type") or "").lower() == "show" else (meta.get("library_type") or "").lower()),
                 meta.get("title"),
                 meta.get("year"),
@@ -1168,7 +1167,7 @@ async def process_library(
                 )
             elif media_type == "tv":
                 meta["requires_unique_key"] = identity_groups[
-                    metadata_title_group("tv", meta.get("title"), meta.get("year"))
+                    ("tv", meta.get("title"), meta.get("year"))
                 ] > 1
             key = (meta.get("title"), meta.get("year"), media_type, item_identity(meta))
             plex_metadata_dict[key] = meta

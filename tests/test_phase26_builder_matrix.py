@@ -999,8 +999,8 @@ def test_download_failover_and_tmdb_details_recovery_matrix(monkeypatch, tmp_pat
     ) == ("old", None, None)
 
 
-@pytest.mark.parametrize(("mode", "ambiguous"), [("kometa", False), ("kometa", True), ("plex", False)])
-def test_tmdb_only_show_processes_artwork_in_both_modes(monkeypatch, tmp_path, mode, ambiguous):
+@pytest.mark.parametrize("mode", ["kometa", "plex"])
+def test_tmdb_only_show_processes_artwork_in_both_modes(monkeypatch, tmp_path, mode):
     _patch_identity(monkeypatch)
     details = _show_details()
     details["external_ids"] = {"tvdb_id": None, "imdb_id": None}
@@ -1018,20 +1018,15 @@ def test_tmdb_only_show_processes_artwork_in_both_modes(monkeypatch, tmp_path, m
     result = asyncio.run(builder.build_tv(
         _config(tmp_path, mode=mode), document,
         feature_flags=_flags(metadata_basic=True, dry_run=True),
-        meta=_show_meta(tvdb_id="300", imdb_id=None, requires_unique_key=ambiguous),
+        meta=_show_meta(tvdb_id=None, imdb_id=None),
         session=object(),
     ))
     assert result["artwork_providers"] == {"poster": "tmdb", "background": "tmdb"}
     assert result["season_artwork_providers"] == {0: "tmdb", 1: "tmdb"}
-    if ambiguous:
+    if mode == "kometa":
         assert document == {"metadata": {}}
         assert result["metadata_action"] == "failed"
-        assert "unique Plex title and year" in result["metadata_failure_reason"]
-    elif mode == "kometa":
-        assert result["metadata_action"] == "downloaded"
-        assert next(iter(document["metadata"].values()))["match"] == {
-            "title": "Example Show", "year": 2020,
-        }
+        assert "No TVDb or IMDb match ID" in result["metadata_failure_reason"]
     else:
         assert result["plex_candidate"]
         assert result["metadata_action"] == "downloaded"

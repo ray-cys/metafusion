@@ -71,7 +71,6 @@ from helper.fanart import (
     flush_fanart_cache,
 )
 from helper.findings import export_findings, publish_findings
-from helper.identity import metadata_title_group
 from helper.identity_diagnostics import run_identity_inspection
 from helper.incremental import (
     config_fingerprint,
@@ -1412,7 +1411,7 @@ async def metafusion_main(config, logger):
                             media_type = normalize_library_type(record.get("media_type"))
                             title = record.get("title")
                             year = record.get("year")
-                            identity_counts[metadata_title_group(media_type, title, year)] += 1
+                            identity_counts[(media_type, title, year)] += 1
                             if media_type == "movie":
                                 edition = record.get("edition")
                                 edition_counts[(title, year, edition)] += 1

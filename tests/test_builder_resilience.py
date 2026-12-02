@@ -1502,14 +1502,26 @@ def test_tv_effective_metadata_only_flags_disable_every_asset(monkeypatch, tmp_p
     assert result["season_poster_actions"] == {}
 
 
-def test_tv_builder_uses_external_ids_and_skips_missing_season_data(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("plex_ids", "external_ids", "appended", "expected"),
+    [
+        ({"tvdb_id": "300", "imdb_id": "tt456"}, {}, False, 300),
+        ({"imdb_id": "tt456"}, {}, False, "tt456"),
+        ({}, {"tvdb_id": 456, "imdb_id": "tt456"}, True, 456),
+        ({}, {"tvdb_id": 456, "imdb_id": "tt456"}, False, 456),
+        ({}, {"imdb_id": "tt456"}, True, "tt456"),
+    ],
+)
+def test_tv_builder_uses_kometa_match_ids_and_skips_missing_season_data(
+    monkeypatch, tmp_path, plex_ids, external_ids, appended, expected,
 ):
     requests = []
-    details = {**tv_details(), "external_ids": {"tvdb_id": 456, "imdb_id": "tt456"}}
+    details = {**tv_details(), "external_ids": external_ids if appended else {}}
 
     async def request(_config, endpoint, **_kwargs):
         requests.append(endpoint)
+        if endpoint == "tv/200/external_ids":
+            return external_ids
         if endpoint == "tv/200":
             return details
         return None
@@ -1520,7 +1532,7 @@ def test_tv_builder_uses_external_ids_and_skips_missing_season_data(
     monkeypatch.setattr(builder, "tmdb_api_request", request)
     monkeypatch.setattr(builder, "meta_cache_async", no_cache)
     meta = tv_meta()
-    meta.update({"tvdb_id": None, "imdb_id": None})
+    meta.update({"tvdb_id": None, "imdb_id": None, **plex_ids})
     result_doc = {"metadata": {}}
 
     result = asyncio.run(
@@ -1532,9 +1544,9 @@ def test_tv_builder_uses_external_ids_and_skips_missing_season_data(
         )
     )
 
-    assert result_doc["metadata"]["Example Show (2021)"]["match"]["mapping_id"] == "tt456"
+    assert result_doc["metadata"]["Example Show (2021)"]["match"]["mapping_id"] == expected
     assert result["seasons"] == {}
-    assert "tv/200/external_ids" not in requests
+    assert ("tv/200/external_ids" in requests) == (not appended and not plex_ids)
     assert "tv/200/season/0" in requests
 
 

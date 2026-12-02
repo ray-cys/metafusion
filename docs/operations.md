@@ -958,13 +958,16 @@ Core state and Formula 1 state use SQLite online backups before upgrading a supp
 
 ### TV identity in Kometa and Plex
 
-MetaFusion gets TV metadata from TMDb. Plex mode applies eligible metadata to the
-Plex item by rating key. Kometa mode generates an IMDb match when an IMDb ID is
-available, or uses a unique Plex title and year. Kometa interprets a numeric TV
-`mapping_id` as TVDb, so MetaFusion does not write TMDb IDs into that field.
-Existing generated entries switch to the new match when their metadata is
-reprocessed. TVDb IDs can still help resolve a TMDb identity or look up TV
-artwork from Fanart.tv. Plex episode ordering is a separate setting.
+MetaFusion gets TV metadata from TMDb. Plex mode applies eligible metadata to
+each Plex item by rating key. Kometa mode uses the TVDb ID exposed by Plex for
+show matching, with Plex's IMDb ID as a fallback. If Plex exposes neither ID,
+MetaFusion checks TMDb's linked external IDs for TVDb and then IMDb. A numeric
+TV `mapping_id` is interpreted as a TVDb ID by Kometa.
+
+Plex episode ordering is separate from Kometa's YAML matching. Plex's transition
+from TVDb metadata to TMDb does not change which IDs Kometa accepts in its
+[metadata files](https://kometa.wiki/en/latest/files/metadata/#matching-items).
+Generated entries adopt this matching rule when their metadata is reprocessed.
 
 ### Interpreting TMDb cache efficiency
 

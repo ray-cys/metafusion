@@ -82,19 +82,12 @@ def metadata_key_for_meta(meta):
     return base
 
 
-def metadata_title_group(media_type, title, year):
-    if media_type == "tv":
-        return media_type, str(title or "").casefold(), str(year or "")
-    return media_type, title, year
-
-
 def match_for_meta(meta, mapping_id):
     match = {
         "title": meta.get("title"),
         "year": meta.get("year"),
+        "mapping_id": mapping_id,
     }
-    if mapping_id is not None:
-        match["mapping_id"] = mapping_id
     if (meta.get("library_type") or "").lower() == "movie":
         if meta.get("edition_title"):
             match["edition"] = meta["edition_title"]
