@@ -10,6 +10,8 @@ from helper.config import BASE_CONFIG_DIR, report_retention
 from helper.episode_identity import (
     anthology_sources,
     episode_target,
+    normalize_episode,
+    numbered_episode_rows,
     reciprocal_episode_ids,
     slot_evidence,
     verified_group,
@@ -46,17 +48,6 @@ def _inventory_pairs(inventory):
 
 def _pair_label(pair):
     return f"S{int(pair[0]):02d}E{int(pair[1]):02d}"
-
-
-def _numbered_episodes(details):
-    episodes = {}
-    for entry in (details or {}).get("episodes", []):
-        try:
-            number = int(entry["episode_number"])
-        except (TypeError, ValueError, KeyError):
-            continue
-        episodes[number] = entry
-    return episodes
 
 
 def _offset_override_proposal(plex_pairs, tmdb_pairs):
@@ -157,9 +148,11 @@ async def diagnose_mapping(item, config, session=None):
 
     split_mapping = await anthology_sources(meta, split_mapping, lambda identifier: season_data(identifier, 1))
     indexes = {}
+    conflicts = {}
     swaps = {}
     decisions = []
     missing_pairs = set()
+    conflicting_pairs = set()
     preserved = set()
     record["episode_sources"] = decisions
     record["episode_ordering"] = meta.get("episode_ordering")
@@ -168,14 +161,24 @@ async def diagnose_mapping(item, config, session=None):
     for pair in sorted(plex_pairs):
         target = episode_target(split_mapping, overrides, tmdb_id, *pair)
         result = "unverified_installment"
+        conflict_ids = None
         if target:
             source_id, season, number = target
             key = (source_id, season)
             if key not in indexes:
-                indexes[key] = _numbered_episodes(await season_data(source_id, season))
+                rows, conflicts[key] = numbered_episode_rows(await season_data(source_id, season))
+                indexes[key] = {n: normalize_episode(episode) for n, episode in rows.items()}
                 swaps[key] = reciprocal_episode_ids(meta, season, indexes[key], overrides, split_mapping)
-            result = slot_evidence(meta, pair, indexes[key], number, overrides, reviews, swaps[key] if season == pair[0] else ())
-        decisions.append({"plex": _pair_label(pair), "tmdb": target, "evidence": result})
+            conflict_ids = conflicts[key].get(number)
+            result = (
+                "tmdb_slot_conflict" if conflict_ids else
+                slot_evidence(meta, pair, indexes[key], number, overrides, reviews, swaps[key] if season == pair[0] else ())
+            )
+        decision = {"plex": _pair_label(pair), "tmdb": target, "evidence": result}
+        if conflict_ids:
+            decision["tmdb_episode_ids"] = conflict_ids
+            conflicting_pairs.add(pair)
+        decisions.append(decision)
         if result == "split_preserved":
             preserved.add(pair)
         if result in {"missing", "conflict", "unverified_installment"}:
@@ -187,7 +190,7 @@ async def diagnose_mapping(item, config, session=None):
     record["tmdb_standard_episode_count"] = len(standard_pairs)
     if overrides:
         record["configured_overrides"] = {_pair_label(k): _pair_label(v) for k, v in overrides.items()}
-    if not missing_pairs:
+    if not missing_pairs and not conflicting_pairs:
         status = "split_series" if split_mapping else "configured_override" if overrides else "aligned"
         if preserved:
             record.update(status="split_broadcast", explanation="Verified episodes can update. Separate Plex parts of a combined broadcast keep their own metadata.")
@@ -195,7 +198,7 @@ async def diagnose_mapping(item, config, session=None):
         record.update(status=status, explanation="All Plex episode slots have provider sources under the effective mapping.")
         return record
 
-    episode_group = None if split_mapping or overrides else await resolve_episode_group_mapping(
+    episode_group = None if not missing_pairs or split_mapping or overrides else await resolve_episode_group_mapping(
         config,
         tmdb_id,
         plex_inventory,
@@ -203,7 +206,7 @@ async def diagnose_mapping(item, config, session=None):
         session=session,
         cache=False,
     )
-    episode_group = verified_group(meta, episode_group, missing_pairs, preserved)
+    episode_group = verified_group(meta, episode_group, missing_pairs, preserved | conflicting_pairs)
     if episode_group:
         for decision, pair in zip(decisions, sorted(plex_pairs), strict=True):
             if pair in episode_group["episodes"]:
@@ -217,9 +220,11 @@ async def diagnose_mapping(item, config, session=None):
                 "MetaFusion can use it automatically."
             ),
         )
-        return record
+        if not conflicting_pairs:
+            return record
+        missing_pairs.difference_update(episode_group["episodes"])
 
-    missing = sorted(missing_pairs)
+    missing = sorted(missing_pairs | conflicting_pairs)
     record.update(
         status="unresolved",
         missing_standard=[_pair_label(pair) for pair in missing],
@@ -230,7 +235,7 @@ async def diagnose_mapping(item, config, session=None):
         ),
     )
     proposal = {}
-    if not split_mapping and not overrides and all(d["evidence"] != "conflict" for d in decisions):
+    if not conflicting_pairs and not split_mapping and not overrides and all(d["evidence"] != "conflict" for d in decisions):
         proposal = _offset_override_proposal(plex_pairs, standard_pairs)
     if proposal:
         identity = f"tmdb:{tmdb_id}"
@@ -274,7 +279,10 @@ def write_mapping_diagnosis_report(records, *, base_dir=None, retention=10):
             )
         )
         for source in record.get("episode_sources", []):
-            lines.append(f"{source['plex']} -> TMDb {source['tmdb']} ({source['evidence']})")
+            detail = f"{source['plex']} -> TMDb {source['tmdb']} ({source['evidence']})"
+            if ids := source.get("tmdb_episode_ids"):
+                detail += "; conflicting episode IDs: " + ", ".join(ids)
+            lines.append(detail)
         if record.get("missing_standard"):
             lines.append(
                 "Unresolved Plex episode slots: "

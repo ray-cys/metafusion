@@ -3382,6 +3382,7 @@ async def _build_tv(
             }
 
         split_pairs = set()
+        conflicting_pairs = {}
 
         episode_detail_budget = config.setdefault(
             "_tmdb_episode_detail_budget", [EPISODE_DETAIL_JOB_LIMIT]
@@ -3472,14 +3473,20 @@ async def _build_tv(
             episodes = {}
             for target_season, pairs in episode_sources.items():
                 target_details = source_details.get(target_season) or {}
-                indexed = {
-                    number: normalize_episode(episode)
-                    for number, episode in numbered_episode_rows(target_details).items()
-                }
+                rows, conflicts = numbered_episode_rows(target_details)
+                indexed = {number: normalize_episode(episode) for number, episode in rows.items()}
                 swapped = reciprocal_episode_ids(meta, target_season, indexed, episode_overrides, series_mapping)
                 source_id, _ = season_source(season_number)
                 for plex_episode, target_episode in pairs:
                     pair = (season_number, plex_episode)
+                    if target_episode in conflicts:
+                        conflicting_pairs[pair] = {
+                            "source_tmdb_id": str(source_id),
+                            "source_season_number": target_season,
+                            "source_episode_number": target_episode,
+                            "tmdb_episode_ids": conflicts[target_episode],
+                        }
+                        continue
                     decision = slot_evidence(meta, pair, indexed, target_episode, episode_overrides, reviews, swapped if season_number == target_season else ())
                     if decision == "split_preserved":
                         split_pairs.add(pair)
@@ -3525,7 +3532,7 @@ async def _build_tv(
             for season, season_data in seasons_data.items()
             for episode in season_data.get("episodes", {})
         }
-        missing_pairs = wanted_pairs - generated_pairs - split_pairs
+        missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys()
         pending_pairs = set()
         unresolved_pairs = set()
         if missing_pairs:
@@ -3544,7 +3551,7 @@ async def _build_tv(
                         for pair, episode in group_mapping["episodes"].items()
                     },
                 }
-            group_mapping = verified_group(meta, group_mapping, missing_pairs, split_pairs)
+            group_mapping = verified_group(meta, group_mapping, missing_pairs, split_pairs | conflicting_pairs.keys())
             if group_mapping:
                 for (season_number, episode_number), episode in sorted(
                     group_mapping["episodes"].items()
@@ -3583,7 +3590,8 @@ async def _build_tv(
                     season_details = season_details_by_number.get(
                         (int(season_number), str(source_tmdb_id), int(target_season))
                     )
-                    available = numbered_episode_rows(season_details or {})
+                    rows, conflicts = numbered_episode_rows(season_details or {})
+                    available = rows.keys() | conflicts.keys()
                     if (season_number, episode_number) not in reviews and season_details and (
                         not available or target_episode > max(available)
                     ):
@@ -3603,6 +3611,16 @@ async def _build_tv(
                         full_title=full_title, count=len(unresolved_pairs),
                         episodes=_episode_pair_labels(unresolved_pairs),
                     )
+        if conflicting_pairs:
+            metadata_fetch_failed = True
+            log_builder_event(
+                "builder_episode_rows_conflicting", media_type="TV Show", full_title=full_title,
+                count=len(conflicting_pairs),
+                episodes="; ".join(
+                    f"{_episode_pair_labels([pair])} (TMDb episode IDs: {', '.join(details['tmdb_episode_ids'])})"
+                    for pair, details in sorted(conflicting_pairs.items())[:12]
+                ),
+            )
         for season, episode in wanted_pairs:
             subject = {"library": config.get("_library_name"), "rating_key": meta.get("ratingKey"),
                        "title": full_title, "media_type": "tv", "tmdb_id": tmdb_id,
@@ -3610,6 +3628,10 @@ async def _build_tv(
             mapped = episode in seasons_data.get(season, {}).get("episodes", {})
             if (season, episode) in split_pairs:
                 config.setdefault("_native_observations", []).append((subject, "episode_mapping", "split_preserved", True, {}))
+            elif (season, episode) in conflicting_pairs:
+                config.setdefault("_native_observations", []).append(
+                    (subject, "episode_mapping", "tmdb_slot_conflict", False, conflicting_pairs[(season, episode)])
+                )
             elif mapped or (season, episode) in pending_pairs or (season, episode) in unresolved_pairs:
                 reason = "mapped" if mapped else "awaiting_provider_episode" if (season, episode) in pending_pairs else "episode_order_unresolved"
                 config.setdefault("_native_observations", []).append((subject, "episode_mapping", reason, mapped, {}))
@@ -3709,7 +3731,7 @@ async def _build_tv(
                 full_title=full_title, percent=grand_percent,
                 incomplete_percent=100 - grand_percent,
             )
-        diagnostics["fetch_failed"] = len(failed_seasons) + len(unresolved_pairs)
+        diagnostics["fetch_failed"] = len(failed_seasons) + len(unresolved_pairs) + len(conflicting_pairs)
         diagnostics["pending"] = len(pending_pairs)
         log_builder_event(
             "builder_metadata_diagnostics", media_type="TV Show",
@@ -3721,6 +3743,8 @@ async def _build_tv(
                 reasons.append("Season data unavailable: " + ", ".join(map(str, sorted(failed_seasons))))
             if unresolved_pairs:
                 reasons.append("Episode mapping unresolved: " + _episode_pair_labels(unresolved_pairs))
+            if conflicting_pairs:
+                reasons.append("Conflicting TMDb episode records: " + _episode_pair_labels(conflicting_pairs))
             result["metadata_failure_reason"] = " | ".join(reasons)
             metadata_action = "failed"
             is_complete = False

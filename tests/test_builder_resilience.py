@@ -2082,3 +2082,57 @@ def test_malformed_primary_episode_values_preserve_yaml_and_recover_verified_tex
     assert episode["summary"] == "Provider summary"
     assert episode["originally_available"] == "2021-02-01"
     assert episode["director"] == ["Existing director"]
+
+
+@pytest.mark.parametrize("mode", ["kometa", "plex"])
+def test_conflicting_tmdb_slots_preserve_metadata_and_other_episodes_update(monkeypatch, tmp_path, caplog, mode):
+    unique = {"id": 402, "episode_number": 2, "name": "Verified episode",
+              "air_date": "2021-02-01", "overview": "Verified summary"}
+
+    async def request(_config, endpoint, **_options):
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        assert endpoint == "tv/200/season/1"
+        return {"episodes": [
+            {"episode_number": 1, "id": 401, "name": "Plex ID alone is insufficient"},
+            {"episode_number": 1, "id": 405, "name": "Conflicting episode"},
+            unique, dict(unique),
+            {"episode_number": 4, "id": 404, "name": "Future conflict A"},
+            {"episode_number": 4, "id": 405, "name": "Future conflict B"},
+        ]}
+
+    async def group(*_args, **_kwargs):
+        return {"group_id": "group", "seasons": {}, "episodes": {
+            (1, 1): {"id": 401, "name": "Must never replace the contested slot"},
+            (1, 3): {"id": 403, "name": "Mapped independently"},
+        }}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    monkeypatch.setattr(builder, "resolve_episode_group_mapping", group)
+    config = build_config(tmp_path)
+    config["settings"]["mode"] = mode
+    config["_library_name"] = "TV Shows"
+    meta = {**tv_meta(), "seasons_episodes": {1: [1, 2, 3]},
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    previous = {"summary": "Keep this", "title": "Existing title"}
+    old = {"metadata": {"Example Show (2021)": {"seasons": {1: {"episodes": {1: previous}}}}}}
+    doc = {"metadata": {}}
+    result = asyncio.run(builder.build_tv(
+        config, doc, meta=meta, session=object(), existing_yaml_data=old,
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True, plex_metadata=mode == "plex"),
+    ))
+    episodes = doc["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"]
+    assert episodes[1] == previous
+    assert episodes[2]["summary"] == "Verified summary"
+    assert episodes[3]["title"] == "Mapped independently"
+    assert result["metadata_pending_count"] == 0
+    assert result["metadata_failure_reason"] == "Conflicting TMDb episode records: S01E01"
+    assert "TMDb episode IDs: 401, 405" in caplog.text
+    conflicts = [event for event in config["_native_observations"] if event[2] == "tmdb_slot_conflict"]
+    assert len(conflicts) == 1
+    subject, _, _, resolved, details = conflicts[0]
+    assert subject["episode_number"] == 1 and not resolved
+    assert details == {"source_tmdb_id": "200", "source_season_number": 1,
+                       "source_episode_number": 1, "tmdb_episode_ids": ["401", "405"]}
+    plex_episodes = result["plex_candidate"]["seasons"][1]["episodes"]
+    assert set(plex_episodes) == {2, 3}

@@ -991,6 +991,12 @@ For a verified episode with a gap, MetaFusion can check the individual episode.
 It fills only missing values after the episode ID and source slot agree, with
 up to two lookups per show and 24 per job.
 
+If TMDb repeats an identical episode record for the same numbered slot,
+MetaFusion processes it once. Conflicting records leave that episode's
+existing metadata in place in both modes. Other verified episodes can still
+update. Mapping warnings and read-only mapping diagnosis identify the affected
+Plex slot and the competing TMDb episode IDs.
+
 Verified gaps get a turn across jobs through the SQLite retry queue. A valid
 response with fields still missing backs off from six hours up to seven days.
 Temporary failures retry sooner. A new, dated TMDb change that identifies the

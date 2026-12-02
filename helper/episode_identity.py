@@ -40,14 +40,28 @@ def _valid_episode_field(field, value):
 
 
 def numbered_episode_rows(season):
+    """Index unique rows and report slots with conflicting provider records."""
     episodes = season.get("episodes")
-    if not isinstance(episodes, list):
-        return {}
-    return {
-        int(episode["episode_number"]): episode
-        for episode in episodes
-        if isinstance(episode, dict) and str(episode.get("episode_number")).isdecimal()
-    }
+    indexed = {}
+    conflicts = {}
+    if isinstance(episodes, list):
+        for episode in episodes:
+            if not isinstance(episode, dict) or not str(episode.get("episode_number")).isdecimal():
+                continue
+            number = int(episode["episode_number"])
+            if number in conflicts:
+                conflicts[number].add(_episode_id_label(episode))
+                continue
+            previous = indexed.setdefault(number, episode)
+            if previous != episode:
+                conflicts[number] = {_episode_id_label(previous), _episode_id_label(episode)}
+                del indexed[number]
+    return indexed, {number: sorted(ids) for number, ids in conflicts.items()}
+
+
+def _episode_id_label(episode):
+    value = str(episode.get("id"))
+    return value if value.isascii() and value.isdecimal() else "unknown"
 
 
 def normalize_episode(episode):
@@ -190,17 +204,13 @@ async def anthology_sources(meta, mapping, fetch):
         if not isinstance(details, dict) or not isinstance(details.get("episodes"), list):
             # An unavailable candidate could tie a successful candidate.
             return {**(mapping or {}), "seasons": sources, "ambiguous_installments": True}
-        candidates[identifier] = {
-            e["episode_number"]: e
-            for e in details["episodes"]
-            if e.get("episode_number") is not None
-        }
+        candidates[identifier] = numbered_episode_rows(details)
     proposals = {}
     for season, episodes in (meta.get("seasons_episodes") or {}).items():
-        if int(season) in sources:
+        if int(season) in sources or any(conflicts.keys() & episodes for _, conflicts in candidates.values()):
             continue
         matches = []
-        for identifier, indexed in candidates.items():
+        for identifier, (indexed, _) in candidates.items():
             results = [
                 episode_evidence(evidence.get((int(season), int(n)), {}), indexed.get(n))
                 for n in episodes

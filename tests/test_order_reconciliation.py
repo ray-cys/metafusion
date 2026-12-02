@@ -38,6 +38,8 @@ def test_anthology_uses_episode_identity_and_refuses_ambiguous_sources():
     assert ep.episode_target(resolve(), {}, "1", 4, 2) == ("2", 1, 2)
     assert ep.episode_target(resolve(), {(1, 1): (5, 6)}, "1", 1, 1) == ("1", 5, 6)
     assert ep.episode_target(resolve(), {}, "1", 0, 2) is None
+    data["3"]["episodes"].append({"episode_number": 1, "id": 502})
+    assert 4 not in resolve()["seasons"]
     data["3"] = data["2"]
     assert 4 not in resolve()["seasons"]
     data["3"] = {}
@@ -476,3 +478,51 @@ def test_reciprocal_swap_needs_two_independent_slot_matches(monkeypatch, tmp_pat
     assert not swaps()
     source[5]["name"] = local[1, 5]["title"] = "Leopards"
     assert not swaps()
+
+
+def test_numbered_episode_index_keeps_identical_rows_and_blocks_conflicting_rows():
+    first = {"episode_number": 1, "id": 10, "name": "First"}
+    second = {"episode_number": 2, "id": 20, "name": "Second"}
+    ambiguous = [second, {**second, "name": "Conflicting name"}, {"episode_number": 2, "id": "bad"}]
+    episodes = [first, dict(first), *ambiguous]
+    for rows in (episodes, list(reversed(episodes))):
+        assert ep.numbered_episode_rows({"episodes": rows}) == ({1: first}, {2: ["20", "unknown"]})
+    assert ep.numbered_episode_rows({"episodes": None}) == ({}, {})
+
+
+def test_mapping_diagnosis_retains_conflict_alongside_group_fallback(monkeypatch, tmp_path):
+    from helper import mapping_diagnostics as diag
+
+    inventory = {1: [1, 2]}
+
+    async def meta(*_args, **_kwargs):
+        return {"library_type": "tv", "tmdb_id": "24", "seasons_episodes": inventory}
+
+    async def season(*_args, **_kwargs):
+        return {"episodes": [
+            {"episode_number": 1, "id": 20}, {"episode_number": 1, "id": 21},
+        ]}
+
+    async def group(*_args, **_kwargs):
+        return {"group_id": "g", "episodes": {
+            (1, 1): {"id": 20, "season_number": 1, "episode_number": 1},
+            (1, 2): {"id": 22, "season_number": 1, "episode_number": 2},
+        }}
+
+    monkeypatch.setattr(diag, "get_plex_metadata", meta)
+    monkeypatch.setattr(diag, "tmdb_api_request", season)
+    monkeypatch.setattr(diag, "resolve_episode_group_mapping", group)
+    result = asyncio.run(diag.diagnose_mapping(Obj(), {}))
+    assert result["status"] == "unresolved"
+    assert result["missing_standard"] == ["S01E01"]
+    assert result["episode_sources"][0] == {
+        "plex": "S01E01", "tmdb": ("24", 1, 1), "evidence": "tmdb_slot_conflict",
+        "tmdb_episode_ids": ["20", "21"],
+    }
+    assert result["episode_sources"][1]["evidence"] == "episode_group"
+    report = diag.write_mapping_diagnosis_report([result], base_dir=tmp_path)
+    assert "conflicting episode IDs: 20, 21" in report.read_text()
+    inventory[1] = [1]
+    result = asyncio.run(diag.diagnose_mapping(Obj(), {}))
+    assert result["missing_standard"] == ["S01E01"]
+    assert "episode_group_id" not in result
