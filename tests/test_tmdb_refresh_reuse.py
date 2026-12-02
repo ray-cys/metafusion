@@ -204,8 +204,9 @@ def test_detail_timing_counts_network_attempts_by_resource(monkeypatch, caplog):
             "tv/episode_group/example",
             "movie/changes",
         ):
+            request_config = {**cfg, "_episode_gap_only": route.startswith("tv/2/season/")}
             await tmdb.tmdb_api_request(
-                cfg, route, session=Session(TimedResponse(payload={"id": 1})), retries=1,
+                request_config, route, session=Session(TimedResponse(payload={"id": 1})), retries=1,
             )
         await tmdb.tmdb_api_request(cfg, "movie/1", session=Session(), retries=1)
         await tmdb.tmdb_api_request(
@@ -213,12 +214,15 @@ def test_detail_timing_counts_network_attempts_by_resource(monkeypatch, caplog):
         )
 
     asyncio.run(run())
+    tracker.record_episode_gap_item(True, 1.2)
     with caplog.at_level(logging.INFO):
         log_performance_summary(logging.getLogger("test"), tracker)
     assert (
         "Movies: 0.50s across 1 attempts | TV shows: 0.50s across 1 attempts | "
         "TV seasons: 1.00s across 2 attempts | TV episodes and groups: 1.50s across 3 attempts"
     ) in caplog.text
+    assert "Shows: 1 | Show processing time: 1.20s | TV season fetches: 1 | TV season fetch time: 0.50s" in caplog.text
+    assert "Episode fetches: 1 | Episode fetch time: 0.50s" in caplog.text
 
 
 def test_shrunk_season_variants_reuse_only_compatible_responses(monkeypatch):

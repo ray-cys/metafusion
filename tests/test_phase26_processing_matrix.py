@@ -664,6 +664,7 @@ def test_process_item_applies_exceptions_retry_class_and_storage(monkeypatch, tm
 
     async def build(_config, _consolidated, **kwargs):
         received.update(kwargs["feature_flags"])
+        assert _config["_episode_gap_only"]
         config["_artwork_gaps"].append(
             {"category": "path_invalid", "detail": "mapping required"}
         )
@@ -712,6 +713,7 @@ def test_process_item_applies_exceptions_retry_class_and_storage(monkeypatch, tm
                 "dry_run": False,
             },
             work_reasons={"metadata", "poster", "background", "season"},
+            episode_gap_only=True,
         )
     )
     assert config["_coverage_items"]["Movies", "1"]["metadata_deferred"]

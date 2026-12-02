@@ -152,3 +152,42 @@ def test_moved_premiere_only_triggers_once():
     assert not plan()
     cached["season_last_checked"] = "unknown"
     assert not premiere_due_seasons(cached, now)
+
+
+def test_episode_wake_events_require_specific_tmdb_ids_and_dated_changes():
+    from datetime import datetime, timezone
+
+    valid = {"action": "updated", "time": "2026-12-02T10:00:00Z"}
+    payload = {"changes": [
+        {"key": "name", "items": [valid | {"value": "A new show name"}]},
+        {"key": "season", "items": [
+            valid | {"value": {"season_id": 501}},
+            valid | {"value": {"season_id": 502, "episode_id": 901}},
+            valid | {"value": {"season_id": 503, "episode_id": []}},
+            valid | {"value": {"season_number": 4}},
+            valid | {"value": None},
+            valid | {"value": {"season_id": 504}, "time": "malformed"},
+            valid | {"value": {"season_id": 505}, "action": "deleted"},
+        ]},
+        {"key": "episode", "items": [valid | {"value": {"episode_id": "902"}}]},
+        {"key": "episode", "items": None},
+    ]}
+    stamp = datetime(2026, 12, 2, 10, tzinfo=timezone.utc).timestamp()
+    assert details.episode_gap_changes("tv/22", payload) == {
+        ("22", "501", None): stamp,
+        ("22", "502", "901"): stamp,
+        ("22", None, "902"): stamp,
+    }
+    assert details.episode_gap_changes("movie/22", payload) == {}
+    assert details.episode_gap_changes("tv/22", None) == {}
+
+
+def test_show_change_aggregation_keeps_specific_wake_evidence_and_broad_processing(monkeypatch):
+    season = {"key": "season", "items": [
+        {"action": "updated", "time": "2026-12-02T10:00:00Z", "value": {"season_id": 501}},
+    ]}
+    monkeypatch.setattr(details, "tmdb_api_request", AsyncMock(return_value={"changes": [season]}))
+    plan = {"start_date": "2026-12-02", "end_date": "2026-12-02"}
+    shows = [{"rating_key": "1", "media_type": "tv", "tmdb_id": "22"}]
+    assert asyncio.run(details.classify_change_work({}, plan, {"Shows": shows}, {"Shows": {"1"}}, None)) == ({}, 1)
+    assert ("22", "501", None) in plan["episode_gap_changes"]

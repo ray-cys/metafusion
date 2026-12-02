@@ -1611,6 +1611,9 @@ async def metafusion_main(config, logger):
                 }
                 retry_state = config.get("_provider_retry_state")
                 if retry_state is not None and not (targeted or explain_selection or execution.get("library_audit")):
+                    woken = retry_state.episodes.wake(tmdb_change_plan.get("episode_gap_changes", {}))
+                    if performance:
+                        performance.increment("episode_gaps_woken", woken)
                     retry_state.episodes.reserve(
                         (str(scope["server_id"]), str(scope["library_uuid"]), str(item["rating_key"]))
                         for scope in scan_scopes

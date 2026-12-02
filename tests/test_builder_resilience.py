@@ -2046,3 +2046,39 @@ def test_episode_gap_retry_uses_fresh_source_after_backoff_and_releases_match(mo
         assert episode["summary"] == "Recovered"
 
     asyncio.run(run())
+
+
+def test_malformed_primary_episode_values_preserve_yaml_and_recover_verified_text(monkeypatch, tmp_path):
+    calls = []
+
+    async def request(_config, endpoint, **_options):
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        if endpoint == "tv/200/season/1":
+            return {"episodes": [
+                None,
+                {"episode_number": "invalid"},
+                {"id": 401, "episode_number": 1, "name": "Episode", "overview": {},
+                 "air_date": "2021-25-99", "crew": [None, {"job": ["Director"]}]},
+            ]}
+        calls.append(endpoint)
+        return {"id": 401, "season_number": 1, "episode_number": 1,
+                "overview": "Provider summary", "air_date": "also invalid"}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    config = build_config(tmp_path)
+    meta = {**tv_meta(), "seasons_episodes": {1: [1]},
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    old = {"metadata": {"Example Show (2021)": {"seasons": {1: {"episodes": {1: {
+        "originally_available": "2021-02-01", "director": ["Existing director"],
+    }}}}}}}
+    doc = {"metadata": {}}
+    asyncio.run(builder.build_tv(
+        config, doc, meta=meta, session=object(), existing_yaml_data=old,
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert calls == ["tv/200/season/1/episode/1"]
+    episode = doc["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][1]
+    assert episode["summary"] == "Provider summary"
+    assert episode["originally_available"] == "2021-02-01"
+    assert episode["director"] == ["Existing director"]

@@ -77,3 +77,27 @@ def test_corrupt_retry_state_is_optional(caplog):
     retry.artwork.remember("tmdb", "/gone", 404)
     retry.save(lambda key, _record: unreadable(key), logging.getLogger(__name__))
     assert "Unable to save provider retry state" in caplog.text
+
+
+def test_tmdb_wake_is_scoped_and_replay_safe():
+    item = ("server", "library", "1")
+    start = ProviderRetryState({}, now=1000).episodes
+    keys = [
+        start.observe(item, (1, n), "verified", ("overview",), source=("100", season, str(400 + n)))
+        for n, season in ((1, "501"), (2, "502"), (3, "502"))
+    ]
+    old = start.observe(item, (1, 4), "verified", ("overview",))
+    for key in [*keys, old]:
+        start.finish(key, recovered=False, confirmed=True)
+    retry = ProviderRetryState({"episodes": start.snapshot()}, now=2000).episodes
+    assert retry.wake({("100", "501", "402"): 1500}) == 0
+    assert retry.wake({("100", "501", "401"): 2400}) == 0
+    assert retry.wake({("100", "501", None): 1500, ("100", None, "402"): 1700}) == 2
+    retry.reserve([item])
+    assert set(retry.reserved) == set(keys[:2])
+    assert retry.claim(keys[0], 24, 2)
+    retry.finish(keys[0], recovered=False, confirmed=True)
+    assert retry.wake({("100", "501", None): 1500}) == 0
+    assert retry.rows[keys[0]]["provider_revision"] == 1500
+    assert retry.rows[keys[2]]["due"] > retry.now
+    assert retry.rows[old]["due"] > retry.now

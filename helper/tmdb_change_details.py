@@ -59,6 +59,47 @@ def change_work(response):
     return work
 
 
+def _positive_id(value):
+    text = str(value)
+    return str(int(text)) if text.isascii() and text.isdecimal() and len(text) <= 12 and int(text) > 0 else None
+
+
+def episode_gap_changes(endpoint, response):
+    """Extract dated season/episode IDs without inferring slots from show-level edits."""
+    if not isinstance(response, dict) or not isinstance(response.get("changes"), list):
+        return {}
+    show = _positive_id(endpoint.removeprefix("tv/"))
+    if not show:
+        return {}
+    changes = {}
+    for change in response["changes"]:
+        if not isinstance(change, dict) or change.get("key") not in ("season", "episode"):
+            continue
+        items = change.get("items")
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or item.get("action") not in ("added", "updated"):
+                continue
+            value = item.get("value")
+            if not isinstance(value, dict):
+                continue
+            season = _positive_id(value.get("season_id"))
+            episode = _positive_id(value.get("episode_id"))
+            if ("episode_id" in value or change["key"] == "episode") and not episode:
+                continue
+            if not season and not episode:
+                continue
+            try:
+                stamp = datetime.fromisoformat(str(item.get("time")).replace("Z", "+00:00"))
+                timestamp = stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+            key = (show, season, episode)
+            changes[key] = max(timestamp, changes.get(key, 0))
+    return changes
+
+
 async def classify_change_work(config, plan, inventories, selected, session):
     candidates = {}
     for library, keys in selected.items():
@@ -106,6 +147,8 @@ async def classify_change_work(config, plan, inventories, selected, session):
                         continue
             if stamps:
                 window["evidence"][endpoint] = max(stamps)
+        if endpoint.startswith("tv/"):
+            plan.setdefault("episode_gap_changes", {}).update(episode_gap_changes(endpoint, response))
         return change_work(response)
 
     results = await asyncio.gather(*(lookup(e) for e in endpoints), return_exceptions=True)

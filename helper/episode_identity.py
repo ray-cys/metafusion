@@ -28,11 +28,44 @@ def episode_evidence(plex, source):
 
 
 
+def _valid_episode_field(field, value):
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    if field != "air_date":
+        return value
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return ""
+
+
+def numbered_episode_rows(season):
+    episodes = season.get("episodes")
+    if not isinstance(episodes, list):
+        return {}
+    return {
+        int(episode["episode_number"]): episode
+        for episode in episodes
+        if isinstance(episode, dict) and str(episode.get("episode_number")).isdecimal()
+    }
+
+
+def normalize_episode(episode):
+    """Keep malformed provider text or dates out of matching and output."""
+    changes = {}
+    for field in ("name", "overview", "air_date"):
+        value = episode.get(field)
+        normalized = _valid_episode_field(field, value)
+        if value != normalized:
+            changes[field] = normalized
+    return episode | changes if changes else episode
+
+
 def episode_detail_gaps(episode, decision):
     if decision not in {"id", "title_date", "reviewed", "reciprocal_id_swap"} or not episode.get("id"):
         return ()
     return tuple(
-        field for field in ("overview", "air_date")
+        field for field in ("name", "overview", "air_date")
         if not str(episode.get(field) or "").strip()
     )
 
@@ -50,16 +83,12 @@ def fill_episode_detail_gaps(episode, detail, season_number, episode_number, gap
     if not matches_episode_detail(episode, detail, season_number, episode_number):
         return episode
     recovered = {
-        field: detail[field]
+        field: normalized
         for field in gaps
-        if isinstance(detail.get(field), str) and detail[field].strip()
+        if (normalized := _valid_episode_field(field, detail.get(field)))
     }
-    if "air_date" in recovered:
-        try:
-            recovered["air_date"] = date.fromisoformat(recovered["air_date"]).isoformat()
-        except ValueError:
-            del recovered["air_date"]
     return episode | recovered
+
 
 def reciprocal_episode_ids(meta, season, indexed, overrides, mapping):
     """Recognize two exchanged IDs only when each numbered record corroborates the other."""

@@ -356,7 +356,7 @@ async def tmdb_api_request(
                 performance.increment("tmdb_requests")
             async with get_tmdb_limiter():
                 async with runtime_slot(config, "tmdb") as concurrency:
-                    with performance.tmdb_detail_attempt(detail_kind) if detail_kind else nullcontext():
+                    with performance.tmdb_detail_attempt(detail_kind, config.get("_episode_gap_only", False)) if detail_kind else nullcontext():
                         async with session.get(url, params=query, **kwargs) as response:
                             if response.status == 200:
                                 if raw:

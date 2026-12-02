@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from test_phase26_processing_matrix import _Section
 
+from helper.performance import PerformanceTracker
 from modules import processing
 
 
@@ -246,8 +247,9 @@ def test_item_failure_tracking_retry_and_background_relaxation(monkeypatch, tmp_
             "_retry_failure_class": "transient",
         }
 
-    class Tracker:
+    class Tracker(PerformanceTracker):
         def __init__(self):
+            super().__init__()
             self.calls = []
 
         def record_item(self, *args):

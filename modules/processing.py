@@ -434,7 +434,7 @@ async def process_item(
     plex_item, consolidated_metadata, config, feature_flags=None, existing_yaml_data=None,  library_name="Unknown",
     existing_assets=None, session=None, ignored_fields=None, incremental_fingerprint=None,
     work_reasons=None,
-    premiere_seasons=(),
+    premiere_seasons=(), episode_gap_only=False,
 ):
     if ignored_fields is None:
         ignored_fields = set()
@@ -464,9 +464,9 @@ async def process_item(
     for output in ("poster", "background", "season"):
         if output in exception_scopes:
             effective_flags[output] = False
-    item_config = config
+    item_config = {**config, "_episode_gap_only": True} if episode_gap_only else config
     if exception_scopes or _item_exception_seasons(config, meta):
-        item_config = dict(config)
+        item_config = dict(item_config)
         item_config["plex_metadata"] = dict(config.get("plex_metadata", {}))
         if {"all", "metadata", "plex_metadata"} & exception_scopes:
             item_config["plex_metadata"]["enabled"] = False
@@ -1238,6 +1238,7 @@ async def process_library(
             item = planned.item
             item_metadata = {"metadata": {}}
             item_started = time.monotonic()
+            episode_gap_only = planned.selection_causes == {"episode_gap_retry_due"}
             rating_key = getattr(item, "ratingKey", None)
             plex_updated_at = getattr(item, "updatedAt", None)
             plex_updated_at = (
@@ -1265,6 +1266,7 @@ async def process_library(
                     incremental_fingerprint=incremental_fingerprint,
                     work_reasons=planned.reasons,
                     premiere_seasons=getattr(planned, "premiere_seasons", ()),
+                    episode_gap_only=episode_gap_only,
                 )
             except asyncio.CancelledError:
                 if writable_state and rating_key is not None:
@@ -1296,11 +1298,9 @@ async def process_library(
             finally:
                 performance = tracker_for(config)
                 if performance:
-                    performance.record_item(
-                        library_name,
-                        getattr(item, "ratingKey", None),
-                        time.monotonic() - item_started,
-                    )
+                    duration = time.monotonic() - item_started
+                    performance.record_item(library_name, getattr(item, "ratingKey", None), duration)
+                    performance.record_episode_gap_item(episode_gap_only, duration)
             if stats and isinstance(stats, dict):
                 # Third-party/test builders predating the private marker are
                 # successful unless they explicitly report a deferred action.

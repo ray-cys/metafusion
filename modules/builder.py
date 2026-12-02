@@ -19,6 +19,8 @@ from helper.episode_identity import (
     episode_target,
     fill_episode_detail_gaps,
     matches_episode_detail,
+    normalize_episode,
+    numbered_episode_rows,
     reciprocal_episode_ids,
     slot_evidence,
     verified_group,
@@ -3336,6 +3338,11 @@ async def _build_tv(
 
         def episode_metadata(episode):
             crew = get_meta_field(episode, "crew", []) or []
+            crew = [
+                member for member in crew
+                if isinstance(member, dict) and isinstance(member.get("job"), str)
+                and isinstance(member.get("name"), str)
+            ] if isinstance(crew, list) else []
             generated = build_episode_metadata(
                 episode,
                 directors=_crew_names(crew, director_jobs),
@@ -3387,7 +3394,7 @@ async def _build_tv(
         rating = meta.get("ratingKey")
         queue_item = (*scope, str(rating)) if scope and rating is not None else None
 
-        async def fill_missing_episode_fields(episode, decision, source_id, season_number, episode_number, slot):
+        async def fill_missing_episode_fields(episode, decision, source_id, season_id, season_number, episode_number, slot):
             nonlocal show_probes_remaining
             gaps = episode_detail_gaps(episode, decision)
             queue_key = None
@@ -3397,7 +3404,10 @@ async def _build_tv(
                     meta.get("episode_evidence", {}).get(slot),
                     config.get("tmdb", {}).get("language"),
                 )) if gaps else None
-                queue_key = queue.observe(queue_item, slot, signature, gaps)
+                queue_key = queue.observe(
+                    queue_item, slot, signature, gaps,
+                    source=(str(source_id), str(season_id) if season_id else None, str(episode.get("id"))) if gaps else None,
+                )
             if not gaps or not show_probes_remaining or not episode_detail_budget[0]:
                 return episode
             if queue is not None and queue_key and not queue.claim(queue_key, episode_detail_budget[0], show_probes_remaining):
@@ -3463,9 +3473,8 @@ async def _build_tv(
             for target_season, pairs in episode_sources.items():
                 target_details = source_details.get(target_season) or {}
                 indexed = {
-                    int(episode.get("episode_number")): episode
-                    for episode in get_meta_field(target_details, "episodes", [])
-                    if episode.get("episode_number") is not None
+                    number: normalize_episode(episode)
+                    for number, episode in numbered_episode_rows(target_details).items()
                 }
                 swapped = reciprocal_episode_ids(meta, target_season, indexed, episode_overrides, series_mapping)
                 source_id, _ = season_source(season_number)
@@ -3476,7 +3485,8 @@ async def _build_tv(
                         split_pairs.add(pair)
                     elif target_episode in indexed and decision != "conflict":
                         episode = await fill_missing_episode_fields(
-                            indexed[target_episode], decision, source_id, target_season, target_episode, pair
+                            indexed[target_episode], decision, source_id, target_details.get("id"),
+                            target_season, target_episode, pair
                         )
                         episodes[plex_episode] = episode_metadata(episode)
             season_metadata = {
@@ -3526,6 +3536,14 @@ async def _build_tv(
                 episode_ordering=meta.get("episode_ordering"),
                 session=session,
             )
+            if group_mapping:
+                group_mapping = {
+                    **group_mapping,
+                    "episodes": {
+                        pair: normalize_episode(episode)
+                        for pair, episode in group_mapping["episodes"].items()
+                    },
+                }
             group_mapping = verified_group(meta, group_mapping, missing_pairs, split_pairs)
             if group_mapping:
                 for (season_number, episode_number), episode in sorted(
@@ -3565,13 +3583,7 @@ async def _build_tv(
                     season_details = season_details_by_number.get(
                         (int(season_number), str(source_tmdb_id), int(target_season))
                     )
-                    available = {
-                        int(episode.get("episode_number"))
-                        for episode in get_meta_field(
-                            season_details or {}, "episodes", []
-                        )
-                        if episode.get("episode_number") is not None
-                    }
+                    available = numbered_episode_rows(season_details or {})
                     if (season_number, episode_number) not in reviews and season_details and (
                         not available or target_episode > max(available)
                     ):

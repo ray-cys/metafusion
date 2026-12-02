@@ -29,13 +29,22 @@ class PerformanceTracker:
             self._durations[str(name)] += max(0.0, float(seconds))
 
     @contextmanager
-    def tmdb_detail_attempt(self, kind):
+    def tmdb_detail_attempt(self, kind, episode_gap_only=False):
         started = self._clock()
         try:
             yield
         finally:
             self.increment(f"tmdb_detail_{kind}_attempts")
-            self.add_duration(f"tmdb_detail_{kind}", self._clock() - started)
+            elapsed = self._clock() - started
+            self.add_duration(f"tmdb_detail_{kind}", elapsed)
+            if episode_gap_only:
+                self.increment(f"episode_gap_only_{kind}_attempts")
+                self.add_duration(f"episode_gap_only_{kind}", elapsed)
+
+    def record_episode_gap_item(self, episode_gap_only, seconds):
+        if episode_gap_only:
+            self.increment("episode_gap_only_shows")
+            self.add_duration("episode_gap_only_shows", seconds)
 
     def record_item(self, library, rating_key, seconds):
         duration = max(0.0, float(seconds))
@@ -165,6 +174,18 @@ def log_performance_summary(logger, tracker):
         format_fields(
             ("Lookups", int(counters.get("tmdb_episode_gap_lookups", 0))),
             ("Fields recovered", int(counters.get("tmdb_episode_fields_recovered", 0))),
+        ),
+    )
+    logger.info(
+        "[Performance] Queued episode recovery cost | %s",
+        format_fields(
+            ("Shows", int(counters.get("episode_gap_only_shows", 0))),
+            ("Show processing time", f"{durations.get('episode_gap_only_shows', 0):.2f}s"),
+            ("TV season fetches", int(counters.get("episode_gap_only_season_attempts", 0))),
+            ("TV season fetch time", f"{durations.get('episode_gap_only_season', 0):.2f}s"),
+            ("Episode fetches", int(counters.get("episode_gap_only_episode_attempts", 0))),
+            ("Episode fetch time", f"{durations.get('episode_gap_only_episode', 0):.2f}s"),
+            ("Gaps woken by TMDb changes", int(counters.get("episode_gaps_woken", 0))),
         ),
     )
     logger.info(

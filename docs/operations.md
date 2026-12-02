@@ -985,16 +985,24 @@ MetaFusion can recover older unscoped evidence when its durable item and TMDb
 identity still match the current inventory. Recovered evidence counts as
 verified on an earlier run.
 
-When a Plex episode has a verified TMDb match and its season response omits a
-summary or air date, MetaFusion can check the individual episode. It uses up to
-two lookups per show and 24 per job. It fills only missing values after the
-episode ID and source slot agree. Alternate episode-group matching continues
-to follow its own checks. The **TMDb episode recovery** line counts lookups
-and fields recovered. Verified gaps get a turn across jobs through the SQLite
-retry queue. Due gaps can schedule metadata-only work for the show. A valid
+MetaFusion validates primary episode titles, summaries and air dates before
+matching or merging them. Missing or invalid values preserve existing metadata.
+For a verified episode with a gap, MetaFusion can check the individual episode.
+It fills only missing values after the episode ID and source slot agree, with
+up to two lookups per show and 24 per job.
+
+Verified gaps get a turn across jobs through the SQLite retry queue. A valid
 response with fields still missing backs off from six hours up to seven days.
-A temporary failure retries sooner, and a changed Plex episode or matching
-source can reopen the gap when processed.
+Temporary failures retry sooner. A new, dated TMDb change that identifies the
+same season or episode can wake the gap early. Replayed or show-wide changes
+do not reset that backoff. Existing queued entries gain their TMDb source IDs
+when next verified.
+
+The **TMDb episode recovery** line counts lookups and fields recovered.
+**Queued episode recovery cost** reports show processing time and the network
+attempts and time for season and episode fetches when a queued gap is the only
+reason a show was selected. These measurements help decide whether narrower
+fetching would save meaningful time.
 
 A confirmed HTTP 404 or 410 puts that artwork URL on a one-hour cooldown.
 An empty destination can try the next eligible candidate, and an existing

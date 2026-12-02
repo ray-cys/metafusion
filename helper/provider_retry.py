@@ -42,7 +42,30 @@ class EpisodeRecoveryQueue:
             if len(self.reserved) == EPISODE_DETAIL_JOB_LIMIT:
                 break
 
-    def observe(self, item, slot, signature, gaps):
+    def wake(self, events):
+        """Replay-safe wake-up from explicitly identified TMDb season or episode events."""
+        if not events:
+            return 0
+        woken = 0
+        for row in self.rows.values():
+            source = row.get("source")
+            if not isinstance(source, list) or len(source) != 3:
+                continue
+            show, season, episode = source
+            stamp = max(
+                events.get((show, season, episode), 0),
+                events.get((show, season, None), 0),
+                events.get((show, None, episode), 0),
+            )
+            if max(row["attempted"], row.get("provider_revision", 0)) < stamp <= self.now:
+                row["provider_revision"] = stamp
+                if row["due"] > self.now:
+                    row["due"] = self.now
+                    row["empty_checks"] = 0
+                    woken += 1
+        return woken
+
+    def observe(self, item, slot, signature, gaps, *, source=None):
         key = json.dumps((item, slot), separators=(",", ":"))
         if not gaps:
             self.rows.pop(key, None)
@@ -53,7 +76,10 @@ class EpisodeRecoveryQueue:
             self.rows[key] = {
                 "item": list(item), "signature": signature, "queued": self.now,
                 "attempted": row["attempted"] if row else 0, "due": 0, "empty_checks": 0,
+                "provider_revision": row.get("provider_revision", 0) if row and row.get("source") == list(source or ()) else 0,
             }
+        if source:
+            self.rows[key]["source"] = list(source)
         return key
 
     def claim(self, key, remaining, show_remaining):
