@@ -1,0 +1,144 @@
+"""Bounded provider retries stored alongside the existing findings state."""
+
+import hashlib
+import json
+import sqlite3
+import time
+
+from helper.episode_identity import EPISODE_DETAIL_JOB_LIMIT, EPISODE_DETAIL_SHOW_LIMIT
+from helper.state_db import StateDatabaseError
+
+_STATE_KEY = "provider_retry_windows"
+_ARTWORK_COOLDOWN = 3600
+_QUEUE_RETENTION = 90 * 86400
+
+
+class EpisodeRecoveryQueue:
+    def __init__(self, rows, now):
+        self.now = now
+        self.rows = {
+            key: dict(row) for key, row in rows.items()
+            if row["queued"] + _QUEUE_RETENTION > now
+        }
+        self.reserved = {}
+        self.ratings = {}
+
+    def reserve(self, active):
+        """Give older eligible gaps priority across all libraries in the run."""
+        if not self.rows:
+            return
+        active = set(active)
+        counts = {}
+        candidates = sorted(self.rows.items(), key=lambda pair: (pair[1]["attempted"], pair[1]["queued"], pair[0]))
+        for key, row in candidates:
+            item = tuple(row["item"])
+            if item not in active or row["due"] > self.now:
+                continue
+            if counts.get(item, 0) >= EPISODE_DETAIL_SHOW_LIMIT:
+                continue
+            self.reserved[key] = item
+            counts[item] = counts.get(item, 0) + 1
+            self.ratings.setdefault(item[:2], set()).add(item[2])
+            if len(self.reserved) == EPISODE_DETAIL_JOB_LIMIT:
+                break
+
+    def observe(self, item, slot, signature, gaps):
+        key = json.dumps((item, slot), separators=(",", ":"))
+        if not gaps:
+            self.rows.pop(key, None)
+            self.reserved.pop(key, None)
+            return None
+        row = self.rows.get(key)
+        if not row or row["signature"] != signature:
+            self.rows[key] = {
+                "item": list(item), "signature": signature, "queued": self.now,
+                "attempted": row["attempted"] if row else 0, "due": 0, "empty_checks": 0,
+            }
+        return key
+
+    def claim(self, key, remaining, show_remaining):
+        row = self.rows[key]
+        if row["due"] > self.now or not remaining:
+            return False
+        if key not in self.reserved:
+            item = tuple(row["item"])
+            if remaining <= len(self.reserved) or show_remaining <= sum(
+                reserved == item for reserved in self.reserved.values()
+            ):
+                return False
+        self.reserved.pop(key, None)
+        return True
+
+    def retrying(self, key):
+        return bool(self.rows[key]["attempted"])
+
+    def finish(self, key, *, recovered, confirmed):
+        if recovered:
+            self.rows.pop(key, None)
+            return
+        row = self.rows[key]
+        row["attempted"] = self.now
+        if confirmed:
+            row["empty_checks"] = min(6, row["empty_checks"] + 1)
+            delay = min(7 * 86400, 6 * 3600 * 2 ** (row["empty_checks"] - 1))
+        else:
+            delay = 1800
+        row["due"] = self.now + delay
+
+    def snapshot(self):
+        # A stale reservation must yield a turn even when a changed inventory
+        # or a policy exception prevents us from revisiting the original slot.
+        for key in self.reserved.keys() & self.rows.keys():
+            row = self.rows[key]
+            row["attempted"] = self.now
+            row["due"] = max(row["due"], self.now + 1800)
+        oldest = sorted(self.rows, key=lambda key: (self.rows[key]["attempted"], self.rows[key]["queued"], key))
+        return {key: self.rows[key] for key in oldest[:10000]}
+
+
+class ArtworkCooldown:
+    def __init__(self, rows, now):
+        self.now = now
+        self.rows = {key: dict(row) for key, row in rows.items() if row["expires"] > now}
+
+    @staticmethod
+    def _key(provider, path):
+        return hashlib.sha256(f"{provider}\0{path}".encode()).hexdigest()
+
+    def status(self, provider, path):
+        result = self.rows.get(self._key(provider, path))
+        return result["status"] if result and result["expires"] > self.now else None
+
+    def remember(self, provider, path, status):
+        if path and status in {404, 410}:
+            self.rows[self._key(provider, path)] = {
+                "status": status, "expires": self.now + _ARTWORK_COOLDOWN,
+            }
+
+    def snapshot(self):
+        newest = sorted(self.rows, key=lambda key: self.rows[key]["expires"], reverse=True)
+        return {key: self.rows[key] for key in newest[:2048]}
+
+
+class ProviderRetryState:
+    def __init__(self, saved, now=None):
+        self.saved = saved
+        stamp = time.time() if now is None else now
+        self.episodes = EpisodeRecoveryQueue(saved.get("episodes", {}), stamp)
+        self.artwork = ArtworkCooldown(saved.get("artwork", {}), stamp)
+
+    @classmethod
+    def load(cls, load_record, logger):
+        try:
+            return cls(load_record(_STATE_KEY) or {})
+        except (StateDatabaseError, sqlite3.Error, OSError, AttributeError, KeyError, TypeError, ValueError) as error:
+            logger.warning("[Recovery] Unable to read provider retry state | %s", error)
+            return cls({})
+
+    def save(self, save_record, logger):
+        snapshot = {"episodes": self.episodes.snapshot(), "artwork": self.artwork.snapshot()}
+        if snapshot != self.saved and (any(snapshot.values()) or self.saved):
+            try:
+                save_record(_STATE_KEY, snapshot)
+            except (StateDatabaseError, sqlite3.Error, OSError) as error:
+                logger.warning("[Recovery] Unable to save provider retry state | %s", error)

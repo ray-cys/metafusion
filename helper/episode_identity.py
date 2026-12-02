@@ -37,13 +37,17 @@ def episode_detail_gaps(episode, decision):
     )
 
 
+def matches_episode_detail(episode, detail, season_number, episode_number):
+    return (
+        isinstance(detail, dict)
+        and str(detail.get("id")) == str(episode["id"])
+        and detail.get("season_number") == season_number
+        and detail.get("episode_number") == episode_number
+    )
+
+
 def fill_episode_detail_gaps(episode, detail, season_number, episode_number, gaps):
-    if (
-        not isinstance(detail, dict)
-        or str(detail.get("id")) != str(episode["id"])
-        or detail.get("season_number") != season_number
-        or detail.get("episode_number") != episode_number
-    ):
+    if not matches_episode_detail(episode, detail, season_number, episode_number):
         return episode
     recovered = {
         field: detail[field]

@@ -328,3 +328,38 @@ def test_unscoped_field_evidence_recovers_only_current_matching_items(tmp_path):
     }
     assert not extraction_coverage.prepare_coverage(db, config)["Shows"].recovered_provenance
     db.close()
+
+
+def test_cooldown_skips_gone_url_and_keeps_an_existing_managed_image(monkeypatch, tmp_path):
+    from helper.performance import PerformanceTracker
+    from helper.provider_retry import ProviderRetryState
+
+    config = _config(tmp_path)
+    retry = config["_provider_retry_state"] = ProviderRetryState({}, now=1000)
+    tracker = config["_performance_tracker"] = PerformanceTracker()
+    first = {"file_path": "/gone.jpg", "provider": "tmdb", "width": 1000, "height": 1500}
+    other = {**first, "file_path": "/other.jpg"}
+    first["candidate_pool"] = [other]
+    download = AsyncMock(side_effect=[(False, 404, "gone"), (True, 200, None), (True, 200, None)])
+    monkeypatch.setattr(builder, "download_poster", download)
+    options = {"asset_type": "poster", "media_type": "movie", "tmdb_id": "100"}
+    destination = tmp_path / "poster"
+
+    async def run():
+        for _ in range(2):
+            selected, ok, *_ = await builder._download_with_missing_failover(
+                config, {}, first, tmp_path / "incoming", destination, [], **options,
+            )
+            assert ok and selected["file_path"] == "/other.jpg"
+        destination.write_bytes(b"Existing")
+        result = await builder._download_and_compare(
+            config, {}, first, tmp_path / "incoming", destination, [],
+            cache_key="movie:plex:1", protection_status="managed", **options,
+        )
+        assert result[-1] == (False, "ARTWORK_SOURCE_COOLDOWN", {"source_not_fetched": True})
+        assert destination.read_bytes() == b"Existing"
+
+    asyncio.run(run())
+    assert retry.artwork.status("tmdb", "/gone.jpg") == 404
+    assert [call.args[1] for call in download.await_args_list] == ["/gone.jpg", "/other.jpg", "/other.jpg"]
+    assert tracker.snapshot()["counters"]["artwork_missing_url_cooldown_hits"] == 2

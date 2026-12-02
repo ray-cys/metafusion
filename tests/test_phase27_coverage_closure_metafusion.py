@@ -471,3 +471,28 @@ def test_module_entrypoint_executes_main(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["metafusion.py", "--version"])
     with pytest.raises(SystemExit, match="0"):
         runpy.run_path(metafusion.__file__, run_name="__main__")
+
+
+def test_metafusion_reserves_verified_gaps_for_the_discovered_library(monkeypatch, tmp_path):
+    from helper.provider_retry import ProviderRetryState
+
+    section = _Section("Shows", "show", [_item("20", "show")])
+    _patch_runtime(
+        monkeypatch, [section], ["Shows"], [{"title": "Shows", "type": "show"}],
+        inventory={"Shows": [_record("20", "tv")]},
+    )
+    _orchestration_defaults(monkeypatch)
+    monkeypatch.setattr(metafusion, "library_full_scan_decisions", lambda *_a, **_kw: {("server", "uuid-Shows"): False})
+    retry = ProviderRetryState({}, now=1000)
+    retry.episodes.observe(("server", "uuid-Shows", "20"), (1, 1), "verified", ("overview",))
+    config = _config(tmp_path)
+    config["_provider_retry_state"] = retry
+    seen = []
+
+    async def process(**kwargs):
+        seen.append(kwargs["config"]["_episode_gap_due"])
+        assert kwargs["config"]["_provider_retry_scope"] == ("server", "uuid-Shows")
+
+    monkeypatch.setattr(metafusion, "process_library", process)
+    asyncio.run(metafusion.metafusion_main(config, logging.getLogger("provider-retry")))
+    assert seen == [{"20"}]

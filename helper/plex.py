@@ -973,6 +973,7 @@ async def get_plex_metadata(
                     "rating_key": getattr(episode, "ratingKey", None),
                     "date": str(getattr(episode, "originallyAvailableAt", "") or "")[:10],
                     "title": getattr(episode, "title", None),
+                    "updated_at": str(getattr(episode, "updatedAt", "") or ""),
                 }
                 plex_seasons.add(season_number)
                 seasons_episodes.setdefault(season_number, []).append(episode_number)

@@ -860,6 +860,7 @@ def plan_items(
     changed_keys = {
         str(value) for value in (change_rating_keys or []) if str(value).strip()
     }
+    due_episode_gaps = (config or {}).get("_episode_gap_due", ())
     candidates = [
         item
         for item in items
@@ -926,6 +927,9 @@ def plan_items(
             if refine_change:
                 reasons.update(set(change_work) & enabled_work_reasons(media_type, feature_flags))
                 selection_causes.add("tmdb_scoped_change")
+        if rating_key in due_episode_gaps and "metadata" in enabled_work_reasons(media_type, feature_flags):
+            reasons.add("metadata")
+            selection_causes.add("episode_gap_retry_due")
         repair_outputs = (config or {}).get("_managed_repairs", {}).get(rating_key, {})
         lanes = {output.split()[0] for output in repair_outputs} & enabled_work_reasons(media_type, feature_flags)
         if lanes:

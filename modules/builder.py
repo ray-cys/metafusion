@@ -18,6 +18,7 @@ from helper.episode_identity import (
     episode_detail_gaps,
     episode_target,
     fill_episode_detail_gaps,
+    matches_episode_detail,
     reciprocal_episode_ids,
     slot_evidence,
     verified_group,
@@ -536,17 +537,22 @@ async def _download_with_missing_failover(
     failure_details: list[dict[str, Any]] = []
     tried = set()
     alternate_providers = set()
+    retry_state = config.get("_provider_retry_state")
+    cooldown = retry_state.artwork if retry_state is not None else None
     for _attempt in range(5):
         provider = _candidate_provider(candidate)
-        success, status, error = await download_poster(
-            config,
-            candidate.get("file_path"),
-            temp_path,
-            session=session,
-            provider=provider,
-            asset_type=asset_type,
-            expected_image=candidate,
-        )
+        source = candidate.get("file_path")
+        known_status = cooldown.status(provider, source) if cooldown is not None else None
+        if known_status is not None:
+            _count_artwork_cooldown(config)
+            success, status, error = False, known_status, "Source temporarily skipped after a confirmed missing response"
+        else:
+            success, status, error = await download_poster(
+                config, source, temp_path, session=session, provider=provider,
+                asset_type=asset_type, expected_image=candidate,
+            )
+            if not success and cooldown is not None:
+                cooldown.remember(provider, source, status)
         if success:
             if failure_details:
                 candidate = dict(candidate)
@@ -570,6 +576,7 @@ async def _download_with_missing_failover(
             pool = [
                 image for image in candidate.get("candidate_pool", [])
                 if (provider, image.get("file_path")) not in tried
+                and (cooldown is None or cooldown.status(provider, image.get("file_path")) is None)
                 and _artwork_language_allowed(config, image)
                 and artwork_candidate_acceptable(config, image, asset_type=asset_type)
             ]
@@ -602,6 +609,12 @@ async def _download_with_missing_failover(
     return initial_candidate, False, (
         failure_details[-1]["status"] if failure_details else None
     ), detail or "Artwork download failed"
+
+
+def _count_artwork_cooldown(config):
+    tracker = tracker_for(config)
+    if tracker:
+        tracker.increment("artwork_missing_url_cooldown_hits")
 
 
 _QUALITY_REJECTION_TTL = 24 * 3600
@@ -650,6 +663,13 @@ async def _download_and_compare(
     signature = None
     memo_key = f"{asset_type}_quality_rejection"
     tracker = tracker_for(config)
+    retry_state = config.get("_provider_retry_state")
+    if (
+        retry_state is not None and destination.exists()
+        and retry_state.artwork.status(_candidate_provider(candidate), candidate.get("file_path")) is not None
+    ):
+        _count_artwork_cooldown(config)
+        return candidate, True, None, None, (False, "ARTWORK_SOURCE_COOLDOWN", {"source_not_fetched": True})
     if protection_status == "managed" and _candidate_provider(candidate) == "tmdb" and not candidate.get("tmdb_canonical"):
         cached = load_cache().get(cache_key, {})
         entry = cached if season is None else cached.get("seasons", {}).get(str(season), {})
@@ -2482,7 +2502,7 @@ async def _build_movie(
                 stale_days = get_image_upgrade_days(config, "movie")
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "movie", "poster", best,
-                    source_verified=not (context or {}).get("cached_quality_rejection"),
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2744,7 +2764,7 @@ async def _build_movie(
                 stale_days = get_image_upgrade_days(config, "movie")
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "movie", "background", best,
-                    source_verified=not (context or {}).get("cached_quality_rejection"),
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3361,16 +3381,41 @@ async def _build_tv(
         )
         show_probes_remaining = EPISODE_DETAIL_SHOW_LIMIT
 
-        async def fill_missing_episode_fields(episode, decision, source_id, season_number, episode_number):
+        retry_state = config.get("_provider_retry_state")
+        queue = retry_state.episodes if retry_state is not None else None
+        scope = config.get("_provider_retry_scope")
+        rating = meta.get("ratingKey")
+        queue_item = (*scope, str(rating)) if scope and rating is not None else None
+
+        async def fill_missing_episode_fields(episode, decision, source_id, season_number, episode_number, slot):
             nonlocal show_probes_remaining
             gaps = episode_detail_gaps(episode, decision)
+            queue_key = None
+            if queue is not None and queue_item is not None:
+                signature = value_fingerprint((
+                    source_id, season_number, episode_number, episode.get("id"), gaps,
+                    meta.get("episode_evidence", {}).get(slot),
+                    config.get("tmdb", {}).get("language"),
+                )) if gaps else None
+                queue_key = queue.observe(queue_item, slot, signature, gaps)
             if not gaps or not show_probes_remaining or not episode_detail_budget[0]:
+                return episode
+            if queue is not None and queue_key and not queue.claim(queue_key, episode_detail_budget[0], show_probes_remaining):
                 return episode
             show_probes_remaining -= 1
             episode_detail_budget[0] -= 1
             endpoint = f"tv/{source_id}/season/{season_number}/episode/{episode_number}"
-            detail = await tmdb_api_request(config, endpoint, session=session, retries=1, timeout=3)
+            detail = await tmdb_api_request(
+                config, endpoint, session=session, retries=1, timeout=3,
+                **({"refresh_cache": True} if queue is not None and queue_key and queue.retrying(queue_key) else {}),
+            )
             filled = fill_episode_detail_gaps(episode, detail, season_number, episode_number, gaps)
+            if queue is not None and queue_key:
+                queue.finish(
+                    queue_key,
+                    recovered=all(filled.get(field) != episode.get(field) for field in gaps),
+                    confirmed=matches_episode_detail(episode, detail, season_number, episode_number),
+                )
             tracker = tracker_for(config)
             if tracker:
                 tracker.increment("tmdb_episode_gap_lookups")
@@ -3431,7 +3476,7 @@ async def _build_tv(
                         split_pairs.add(pair)
                     elif target_episode in indexed and decision != "conflict":
                         episode = await fill_missing_episode_fields(
-                            indexed[target_episode], decision, source_id, target_season, target_episode
+                            indexed[target_episode], decision, source_id, target_season, target_episode, pair
                         )
                         episodes[plex_episode] = episode_metadata(episode)
             season_metadata = {
@@ -3877,7 +3922,7 @@ async def _build_tv(
                 stale_days = get_image_upgrade_days(config, "series")
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "poster", best,
-                    source_verified=not (context or {}).get("cached_quality_rejection"),
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4139,7 +4184,7 @@ async def _build_tv(
                 stale_days = get_image_upgrade_days(config, "series")
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "background", best,
-                    source_verified=not (context or {}).get("cached_quality_rejection"),
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4412,7 +4457,7 @@ async def _build_tv(
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "season", best,
                     season_number=season_number,
-                    source_verified=not (context or {}).get("cached_quality_rejection"),
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)

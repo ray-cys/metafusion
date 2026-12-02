@@ -142,6 +142,7 @@ from helper.plex_metadata import (
 from helper.plex_paths import advise_path_mappings
 from helper.provider_credentials import fanart_project_api_key
 from helper.provider_replay import write_sanitized_replay_capture
+from helper.provider_retry import ProviderRetryState
 from helper.provider_shape import publish_shapes
 from helper.quarantine import (
     QuarantineError,
@@ -179,6 +180,7 @@ from helper.state_db import (
     StateDatabaseError,
     apply_library_rebinding,
     find_media_state,
+    load_application_record,
     load_identity_overrides,
     load_identity_reviews,
     load_item_exceptions,
@@ -194,6 +196,7 @@ from helper.state_db import (
     remove_identity_override,
     remove_item_exception,
     retry_queue_summary,
+    save_application_record,
     save_identity_override,
     save_item_exception,
     save_metadata_provenance,
@@ -1606,6 +1609,16 @@ async def metafusion_main(config, logger):
                     media_type: frozenset(str(value) for value in ids if value is not None)
                     for media_type, ids in config["_tmdb_change_summary"].get("changed_ids", {}).items()
                 }
+                retry_state = config.get("_provider_retry_state")
+                if retry_state is not None and not (targeted or explain_selection or execution.get("library_audit")):
+                    retry_state.episodes.reserve(
+                        (str(scope["server_id"]), str(scope["library_uuid"]), str(item["rating_key"]))
+                        for scope in scan_scopes
+                        for flags in (get_feature_flags(config_for_library(config, scope["library_name"])),)
+                        if flags["metadata_basic"] or flags["metadata_enhanced"]
+                        for item in section_inventory_records.get(scope["library_name"], ())
+                        if item.get("media_type") in {"show", "tv"} and item.get("rating_key") is not None
+                    )
                 for section in sections:
                     if section.title not in section_inventory_records:
                         continue
@@ -1650,6 +1663,10 @@ async def metafusion_main(config, logger):
                             if candidate["library_name"] == section.title
                         )
                         key = (scope["server_id"], scope["library_uuid"])
+                        if retry_state is not None:
+                            library_config["_provider_retry_state"] = retry_state
+                            library_config["_provider_retry_scope"] = tuple(map(str, key))
+                            library_config["_episode_gap_due"] = retry_state.episodes.ratings.get(tuple(map(str, key)), ())
                         if not (targeted or explain_selection or execution.get("library_audit") or feature_flags.get("dry_run")):
                             repairs = due_repairs((config.get("settings", {}).get("mode", "kometa").lower(), *key), path=STATE_DATABASE)
                             library_config["_managed_repairs"] = repairs
@@ -2051,6 +2068,9 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_coverage_inventory"] = {}
     config["_coverage_items"] = {}
     config["_tmdb_episode_detail_budget"] = [EPISODE_DETAIL_JOB_LIMIT]
+    config["_provider_retry_state"] = ProviderRetryState.load(
+        lambda key: load_application_record(key, path=STATE_DATABASE), logger
+    )
     config["_managed_repair_batches"] = {}
     config["_findings_scopes"] = {}
     config["_findings_inventory"] = {}
@@ -2257,6 +2277,9 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 finally:
                     performance_tracker.add_duration("metadata_provenance", time.monotonic() - provenance_started)
                 try:
+                    config["_provider_retry_state"].save(
+                        lambda key, record: save_application_record(key, record, path=STATE_DATABASE), logger
+                    )
                     tmdb_maintenance = tmdb_response_cache.maintain()
                     state_maintenance = maintain_state_database()
                     retry_summary = retry_queue_summary()

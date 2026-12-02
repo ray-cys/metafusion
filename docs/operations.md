@@ -990,7 +990,16 @@ summary or air date, MetaFusion can check the individual episode. It uses up to
 two lookups per show and 24 per job. It fills only missing values after the
 episode ID and source slot agree. Alternate episode-group matching continues
 to follow its own checks. The **TMDb episode recovery** line counts lookups
-and fields recovered.
+and fields recovered. Verified gaps get a turn across jobs through the SQLite
+retry queue. Due gaps can schedule metadata-only work for the show. A valid
+response with fields still missing backs off from six hours up to seven days.
+A temporary failure retries sooner, and a changed Plex episode or matching
+source can reopen the gap when processed.
+
+A confirmed HTTP 404 or 410 puts that artwork URL on a one-hour cooldown.
+An empty destination can try the next eligible candidate, and an existing
+image is preserved during the cooldown. Timeouts, rate limits, and server
+errors keep their regular retry behavior.
 
 For managed artwork, MetaFusion can reuse a quality rejection of the same TMDb
 image for up to 24 hours. The comparison is invalidated by changes to the

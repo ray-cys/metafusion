@@ -173,6 +173,7 @@ def log_performance_summary(logger, tracker):
             ("Compared", int(counters.get("artwork_quality_comparisons", 0))),
             ("Quality rejections", int(counters.get("artwork_quality_rejections", 0))),
             ("Repeat downloads avoided", int(counters.get("artwork_quality_rejections_reused", 0))),
+            ("Missing URL cooldown hits", int(counters.get("artwork_missing_url_cooldown_hits", 0))),
         ),
     )
     fanart_activity = sum(

@@ -354,3 +354,16 @@ def test_same_plex_timestamp_never_forces_metadata_or_artwork(cached_time):
     assert not plan()
     item.updatedAt = item.updatedAt.replace(second=50)
     assert plan()[0].selection_causes == {"plex_updated_at_changed"}
+
+
+def test_due_episode_gap_selects_metadata_without_artwork():
+    now = datetime(2026, 12, 2, 13, 0, tzinfo=timezone.utc)
+    item = SimpleNamespace(ratingKey="1", type="show", updatedAt=now)
+    cached = {"plex_updated_at": now.isoformat(), "config_fingerprint": "stable",
+              "poster_last_checked": now.isoformat(), "season_last_checked": now.isoformat()}
+    [work] = incremental.plan_items(
+        [item], {}, "stable", now=now, config={"_episode_gap_due": {"1"}},
+        feature_flags={"metadata_basic": True}, cache_by_rating_key={"1": cached},
+    )
+    assert work.reasons == {"metadata"}
+    assert work.selection_causes == {"episode_gap_retry_due"}

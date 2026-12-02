@@ -2004,3 +2004,45 @@ def test_episode_detail_repair_rejects_mismatched_slots_and_invalid_dates():
     assert fill_episode_detail_gaps(original, None, 0, 2, gaps) == original
     assert fill_episode_detail_gaps(original, details, 1, 2, gaps) == original
     assert fill_episode_detail_gaps(original, details, 0, 2, gaps) == {**original, "overview": "Verified"}
+
+
+def test_episode_gap_retry_uses_fresh_source_after_backoff_and_releases_match(monkeypatch, tmp_path):
+    from helper.provider_retry import ProviderRetryState
+
+    calls = []
+    async def request(_config, endpoint, **options):
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        if endpoint == "tv/200/season/1":
+            return {"episodes": [{"id": 401, "episode_number": 1, "name": "Episode", "overview": "",
+                                  "air_date": "2021-02-01"}]}
+        calls.append(options.get("refresh_cache"))
+        return {"id": 401, "season_number": 1, "episode_number": 1,
+                "overview": "Recovered" if len(calls) == 2 else ""}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    config = build_config(tmp_path)
+    config["_provider_retry_scope"] = ("server", "library")
+    meta = {**tv_meta(), "seasons_episodes": {1: [1]},
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    flags = feature_flags(poster=False, background=False, season=False, dry_run=True)
+
+    async def build_at(saved, now):
+        retry = config["_provider_retry_state"] = ProviderRetryState(saved, now=now)
+        retry.episodes.reserve([("server", "library", "s1")])
+        config["_tmdb_episode_detail_budget"] = [24]
+        document = {"metadata": {}}
+        await builder.build_tv(config, document, meta=meta, session=object(), feature_flags=flags)
+        return {"episodes": retry.episodes.snapshot()}, document
+
+    async def run():
+        saved, _ = await build_at({}, 1000)
+        assert calls == [None] and saved["episodes"]
+        later, _ = await build_at(saved, 1100)
+        assert calls == [None] and later == saved
+        final, document = await build_at(later, 22_601)
+        assert calls == [None, True] and not final["episodes"]
+        episode = document["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][1]
+        assert episode["summary"] == "Recovered"
+
+    asyncio.run(run())
