@@ -331,3 +331,14 @@ The TMDb ordinary cache hit rate counts ordinary hits and misses. Refresh
 lookups avoided counts detail requests served from a previous refresh in this
 run or a prior run. The prior-run count is a subset. A cached response can still
 require a separate section repair, which is tracked independently.
+
+On eligible incremental runs, MetaFusion plans from lightweight Plex discovery
+records and fetches full objects in batches for the selected titles. It uses
+the complete inventory path for full scans, targeted diagnostics, broad
+selections, or incomplete planning data. If the selected fetch disagrees with
+discovery, MetaFusion checks a complete Plex inventory and plans again.
+Cleanup requires a complete validated processing inventory.
+
+A decline in show coverage during a Kometa update can reflect an added episode
+with incomplete source data. The log distinguishes this from the loss of
+previously populated fields in the generated YAML.

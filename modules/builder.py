@@ -29,7 +29,7 @@ from helper.incremental import premiere_due_seasons, same_source_verification_du
 from helper.io import atomic_replace_file, sha256_file
 from helper.kometa_reconciliation import record_generated_definition
 from helper.logging import format_fields, log_asset_status, log_builder_event
-from helper.metadata_provenance import kometa_provenance_records
+from helper.metadata_provenance import kometa_coverage_delta, kometa_provenance_records
 from helper.plex import get_plex_country
 from helper.provider_mappings import (
     resolve_episode_overrides,
@@ -3447,6 +3447,11 @@ async def _build_tv(
                 merged=merged_entry,
             )
         changes = recursive_season_diff(existing_metadata, merged_entry)
+        if existing_metadata and mode_check(config, "kometa"):
+            result["kometa_coverage_delta"] = (
+                kometa_coverage_delta(existing_metadata, merged_entry)
+                if changes else {"new_episodes": 0, "lost_fields": 0}
+            )
         if changes:
             consolidated_metadata["metadata"][full_title] = merged_entry
             metadata_changed = True

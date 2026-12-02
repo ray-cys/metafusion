@@ -575,3 +575,23 @@ def test_shared_field_formatter_uses_human_readable_labels():
         ("CPU cores", 28),
         ("Dry run", False),
     ) == "RAM used: 12.39 GB | CPU cores: 28 | Dry run: Disabled"
+
+
+def test_new_episode_coverage_drop_logs_as_update_and_true_loss_warns(caplog):
+    from helper.logging import log_item_outcomes
+
+    flags = {"metadata_basic": True, "mode": "kometa"}
+    stats = {"metadata_action": "upgraded", "percent": 95, "metadata_previous_percent": 96,
+             "metadata_coverage_transition": "new_episodes",
+             "kometa_coverage_delta": {"new_episodes": 1, "lost_fields": 0}}
+    with caplog.at_level("INFO"):
+        log_item_outcomes("TV Shows", "Example", stats, flags)
+        assert "New episodes added with incomplete coverage (1)" in caplog.text
+        assert caplog.records[-1].levelname == "INFO"
+        stats.update(metadata_coverage_transition="lower_source_coverage")
+        log_item_outcomes("TV Shows", "Example", stats, flags)
+        assert "Lower source coverage, existing output retained" in caplog.text
+        stats.update(metadata_coverage_transition="regressed", kometa_coverage_delta={"lost_fields": 1})
+        log_item_outcomes("TV Shows", "Example", stats, flags)
+        assert "Previously populated fields removed: 1" in caplog.text
+        assert caplog.records[-1].levelname == "WARNING"

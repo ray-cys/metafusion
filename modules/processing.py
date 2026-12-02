@@ -5,6 +5,7 @@ import math
 import stat
 import time
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import yaml
@@ -121,12 +122,20 @@ def annotate_metadata_coverage(
     previous = _metadata_coverage_value(
         cached_entry.get("metadata_coverage_percent")
     )
-    if previous is None:
+    output_delta = stats.get("kometa_coverage_delta")
+    if output_delta and output_delta["lost_fields"]:
+        transition = "regressed"
+    elif previous is None:
         transition = "first_incomplete" if current < 100.0 else "baseline"
     elif current > previous:
         transition = "improved"
     elif current < previous:
-        transition = "regressed"
+        if output_delta is None:
+            transition = "regressed"
+        elif output_delta["new_episodes"]:
+            transition = "new_episodes"
+        else:
+            transition = "lower_source_coverage"
     else:
         transition = "unchanged"
     stats["metadata_previous_percent"] = previous
@@ -776,7 +785,7 @@ async def process_library(
     full_scan=True, rating_keys=None, incremental_fingerprint=None,
     all_items=None, global_identity_counts=None, global_edition_counts=None,
     explain_selection=False, change_rating_keys=None, collect_item_results=True, unchanged_documents=None,
-    library_available=None,
+    library_available=None, hydrate_planned_items=None,
 ):
     global plex_metadata_dict
 
@@ -862,21 +871,33 @@ async def process_library(
             incremental_cache, scope_items, server_id=server_id, library_uuid=library_uuid
         ) if scope_items else {}
         schedule_now = utc_now()
-        planned_items = plan_items(
-            all_items,
-            incremental_cache,
-            incremental_fingerprint,
-            full_scan=full_scan,
-            rating_keys=rating_keys,
-            config=config,
-            feature_flags=feature_flags,
-            server_id=server_id,
-            library_uuid=library_uuid,
-            retry_rating_keys=due_retries,
-            change_rating_keys=change_rating_keys,
-            now=schedule_now,
-            cache_by_rating_key=snapshot,
-        )
+        def build_plan(inventory):
+            return plan_items(
+                inventory,
+                incremental_cache,
+                incremental_fingerprint,
+                full_scan=full_scan,
+                rating_keys=rating_keys,
+                config=config,
+                feature_flags=feature_flags,
+                server_id=server_id,
+                library_uuid=library_uuid,
+                retry_rating_keys=due_retries,
+                change_rating_keys=change_rating_keys,
+                now=schedule_now,
+                cache_by_rating_key=snapshot,
+            )
+        planned_items = build_plan(all_items)
+        if hydrate_planned_items is not None:
+            hydrated, fallback = await hydrate_planned_items([planned.item for planned in planned_items])
+            if fallback is not None:
+                all_items = fallback
+                planned_items = build_plan(all_items)
+            else:
+                planned_items = [
+                    replace(planned, item=item)
+                    for planned, item in zip(planned_items, hydrated, strict=True)
+                ]
         metadata_schedule = metadata_schedule_summary(
             all_items,
             incremental_cache,

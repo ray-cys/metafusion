@@ -692,16 +692,22 @@ def test_plex_artwork_verification_connector_boundary(monkeypatch):
     assert result == {"verified": 1}
 
 
+@pytest.mark.parametrize("sparse", [False, True])
 def test_metafusion_change_feed_canary_and_performance_success(
-    monkeypatch, tmp_path, caplog
+    monkeypatch, tmp_path, caplog, sparse
 ):
-    section = _Section(items=[_item()])
+    section = _Section(items=[_item(), _item("11")] if sparse else [_item()])
+    if sparse:
+        for item in section._items:
+            item.updatedAt = "marker"
+        section._server = SimpleNamespace(fetchItems=lambda keys, **_: [i for i in section._items if int(i.ratingKey) in keys])
+    records = [metafusion.plex_inventory_record(item) for item in section._items] if sparse else [_record()]
     _patch_runtime(
         monkeypatch,
         [section],
         ["Movies"],
         [{"title": "Movies", "type": "movie"}],
-        inventory={"Movies": [_record()]},
+        inventory={"Movies": records},
     )
     monkeypatch.setattr(
         metafusion,
@@ -756,6 +762,9 @@ def test_metafusion_change_feed_canary_and_performance_success(
     )
 
     async def process(**kwargs):
+        if sparse:
+            hydrated, fallback = await kwargs["hydrate_planned_items"](kwargs["all_items"][:1])
+            assert hydrated == section._items[:1] and fallback is None
         assert kwargs["config"]["_tmdb_refresh_ids"] == {"movie": frozenset({"100"}), "tv": frozenset()}
         kwargs["metadata_summaries"]["Movies"] = {
             "total_items": 1,
@@ -829,3 +838,63 @@ def test_large_inventory_loss_processes_visible_but_excludes_cleanup(monkeypatch
     assert processed == ["10"]
     assert config["_held_inventory_scopes"] == {"server|uuid-Movies"}
     assert "Deferred" in config["_cleanup_scopes"]["movie"]
+
+
+def test_hydrate_only_selected_and_fall_back_to_full_inventory(monkeypatch, caplog):
+    from helper.plex import plex_inventory_record, plex_planning_item
+
+    originals = [SimpleNamespace(ratingKey=str(n), title=f"Title {n}", type="movie", updatedAt="marker")
+                 for n in range(1, 5)]
+    records = {item.ratingKey: plex_inventory_record(item) for item in originals}
+    section = SimpleNamespace(title="Movies")
+    hydrated = []
+    full_reads = []
+
+    async def fetch_selected(_section, keys, _runtime):
+        hydrated.append(keys)
+        return [originals[int(key) - 1] for key in keys]
+
+    async def fetch_full(*_args, **_kwargs):
+        full_reads.append(True)
+        return originals
+
+    monkeypatch.setattr(metafusion, "load_selected_plex_items", fetch_selected)
+    monkeypatch.setattr(metafusion, "timed_plex_inventory", fetch_full)
+    monkeypatch.setattr(metafusion, "tracker_for", lambda _config: None)
+    planned = [plex_planning_item(records["2"])]
+    assert asyncio.run(metafusion.hydrate_incremental_inventory({}, section, {}, records, planned)) == ([originals[1]], None)
+    assert hydrated == [["2"]] and not full_reads
+    originals[1].updatedAt = "changed"
+    assert asyncio.run(metafusion.hydrate_incremental_inventory({}, section, {}, records, planned)) == ([], originals)
+    assert full_reads == [True]
+    assert asyncio.run(metafusion.hydrate_incremental_inventory({}, section, {}, records, originals)) == ([], originals)
+    assert len(hydrated) == 2 and len(full_reads) == 2
+
+    async def fail_fetch(*_args):
+        raise RuntimeError("short response")
+
+    monkeypatch.setattr(metafusion, "load_selected_plex_items", fail_fetch)
+    with caplog.at_level(logging.DEBUG):
+        assert asyncio.run(metafusion.hydrate_incremental_inventory({}, section, {}, records, planned)) == ([], originals)
+    assert "needs a full retry" in caplog.text
+
+
+def test_scheduled_inventory_failure_records_adaptive_observation(monkeypatch, tmp_path):
+    section = _Section(items=[_item()])
+    _patch_runtime(monkeypatch, [section], ["Movies"], [{"title": "Movies", "type": "movie"}])
+    cfg = _config(tmp_path)
+    cfg["_scheduled_slot"] = "03:35"
+
+    async def fail(*_args, **_kwargs):
+        raise RuntimeError("Plex discovery unavailable")
+
+    observations = []
+    def observe(scope, records):
+        assert not records
+        return SimpleNamespace(missing=[], finish=lambda **kwargs: observations.append(kwargs["success"]))
+
+    monkeypatch.setattr(metafusion, "load_plex_library_inventory", fail)
+    monkeypatch.setattr(metafusion, "LibraryObservation", observe)
+    with pytest.raises(RuntimeError, match="Plex discovery unavailable"):
+        asyncio.run(metafusion.metafusion_main(cfg, logging.getLogger("discovery-failure")))
+    assert observations == [False]

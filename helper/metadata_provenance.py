@@ -64,6 +64,17 @@ def _child_and_field(field_path):
     return "item", field_path
 
 
+def kometa_coverage_delta(existing, merged):
+    """Compare populated output fields and episode keys on both sides of a merge."""
+    before = {path for path, value in _flatten_fields(existing) if value not in (None, "", [])}
+    after = {path for path, value in _flatten_fields(merged) if value not in (None, "", [])}
+    def episodes(paths):
+        children = {_child_and_field(path)[0] for path in paths}
+        return {child for child in children if child.startswith("episode:")}
+    before_episodes, after_episodes = episodes(before), episodes(after)
+    return {"new_episodes": len(after_episodes - before_episodes), "lost_fields": len(before - after)}
+
+
 def _kometa_effective_value(field_path, value):
     field = field_path.rsplit(".", 1)[-1].removesuffix(".sync")
     if field not in _KOMETA_UNORDERED_FIELDS or not isinstance(value, list):

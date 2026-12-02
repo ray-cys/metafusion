@@ -994,7 +994,7 @@ def log_item_outcomes(
         coverage_transition = stats.get("metadata_coverage_transition")
         previous_coverage = stats.get("metadata_previous_percent")
         if (
-            coverage_transition in {"improved", "regressed"}
+            coverage_transition in {"improved", "regressed", "new_episodes", "lower_source_coverage"}
             and previous_coverage is not None
             and coverage_value is not None
         ):
@@ -1012,6 +1012,14 @@ def log_item_outcomes(
             if coverage_transition == "regressed":
                 metadata_level = "warning"
                 details.append("Status: Field coverage regressed")
+                lost_fields = (stats.get("kometa_coverage_delta") or {}).get("lost_fields", 0)
+                if lost_fields:
+                    details.append(f"Previously populated fields removed: {lost_fields}")
+            elif coverage_transition == "new_episodes":
+                count = stats["kometa_coverage_delta"]["new_episodes"]
+                details.append(f"Status: New episodes added with incomplete coverage ({count})")
+            elif coverage_transition == "lower_source_coverage":
+                details.append("Status: Lower source coverage, existing output retained")
             elif metadata_action == "skipped" and coverage_transition in {
                 "improved",
                 "first_incomplete",

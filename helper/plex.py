@@ -4,6 +4,7 @@ import os
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import requests
 from plexapi.exceptions import PlexApiException
@@ -617,6 +618,8 @@ def plex_inventory_record(item):
         media_type = "movie"
     movie_dirs = {str(Path(part.file).parent) for media in getattr(item, "media", []) or []
                   for part in getattr(media, "parts", []) or [] if getattr(part, "file", None)} if media_type == "movie" else set()
+    attributes = vars(item)
+    updated_at = attributes.get("updatedAt")
     return {
         **({"movie_dir": next(iter(movie_dirs))} if len(movie_dirs) == 1 else {}),
         "rating_key": (
@@ -624,6 +627,13 @@ def plex_inventory_record(item):
             if getattr(item, "ratingKey", None) is None
             else str(item.ratingKey)
         ),
+        "planning": {
+            "updatedAt": str(updated_at) if updated_at is not None else None,
+            "childCount": attributes.get("childCount"),
+            "seasonCount": attributes.get("seasonCount"),
+            "leafCount": attributes.get("leafCount"),
+            "showOrdering": show_ordering(item),
+        },
         "title": getattr(item, "title", None),
         "year": getattr(item, "year", None),
         "media_type": media_type,
@@ -633,6 +643,33 @@ def plex_inventory_record(item):
         "tvdb_id": ids.get("tvdb"),
         "imdb_id": ids.get("imdb"),
     }
+
+
+def plex_planning_item(record):
+    """Expose only the fields needed to plan work from a discovery record."""
+    return SimpleNamespace(
+        ratingKey=record["rating_key"], title=record["title"], year=record["year"],
+        type="show" if record["media_type"] == "tv" else record["media_type"],
+        editionTitle=record["edition"],
+        guids=tuple(f"{name}://{record[name + '_id']}" for name in ("tmdb", "imdb", "tvdb") if record[name + "_id"]),
+        **record["planning"],
+    )
+
+
+async def load_selected_plex_items(section, wanted, runtime):
+    """Read full Plex objects in bounded batches, in the requested key order."""
+    result = []
+    for offset in range(0, len(wanted), 100):
+        batch = [int(key) for key in wanted[offset:offset + 100]]
+        result.extend(await plex_operation(
+            lambda batch=batch: section._server.fetchItems(batch, params={"includeGuids": 1, "includePreferences": 1}),
+            runtime,
+            description=f"Load selected titles for {section.title}",
+        ))
+    by_key = {str(item.ratingKey): item for item in result}
+    if len(result) != len(wanted) or set(by_key) != set(wanted):
+        raise RuntimeError(f"Plex selected inventory for {section.title} changed during loading")
+    return [by_key[key] for key in wanted]
 
 
 async def load_plex_library_inventory(section, runtime=None, *, records_only=False):

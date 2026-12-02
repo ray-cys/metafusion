@@ -180,8 +180,8 @@ def test_yaml_opening_read_and_concurrent_edit(monkeypatch, tmp_path):
     assert path.read_text() == edited
 
 
-@pytest.mark.parametrize("collect_results,fail_second", [(True, False), (False, False), (False, True)])
-def test_nested_edit_is_isolated_and_committed_even_without_replacement(monkeypatch, tmp_path, collect_results, fail_second):
+@pytest.mark.parametrize("collect_results,fail_second,fallback", [(True, False, False), (False, False, True), (False, True, False)])
+def test_nested_edit_is_isolated_and_committed_even_without_replacement(monkeypatch, tmp_path, collect_results, fail_second, fallback):
     import yaml
     from test_processing import FakeSection, config, feature_flags, metadata_for
 
@@ -221,7 +221,12 @@ def test_nested_edit_is_isolated_and_committed_even_without_replacement(monkeypa
             return self.ratingKey
     section._items = [Item(1), Item(2)]
     cfg["_run_selection"] = {}
-    run = processing.process_library(section, cfg, feature_flags=flags, collect_item_results=collect_results)
+    async def hydrate(items):
+        assert [item.ratingKey for item in items] == ["1", "2"]
+        return ([], section._items) if fallback else (section._items, None)
+
+    run = processing.process_library(section, cfg, feature_flags=flags, collect_item_results=collect_results,
+                                     hydrate_planned_items=hydrate)
     if fail_second:
         with pytest.raises(processing.LibraryProcessingError, match="items failed"):
             asyncio.run(run)

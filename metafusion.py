@@ -122,6 +122,9 @@ from helper.plex import (
     connect_plex_server,
     get_plex_metadata,
     load_plex_library_inventory,
+    load_selected_plex_items,
+    plex_inventory_record,
+    plex_planning_item,
     read_library_order,
 )
 from helper.plex_artwork_verification import (
@@ -977,6 +980,29 @@ async def timed_plex_inventory(config, section, runtime_config, *, records_only=
             tracker.add_duration(name, time.monotonic() - started)
 
 
+async def hydrate_incremental_inventory(config, section, runtime, records, planned):
+    """Verify selected objects against discovery, or validate a fresh complete pass."""
+    keys = [str(item.ratingKey) for item in planned]
+    if len(keys) * 2 <= len(records):
+        started = time.monotonic()
+        try:
+            hydrated = await load_selected_plex_items(section, keys, runtime)
+            if all(plex_inventory_record(item) == records[key] for item, key in zip(hydrated, keys, strict=True)):
+                logging.getLogger(__name__).info("[Inventory] %s | Full Plex objects fetched: %d of %d",
+                                                 section.title, len(hydrated), len(records))
+                return hydrated, None
+        except Exception as error:
+            logging.getLogger(__name__).debug("Selected Plex inventory read needs a full retry for %s (%s)",
+                                             section.title, type(error).__name__)
+        finally:
+            tracker = tracker_for(config)
+            if tracker:
+                tracker.add_duration("plex_processing_inventory", time.monotonic() - started)
+    inventory = await timed_plex_inventory(config, section, runtime)
+    validate_inventory_snapshot(section.title, inventory, list(records.values()))
+    return [], inventory
+
+
 def validate_inventory_snapshot(library_name, inventory, discovery_records):
     """Reject same-size inventory replacement between discovery and processing."""
     if len(inventory) != len(discovery_records):
@@ -1165,6 +1191,7 @@ async def metafusion_main(config, logger):
             config["_job_library_results"] = library_results
             library_filesize = {}
             successful_sections = []
+            incremental_discovery_scopes = set()
             failures = []
             sections, formula1_sections = partition_formula1_sections(
                 sections,
@@ -1578,20 +1605,6 @@ async def metafusion_main(config, logger):
                     if section.title not in section_inventory_records:
                         continue
                     try:
-                        inventory = await timed_plex_inventory(
-                            config,
-                            section,
-                            runtime_config,
-                        )
-                        validate_inventory_snapshot(
-                            section.title,
-                            inventory,
-                            section_inventory_records.get(section.title, []),
-                        )
-                        selected_inventory, _matched = target_items_by_tmdb(
-                            inventory,
-                            execution.get("tmdb_ids"),
-                        )
                         library_config = config_for_library(config, section.title)
                         library_config["_provider_shapes"] = config.setdefault("_provider_shapes", {})
                         library_config["_kometa_reconciliation_library"] = section.title
@@ -1625,11 +1638,6 @@ async def metafusion_main(config, logger):
                         library_config["_adoption_audit_records"] = config.setdefault(
                             "_adoption_audit_records", []
                         )
-                        if execution.get("library_audit") and normalize_library_type(section.type) == "tv":
-                            audit_record = next(r for r in config["_library_audit_records"] if r["library"] == section.title)
-                            audit_record["episode_order"] = await audit_episode_order(
-                                section, selected_inventory, section_inventory_records[section.title], library_config, session
-                            )
                         scope = next(
                             candidate
                             for candidate in scan_scopes
@@ -1667,6 +1675,33 @@ async def metafusion_main(config, logger):
                             context = movie_rebind_context(library_config, scope, section_inventory_records)
                             asset_destination_registry.reconcile_departed_movies(context, cache_store)
                             config.setdefault("_verified_movie_destinations", {})[(scope["server_id"], scope["library_uuid"])] = context["destinations"]
+                        discovery = section_inventory_records[section.title]
+                        hydrate = None
+                        if (not section_full_scan and not targeted and not explain_selection
+                                and not execution.get("plan") and not execution.get("library_audit")
+                                and not feature_flags.get("dry_run") and callable(getattr(getattr(section, "_server", None), "fetchItems", None))
+                                and all(record.get("planning") and str(record.get("rating_key", "")).isdigit()
+                                        and record["planning"]["updatedAt"] is not None
+                                        and (record["media_type"] != "tv" or all(record["planning"][field] is not None
+                                                                               for field in ("childCount", "leafCount")))
+                                        for record in discovery)):
+                            by_key = {record["rating_key"]: record for record in discovery}
+                            inventory = [plex_planning_item(record) for record in discovery]
+
+                            async def hydrate(planned, section=section, by_key=by_key):
+                                items, fallback = await hydrate_incremental_inventory(config, section, runtime_config, by_key, planned)
+                                if fallback is None:
+                                    incremental_discovery_scopes.add(reconciliation_scopes[section.title])
+                                return items, fallback
+                        else:
+                            inventory = await timed_plex_inventory(config, section, runtime_config)
+                            validate_inventory_snapshot(section.title, inventory, discovery)
+                        selected_inventory, _matched = target_items_by_tmdb(inventory, execution.get("tmdb_ids"))
+                        if execution.get("library_audit") and normalize_library_type(section.type) == "tv":
+                            audit_record = next(r for r in config["_library_audit_records"] if r["library"] == section.title)
+                            audit_record["episode_order"] = await audit_episode_order(
+                                section, selected_inventory, section_inventory_records[section.title], library_config, session
+                            )
                         library_flags = dict(get_feature_flags(library_config))
                         if not section_full_scan:
                             library_flags["cleanup"] = False
@@ -1695,6 +1730,7 @@ async def metafusion_main(config, logger):
                                 incremental_fingerprint=config_fingerprint(library_config),
                                 all_items=selected_inventory,
                                 library_available=len(inventory),
+                                hydrate_planned_items=hydrate,
                                 global_identity_counts=identity_counts,
                                 global_edition_counts=edition_counts,
                                 explain_selection=explain_selection,
@@ -1788,7 +1824,7 @@ async def metafusion_main(config, logger):
                     for s in scan_scopes if s["library_name"] in config.get("_successful_full_scan_libraries", [])
                     and s["library_name"] not in held and reports.get(s["library_name"], {}).get("status") in {"trusted", "accepted"}
                 }
-            config["_held_inventory_scopes"] = {reconciliation_scopes[name] for name in held}
+            config["_held_inventory_scopes"] = {reconciliation_scopes[name] for name in held} | incremental_discovery_scopes
             for record in config.get("_library_audit_records", []):
                 record["inventory_guard"] = reports.get(record["library"], {})
             verified = scanned_names - held

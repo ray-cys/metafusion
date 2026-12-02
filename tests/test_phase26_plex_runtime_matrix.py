@@ -225,3 +225,9 @@ def test_get_metadata_handles_ambiguous_movie_and_show_paths_and_explicit_season
     assert metadata["show_path"] is None
     assert metadata["season_path_errors"][1]
     assert metadata["plex_artwork"]["seasons"][1] == "/season-thumb"
+
+
+def test_selected_plex_fetch_rejects_missing_objects():
+    section = SimpleNamespace(title="Movies", _server=SimpleNamespace(fetchItems=lambda *_a, **_k: []))
+    with pytest.raises(RuntimeError, match="changed during loading"):
+        asyncio.run(plex.load_selected_plex_items(section, ["1"], {}))

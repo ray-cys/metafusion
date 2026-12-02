@@ -751,3 +751,24 @@ def test_learned_identity_reuses_only_changed_high_confidence_binding(monkeypatc
     assert processing.apply_learned_tmdb_identity(None) is False
     monkeypatch.setattr(processing, "plex_identity_fingerprint", lambda _meta: "")
     assert processing.apply_learned_tmdb_identity({"ratingKey": "1"}) is False
+
+
+def test_kometa_coverage_dip_on_new_episode_is_not_metadata_loss():
+    from helper.metadata_provenance import kometa_coverage_delta
+
+    previous = {"seasons": {3: {"episodes": {6: {"title": "Before", "summary": "Kept"}}}}}
+    expanded = {"seasons": {"3": {"episodes": {"6": {"summary": "Kept", "title": "Before"},
+                                               "7": {"title": "New"}}}}}
+    stats = {"percent": 95, "metadata_action": "upgraded",
+             "kometa_coverage_delta": kometa_coverage_delta(previous, expanded)}
+    assert stats["kometa_coverage_delta"] == {"new_episodes": 1, "lost_fields": 0}
+    processing.annotate_metadata_coverage(stats, {"metadata_coverage_percent": 96})
+    assert stats["metadata_coverage_transition"] == "new_episodes"
+    assert kometa_coverage_delta(previous, previous)["lost_fields"] == 0
+    expanded["seasons"]["3"]["episodes"]["6"]["summary"] = ""
+    stats["kometa_coverage_delta"] = kometa_coverage_delta(previous, expanded)
+    processing.annotate_metadata_coverage(stats, {"metadata_coverage_percent": 96})
+    assert stats["metadata_coverage_transition"] == "regressed"
+    stats["kometa_coverage_delta"] = {"lost_fields": 0, "new_episodes": 0}
+    processing.annotate_metadata_coverage(stats, {"metadata_coverage_percent": 96})
+    assert stats["metadata_coverage_transition"] == "lower_source_coverage"
