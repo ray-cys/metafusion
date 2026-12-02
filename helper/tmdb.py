@@ -33,9 +33,7 @@ def _change_refresh_requested(config, endpoint_or_url):
     if len(parts) < 2 or parts[0] not in {"movie", "tv"}:
         return False
     configured = config.get("_tmdb_refresh_ids", {})
-    return str(parts[1]) in {
-        str(value) for value in configured.get(parts[0], []) if value is not None
-    }
+    return parts[1] in configured.get(parts[0], ())
 
 
 def get_tmdb_limiter():
@@ -217,6 +215,8 @@ async def tmdb_api_request(
             performance.increment("tmdb_cache_hits")
             if reuse or recent_refresh:
                 performance.increment("tmdb_refresh_reused")
+                if not reuse:
+                    performance.increment("tmdb_refresh_reused_across_runs")
         if (
             isinstance(cached_response, dict)
             and cached_response.get(_NEGATIVE_STATUS_KEY) == 404

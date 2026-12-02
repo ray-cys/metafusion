@@ -813,19 +813,6 @@ def metadata_schedule_summary(
     return summary
 
 
-def image_upgrade_due(cached, media_type, config, feature_flags=None, now=None):
-    """Return whether enabled artwork makes an unchanged item eligible."""
-    return bool(
-        image_upgrade_reasons(
-            cached,
-            media_type,
-            config,
-            feature_flags=feature_flags,
-            now=now,
-        )
-    )
-
-
 def enabled_work_reasons(media_type, feature_flags=None):
     flags = feature_flags or {}
     normalized_type = str(media_type or "").lower()
@@ -963,36 +950,3 @@ def plan_items(
                 )
             )
     return planned
-
-
-def select_items(
-    items,
-    cache,
-    fingerprint,
-    full_scan=False,
-    rating_keys=None,
-    config=None,
-    feature_flags=None,
-    now=None,
-    server_id=None,
-    library_uuid=None,
-    retry_rating_keys=None,
-    change_rating_keys=None,
-):
-    return [
-        planned.item
-        for planned in plan_items(
-            items,
-            cache,
-            fingerprint,
-            full_scan=full_scan,
-            rating_keys=rating_keys,
-            config=config,
-            feature_flags=feature_flags,
-            now=now,
-            server_id=server_id,
-            library_uuid=library_uuid,
-            retry_rating_keys=retry_rating_keys,
-            change_rating_keys=change_rating_keys,
-        )
-    ]

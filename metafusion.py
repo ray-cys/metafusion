@@ -965,6 +965,18 @@ def target_items_by_tmdb(items, tmdb_ids):
     return selected, found
 
 
+async def timed_plex_inventory(config, section, runtime_config, *, records_only=False):
+    """Measure the actual inventory fetch for one pass."""
+    started = time.monotonic()
+    try:
+        return await load_plex_library_inventory(section, runtime_config, records_only=records_only)
+    finally:
+        tracker = tracker_for(config)
+        if tracker:
+            name = "plex_discovery_inventory" if records_only else "plex_processing_inventory"
+            tracker.add_duration(name, time.monotonic() - started)
+
+
 def validate_inventory_snapshot(library_name, inventory, discovery_records):
     """Reject same-size inventory replacement between discovery and processing."""
     if len(inventory) != len(discovery_records):
@@ -1120,7 +1132,6 @@ async def metafusion_main(config, logger):
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             execution = config.get("_execution", {})
             maintenance_action = execution.get("plex_metadata_maintenance")
-            inventory_started = time.monotonic()
             if maintenance_action:
                 plex = await preflight_connectors(config, session, require_tmdb=False)
             else:
@@ -1335,7 +1346,8 @@ async def metafusion_main(config, logger):
                 found_tmdb_ids = set()
                 for section in sections:
                     try:
-                        inventory = await load_plex_library_inventory(
+                        inventory = await timed_plex_inventory(
+                            config,
                             section,
                             runtime_config,
                             records_only=True,
@@ -1460,9 +1472,6 @@ async def metafusion_main(config, logger):
                     ]
                 performance = tracker_for(config)
                 if performance:
-                    performance.add_duration(
-                        "plex_inventory", time.monotonic() - inventory_started - change_feed_elapsed
-                    )
                     performance.add_duration("tmdb_change_feed", change_feed_elapsed)
 
                 if maintenance_action:
@@ -1485,7 +1494,8 @@ async def metafusion_main(config, logger):
                         library_config["_kometa_reconciliation_library"] = section.title
                         library_config["_kometa_reconciliation_scope"] = reconciliation_scopes.get(section.title)
                         library_config["_kometa_generated_definitions"] = config.setdefault("_kometa_generated_definitions", {})
-                        inventory = await load_plex_library_inventory(
+                        inventory = await timed_plex_inventory(
+                            config,
                             section,
                             runtime_config,
                         )
@@ -1560,11 +1570,16 @@ async def metafusion_main(config, logger):
                     asset_destination_registry = AssetDestinationRegistry(
                         cache_store.asset_destination_records()
                     )
+                changed_tmdb_ids = {
+                    media_type: frozenset(str(value) for value in ids if value is not None)
+                    for media_type, ids in config["_tmdb_change_summary"].get("changed_ids", {}).items()
+                }
                 for section in sections:
                     if section.title not in section_inventory_records:
                         continue
                     try:
-                        inventory = await load_plex_library_inventory(
+                        inventory = await timed_plex_inventory(
+                            config,
                             section,
                             runtime_config,
                         )
@@ -1590,9 +1605,7 @@ async def metafusion_main(config, logger):
                         library_config["_coverage_items"] = config.setdefault("_coverage_items", {})
                         library_config["_tmdb_gap_work"] = config.get("_tmdb_change_summary", {}).get("gap_work", {}).get(section.title, {})
                         library_config["_tmdb_refresh_window"] = tmdb_change_plan.get("refresh_window") if tmdb_change_plan.get("status") == "ready" else None
-                        library_config["_tmdb_refresh_ids"] = config.get(
-                            "_tmdb_change_summary", {}
-                        ).get("changed_ids", {})
+                        library_config["_tmdb_refresh_ids"] = changed_tmdb_ids
                         library_config["_asset_destination_registry"] = (
                             asset_destination_registry
                         )

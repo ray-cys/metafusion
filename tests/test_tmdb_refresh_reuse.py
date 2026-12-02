@@ -10,7 +10,7 @@ def test_changed_queries_refresh_once_across_editions_and_reset_next_run(monkeyp
     monkeypatch.setattr(tmdb, "tmdb_response_cache", cache)
     monkeypatch.setattr(cache, "configure", lambda *a, **kw: None, raising=False)
     config = _tmdb_config()
-    config.update(_tmdb_refresh_ids={"movie": ["9"]}, _provider_shapes={})
+    config.update(_tmdb_refresh_ids={"movie": frozenset({"9"})}, _provider_shapes={})
     tmdb.begin_tmdb_cache(config)
     good = {"id": 9, "title": "Edition", "overview": "", "genres": []}
 
@@ -69,7 +69,7 @@ def test_change_refresh_reuses_recent_success_only_until_expiry_or_newer_evidenc
     monkeypatch.setattr(tmdb.time, "time", lambda: now)
     path = tmp_path / "meta_db"
     config = _tmdb_config()
-    config["_tmdb_refresh_ids"] = {"movie": ["9"]}
+    config["_tmdb_refresh_ids"] = {"movie": frozenset({"9"})}
     good = {"id": 9, "title": "Updated"}
     base = {"checkpoint_candidate": stamp.isoformat(), "status": "baseline_full_scan"}
     tmdb_changes.commit_tmdb_change_checkpoint(base, {}, path=path)
@@ -87,6 +87,7 @@ def test_change_refresh_reuses_recent_success_only_until_expiry_or_newer_evidenc
     window = next_plan["refresh_window"]
     assert asyncio.run(refresh(window, None)) == (good, 0)
     assert not window["refreshed"]
+    assert config["_performance_tracker"].snapshot()["counters"]["tmdb_refresh_reused_across_runs"] == 1
     assert asyncio.run(refresh(window, good, refresh_cache=True)) == (good, 1)
     window["evidence"]["movie/9"] = now - 1
     assert asyncio.run(refresh(window, good)) == (good, 1)

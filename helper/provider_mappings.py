@@ -134,15 +134,6 @@ def resolve_split_series_mapping(
     return None
 
 
-def split_series_season_sources(
-    config=None, *, tmdb_id=None, tvdb_id=None, imdb_id=None
-):
-    mapping = resolve_split_series_mapping(
-        config or {}, tmdb_id=tmdb_id, tvdb_id=tvdb_id, imdb_id=imdb_id
-    )
-    return copy.deepcopy(mapping.get("seasons", {})) if mapping else {}
-
-
 def _episode_pair(value):
     if isinstance(value, str):
         match = EPISODE_KEY.match(value.strip())

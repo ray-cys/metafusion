@@ -9,7 +9,6 @@ from modules import utils as utils_module
 from modules.utils import (
     asset_temp_path,
     download_poster,
-    format_runtime,
     get_asset_path,
     get_best_background,
     get_best_poster,
@@ -72,7 +71,6 @@ def test_poster_and_season_selection_respect_language_and_thresholds():
     assert get_best_season(image_config(), images, preferred_language="de")["file_path"] == "/fr.jpg"
 
 
-def test_metadata_helpers_detect_nested_changes_and_format_runtime():
     old = {"title": "Example", "genres": ["Drama"], "seasons": {"1": {"title": "One"}}}
     new = {"title": "Example", "genres": ["Comedy"], "seasons": {"1": {"title": "First"}}}
 
@@ -80,9 +78,6 @@ def test_metadata_helpers_detect_nested_changes_and_format_runtime():
     assert "['1']['title']" in recursive_season_diff(old["seasons"], new["seasons"])
     assert get_meta_field(new, "title") == "Example"
     assert get_meta_field(new, "title", path=["missing"]) is None
-    assert format_runtime(125) == "2 hrs 5 mins"
-    assert format_runtime(1) == "1 min"
-    assert format_runtime("invalid") == "invalid"
 
 
 def test_metadata_diff_ignores_only_set_like_kometa_list_order():

@@ -321,3 +321,13 @@ details forces a refresh immediately. The six-hour limit still applies where
 the feed supplies IDs without per-change times. Expired or unavailable cache
 entries are fetched again. The performance log shows TMDb change-feed time
 separately from Plex inventory time.
+
+The performance log reports each Plex inventory pass separately. Discovery
+fetches lightweight records for library scope and cleanup decisions. Processing
+fetches Plex objects for the selected library. These timings cover the fetches,
+including retries and failures, and exclude the TMDb change feed.
+
+The TMDb ordinary cache hit rate counts ordinary hits and misses. Refresh
+lookups avoided counts detail requests served from a previous refresh in this
+run or a prior run. The prior-run count is a subset. A cached response can still
+require a separate section repair, which is tracked independently.

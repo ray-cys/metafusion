@@ -116,9 +116,6 @@ def test_metadata_diff_helpers_cover_exclusions_lists_and_shape_changes():
         "['a']",
     }
     assert utils.get_meta_field([], "title", default="fallback") == "fallback"
-    assert utils.format_runtime(None) == ""
-    assert utils.format_runtime(60) == "1 hr 0 mins"
-    assert utils.format_runtime(0) == "0 mins"
 
 
 def test_movie_asset_upgrade_decision_matrix(monkeypatch, tmp_path):

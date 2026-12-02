@@ -44,13 +44,16 @@ class PerformanceTracker:
         elapsed = max(0.0, self._clock() - self._started)
         hits = int(counters.get("tmdb_cache_hits", 0))
         misses = int(counters.get("tmdb_cache_misses", 0))
-        lookups = hits + misses
+        reused = int(counters.get("tmdb_refresh_reused", 0))
+        regular_hits = max(0, hits - reused)
+        lookups = regular_hits + misses
         return {
             "elapsed_seconds": elapsed,
             "items_per_minute": (
                 float(counters.get("items", 0)) * 60.0 / elapsed if elapsed else 0.0
             ),
-            "tmdb_cache_hit_percent": hits * 100.0 / lookups if lookups else 0.0,
+            "tmdb_cache_hit_percent": regular_hits * 100.0 / lookups if lookups else 0.0,
+            "tmdb_regular_cache_hits": regular_hits,
             "counters": counters,
             "durations": durations,
             "slow_items": slow_items,
@@ -83,7 +86,8 @@ def log_performance_summary(logger, tracker):
         "[Performance] Run | %s",
         format_fields(
             ("Total duration", f"{data['elapsed_seconds']:.1f}s"),
-            ("Plex inventory", f"{durations.get('plex_inventory', 0.0):.1f}s"),
+            ("Plex discovery inventory", f"{durations.get('plex_discovery_inventory', 0.0):.1f}s"),
+            ("Plex processing inventory", f"{durations.get('plex_processing_inventory', 0.0):.1f}s"),
             ("TMDb change feed", f"{durations.get('tmdb_change_feed', 0.0):.1f}s"),
             (
                 "Library processing",
@@ -96,11 +100,12 @@ def log_performance_summary(logger, tracker):
         "[Performance] Provider: TMDb | %s",
         format_fields(
             ("Requests", int(counters.get("tmdb_requests", 0))),
-            ("Cache hits", int(counters.get("tmdb_cache_hits", 0))),
-            ("Cache hit rate", f"{data['tmdb_cache_hit_percent']:.1f}%"),
-            ("Cache misses", int(counters.get("tmdb_cache_misses", 0))),
+            ("Ordinary cache hits", data["tmdb_regular_cache_hits"]),
+            ("Ordinary cache hit rate", f"{data['tmdb_cache_hit_percent']:.1f}%"),
+            ("Ordinary cache misses", int(counters.get("tmdb_cache_misses", 0))),
             ("Forced refreshes", int(counters.get("tmdb_forced_refreshes", 0))),
-            ("Refreshes reused", int(counters.get("tmdb_refresh_reused", 0))),
+            ("Refresh lookups avoided", int(counters.get("tmdb_refresh_reused", 0))),
+            ("Avoided using prior runs", int(counters.get("tmdb_refresh_reused_across_runs", 0))),
             ("Coalesced", int(counters.get("tmdb_coalesced_waits", 0))),
             ("Retries", int(counters.get("tmdb_retries", 0))),
             ("Rate limits", int(counters.get("tmdb_rate_limits", 0))),

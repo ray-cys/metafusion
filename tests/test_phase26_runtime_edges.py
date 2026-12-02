@@ -251,7 +251,7 @@ def test_incremental_due_matrix_and_state_wrappers(tmp_path, monkeypatch):
         "season_refresh_due",
     }
     assert incremental.due_selection_causes(cached, "clip", config) == set()
-    assert incremental.image_upgrade_due(
+    assert incremental.image_upgrade_reasons(
         cached, "tv", config, feature_flags=flags, now=now
     )
     assert incremental.enabled_work_reasons(

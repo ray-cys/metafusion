@@ -756,6 +756,7 @@ def test_metafusion_change_feed_canary_and_performance_success(
     )
 
     async def process(**kwargs):
+        assert kwargs["config"]["_tmdb_refresh_ids"] == {"movie": frozenset({"100"}), "tv": frozenset()}
         kwargs["metadata_summaries"]["Movies"] = {
             "total_items": 1,
             "library_summary": {"item_failures": 0},
@@ -770,7 +771,9 @@ def test_metafusion_change_feed_canary_and_performance_success(
     assert "Selected Plex items: Movies: 1, TV Shows: 0" in caplog.text
     assert config["_upgrade_canary_result"]["samples"]
     assert {name for name, _value in durations} >= {
-        "plex_inventory",
+        "plex_discovery_inventory",
+        "plex_processing_inventory",
+        "tmdb_change_feed",
         "library_processing",
     }
 

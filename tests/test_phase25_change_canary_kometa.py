@@ -261,7 +261,7 @@ def test_tmdb_change_selection_rechecks_unchanged_item():
 
 
 def test_tmdb_changed_detail_requests_refresh_instead_of_reading_stale_cache():
-    config = {"_tmdb_refresh_ids": {"movie": [100], "tv": [200]}}
+    config = {"_tmdb_refresh_ids": {"movie": frozenset({"100"}), "tv": frozenset({"200"})}}
     assert _change_refresh_requested(config, "movie/100")
     assert _change_refresh_requested(config, "tv/200/season/1")
     assert not _change_refresh_requested(config, "movie/101")
