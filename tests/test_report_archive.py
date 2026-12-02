@@ -144,7 +144,7 @@ def test_historical_verification_expires_without_reopening_old_findings(tmp_path
     )
     publish_findings({}, True, path=db, base_dir=tmp_path, now=NOW)
     assert state_db.load_application_record("findings_audit_receipts", path=db) == {name: True}
-    assert json.loads((folder / "findings-latest.json").read_text())["open"] == []
+    assert json.loads((folder / "findings-latest.json").read_text())["open_count"] == 0
 
 
 def test_run_selection_exports_all_library_totals_and_partial_scope(tmp_path):

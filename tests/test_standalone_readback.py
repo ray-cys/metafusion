@@ -290,10 +290,11 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
         }
     )
 
-    from helper.findings import publish_findings
+    from helper.findings import export_findings, publish_findings
     def findings_snapshot():
         publish_findings(config, True, path=db, base_dir=tmp_path)
-        return json.loads((tmp_path / "reports/findings-latest.json").read_text())
+        report = export_findings("findings", tmp_path / "explicit", path=db)
+        return json.loads(report.with_suffix(".json").read_text())["data"]
 
     def run():
         config["_native_observations"] = []

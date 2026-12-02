@@ -308,3 +308,16 @@ match. The run log reports the media-state flush duration, logical SQLite rows
 changed, and artwork ownership paths resolved during the flush. These counts
 help identify database work that produces no changes. Logical row counts do
 not measure physical disk writes.
+
+The final artwork table counts library inventory and the destinations selected
+for this run separately. It reports deferred work and shows with unknown season
+inventories. Missing outcomes trigger attention only when confirmed planning
+counts exceed recorded outcomes.
+
+TMDb change-aware rechecks still read the inclusive change window. They can
+reuse a healthy cached response from a successful refresh within six hours on
+the same UTC feed end date. Newer timestamped evidence from TMDb's change
+details forces a refresh immediately. The six-hour limit still applies where
+the feed supplies IDs without per-change times. Expired or unavailable cache
+entries are fetched again. The performance log shows TMDb change-feed time
+separately from Plex inventory time.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 
 from helper.state_db import (
@@ -11,7 +12,7 @@ from helper.state_db import (
     load_application_record,
     save_application_record,
 )
-from helper.tmdb import tmdb_api_request
+from helper.tmdb import CHANGE_REFRESH_REUSE_SECONDS, tmdb_api_request
 from helper.tmdb_gap_rechecks import refine_gap_work
 
 CHANGE_STATE_KEY = "tmdb_change_feed_v1"
@@ -91,6 +92,12 @@ def prepare_tmdb_change_plan(
         start_date=completed.date().isoformat(),
         end_date=current.date().isoformat(),
         previous_checkpoint=completed.isoformat(),
+        refresh_window={
+            "end_date": current.date().isoformat(),
+            "previous": saved["refresh_queries"] if saved.get("refresh_end_date") == current.date().isoformat() and isinstance(saved.get("refresh_queries"), dict) else {},
+            "refreshed": {},
+            "evidence": {},
+        },
     )
     return plan
 
@@ -209,4 +216,13 @@ def commit_tmdb_change_checkpoint(plan, summary, *, path=None):
         "movie_matches": len((summary or {}).get("changed_ids", {}).get("movie", [])),
         "tv_matches": len((summary or {}).get("changed_ids", {}).get("tv", [])),
     }
+    window = plan.get("refresh_window")
+    if plan["status"] == "ready" and window:
+        cutoff = time.time() - CHANGE_REFRESH_REUSE_SECONDS
+        fresh_queries = {
+            key: stamp for key, stamp in {**window["previous"], **window["refreshed"]}.items()
+            if isinstance(stamp, (int, float)) and stamp >= cutoff
+        }
+        record["refresh_end_date"] = window["end_date"]
+        record["refresh_queries"] = dict(sorted(fresh_queries.items(), key=lambda pair: pair[1], reverse=True)[:4096])
     return save_application_record(CHANGE_STATE_KEY, record, path=path or STATE_DATABASE)

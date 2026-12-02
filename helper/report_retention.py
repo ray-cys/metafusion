@@ -9,6 +9,8 @@ REPORT_TYPES = (
     AUDITS
     | set(RECORDED_REPORTS)
     | {
+        "action-needed",
+        "findings",
         "asset-audit",
         "change-plan",
         "cleanup-history",

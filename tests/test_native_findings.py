@@ -32,7 +32,8 @@ def publish(tmp, day, cfg, ok=True):
     findings.publish_findings(
         cfg, ok, path=tmp / "state", base_dir=tmp, now=START + timedelta(days=day)
     )
-    return json.loads((tmp / "reports/findings-latest.json").read_text())
+    report = findings.export_findings("findings", tmp / "explicit", path=tmp / "state")
+    return json.loads(report.with_suffix(".json").read_text())["data"]
 
 
 def test_finding_lifecycle_retention_and_atomicity(tmp_path, monkeypatch):
@@ -252,3 +253,37 @@ def test_job_logs_scoped_coverage(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
         assert metafusion.run_metafusion_job({"settings": {"mode": "kometa"}}, logging.getLogger("findings"))
     assert "[Coverage] Movies" in caplog.text and "never_checked" in caplog.text
+
+
+def test_compact_findings_and_cli_action_report(tmp_path, monkeypatch, capsys):
+    import metafusion
+    from helper.state_db import _connect, save_application_record
+
+    db = tmp_path / "state"
+    assert findings.export_findings("action-needed", tmp_path, path=db) is None
+    _connect(db).close()
+    assert findings.export_findings("action-needed", tmp_path, path=db) is None
+    publish(tmp_path, 0, {
+        "_artwork_gaps": [{**ASSET, "category": "ownership_collision"}],
+        "_metadata_provenance_records": [{**ITEM, "action": "source_missing", "field_path": "summary"}],
+        "_native_observations": [
+            ({"title": "Formula 1"}, "application/championship", "partial", False, {"next_eligible_at": "invalid"})
+        ],
+    })
+    folder = tmp_path / "reports"
+    compact = json.loads((folder / "findings-latest.json").read_text())
+    assert compact["schema_version"] == 2 and compact["open_count"] == 3
+    assert not {"open", "run_history", "recently_resolved"} & compact.keys()
+    key = 'kometa_readback:["server","library","/kometa"]'
+    save_application_record(key, {"12": {"poster": {"due": 1}}}, path=db)
+    monkeypatch.setattr(metafusion, "STATE_DATABASE", db)
+    monkeypatch.setattr(metafusion, "BASE_CONFIG_DIR", tmp_path)
+    assert metafusion._handle_sqlite_only_command(metafusion.parse_cli_args(["--export-report", "action-needed"])) == 0
+    exported = next(folder.glob("action-needed-*.json"))
+    payload = json.loads(exported.read_text())["data"]
+    assert payload["waiting_on_provider"] == {"source_missing": 1}
+    by_reason = {row["reason_code"]: row for row in payload["actionable"]}
+    assert by_reason["ownership_collision"]["operator_command"] == "--explain-item --rating-key 12"
+    assert by_reason["partial"]["operator_command"] is None and not by_reason["partial"]["overdue"]
+    assert payload["overdue_readback"][0]["plex_rating_key"] == "12"
+    assert str(exported.with_suffix(".txt")) in capsys.readouterr().out

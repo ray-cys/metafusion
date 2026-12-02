@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+from datetime import datetime, timezone
 
 from helper.state_db import StateDatabaseError, _connect
 from helper.tmdb import tmdb_api_request
@@ -114,6 +115,18 @@ async def refine_gap_work(config, plan, inventories, selected, session):
             ),
             timeout=4,
         )
+        window = plan.get("refresh_window")
+        if window and isinstance(response, dict):
+            stamps = []
+            for change in response.get("changes") or []:
+                for item in change.get("items") or [] if isinstance(change, dict) else []:
+                    try:
+                        timestamp = datetime.fromisoformat(item["time"].replace("Z", "+00:00"))
+                        stamps.append(timestamp.replace(tzinfo=timestamp.tzinfo or timezone.utc).timestamp())
+                    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+                        continue
+            if stamps:
+                window["evidence"][endpoint] = max(stamps)
         return change_work(response)
 
     results = await asyncio.gather(*(lookup(e) for e in endpoints), return_exceptions=True)

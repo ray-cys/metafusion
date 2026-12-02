@@ -678,6 +678,7 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
     )
 
     assert schedule["poster"] == {
+        "planned": 2, "planned_unverified": 0,
         "destinations": 4,
         "due": 1,
         "required": 1,
@@ -685,6 +686,7 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
         "not_due": 2,
     }
     assert schedule["background"] == {
+        "planned": 0, "planned_unverified": 0,
         "destinations": 0,
         "due": 0,
         "required": 0,
@@ -692,6 +694,7 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
         "not_due": 0,
     }
     assert schedule["season_poster"] == {
+        "planned": 0, "planned_unverified": 0,
         "destinations": 3,
         "due": 0,
         "required": 1,
@@ -718,6 +721,7 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
         now=now,
     )
     assert forced_schedule["poster"] == {
+        "planned": 4, "planned_unverified": 0,
         "destinations": 4,
         "due": 1,
         "required": 1,
@@ -725,12 +729,13 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
         "not_due": 0,
     }
     assert forced_schedule["season_poster"] == {
+        "planned": 3, "planned_unverified": 3,
         "destinations": 3,
         "due": 0,
         "required": 1,
         "forced": 2,
         "not_due": 0,
-        "inventory_unknown": 0,
+        "inventory_unknown": 1,
     }
 
 
@@ -773,6 +778,7 @@ def test_artwork_schedule_summary_handles_legacy_seasons_and_plural_movies():
     assert schedule["poster"]["destinations"] == 2
     assert schedule["poster"]["not_due"] == 2
     assert schedule["season_poster"] == {
+        "planned": 0, "planned_unverified": 0,
         "destinations": 2,
         "due": 0,
         "required": 0,
@@ -794,6 +800,7 @@ def test_artwork_schedule_summary_reports_unavailable_season_inventory():
     )
 
     assert schedule["season_poster"] == {
+        "planned": 0, "planned_unverified": 0,
         "destinations": 0,
         "due": 0,
         "required": 0,

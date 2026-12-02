@@ -170,7 +170,8 @@ def test_final_summary_reports_season_failures_without_other_season_actions():
 
     report = "\n".join(logger.lines)
     assert "Shows / season posters" in report
-    assert "Difference: -1" in report
+    assert "Failed: 1" in report
+    assert "Planned outcomes missing" not in report
     assert "Failed: 1" in report
 
 

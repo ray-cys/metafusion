@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 import unicodedata
 import weakref
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -19,6 +20,7 @@ from helper.tmdb_cache import tmdb_response_cache
 _tmdb_limiter = None
 _tmdb_limiter_loop = None
 _CACHE_MISS = object()
+CHANGE_REFRESH_REUSE_SECONDS = 6 * 3600
 _NEGATIVE_STATUS_KEY = "__metafusion_negative_http_status__"
 _inflight_requests = weakref.WeakKeyDictionary()
 
@@ -142,8 +144,11 @@ async def tmdb_api_request(
     _coalesced_owner=False, section_repair=False, **kwargs,
 ):
     performance = tracker_for(config)
+    change_feed_refresh = kwargs.pop("_change_feed_refresh", False)
+    auto_refresh = refresh_cache is None or change_feed_refresh
     if refresh_cache is None:
         refresh_cache = _change_refresh_requested(config, endpoint_or_url)
+    refresh_window = config.get("_tmdb_refresh_window") if auto_refresh and refresh_cache and cache and not raw else None
     if endpoint_or_url.startswith("http"):
         url = endpoint_or_url
         query = dict(params or {})
@@ -192,15 +197,25 @@ async def tmdb_api_request(
     cache_hash = hashlib.sha256(cache_key.encode()).hexdigest()
     refreshed = config.get("_tmdb_refreshed_queries")
     reuse = bool(refresh_cache and refreshed is not None and cache_hash in refreshed)
+    recent_refresh = False
+    if refresh_window:
+        stamp = refresh_window["previous"].get(cache_hash)
+        scope = "/".join(endpoint_or_url.split("/")[:2])
+        newer = refresh_window["evidence"].get(scope, 0)
+        now = time.time()
+        recent_refresh = isinstance(stamp, (int, float)) and 0 <= now - stamp < CHANGE_REFRESH_REUSE_SECONDS and newer <= stamp
     cached_response = (
         tmdb_response_cache.get(cache_hash, _CACHE_MISS)
-        if cache and (not refresh_cache or reuse)
+        if cache and (not refresh_cache or reuse or recent_refresh)
         else _CACHE_MISS
     )
+    if recent_refresh and not reuse and (not isinstance(cached_response, dict) or not cached_response or _NEGATIVE_STATUS_KEY in cached_response):
+        cached_response = _CACHE_MISS
+        recent_refresh = False
     if cached_response is not _CACHE_MISS:
         if performance:
             performance.increment("tmdb_cache_hits")
-            if reuse:
+            if reuse or recent_refresh:
                 performance.increment("tmdb_refresh_reused")
         if (
             isinstance(cached_response, dict)
@@ -254,6 +269,7 @@ async def tmdb_api_request(
                 refresh_cache=refresh_cache,
                 section_repair=section_repair,
                 _coalesced_owner=True,
+                _change_feed_refresh=bool(refresh_window),
                 **kwargs,
             )
         )
@@ -372,6 +388,8 @@ async def tmdb_api_request(
                     tmdb_response_cache[cache_hash] = data
                     if refresh_cache and cache_enabled and refreshed is not None and isinstance(data, dict) and data:
                         refreshed.add(cache_hash)
+                        if refresh_window:
+                            refresh_window["refreshed"][cache_hash] = time.time()
                 log_tmdb_event("tmdb_success", url=logged_url, attempt=attempt)
                 return data
             if rate_limit_waited and attempt < retries:

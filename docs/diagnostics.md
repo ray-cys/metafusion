@@ -18,6 +18,8 @@ Review it for open issues and verified recoveries. Use `--export-report` to writ
 | `--export-report adoption-audit` | Most recent run with verification records meeting the adoption audit policy. |
 | `--export-report destination-history` | Most recent run that reconciled renamed artwork destinations. Exporting reads the saved decisions. |
 | `--export-report plex-metadata` | Latest recorded direct Plex metadata run, including field actions and policy skips. |
+| `--export-report findings` | Full open and recently resolved findings and run history from SQLite. |
+| `--export-report action-needed` | Findings to review, next checks, and overdue Plex readbacks. |
 | `--export-report run-selection` | Latest recorded run plan with totals and selection reasons for all libraries. |
 | `--export-report unresolved-work` or `--identity-review-queue` | Current SQLite ledger or review queue. |
 
@@ -446,15 +448,23 @@ Follow the [support and version policy](../SUPPORT.md) when opening an issue.
 Each processing run that reaches finalization outside dry-run mode atomically replaces
 `/config/reports/findings-latest.json`. Both Kometa and Plex mode publish it automatically,
 including incomplete runs. No extra setting or scheduled report command is required.
-An offline dashboard's **Problems → Open findings** table shows up to 250 open records.
-Filter by library or title. Automation should read the JSON for the complete list.
+The automatic JSON now uses schema version 2. It contains the latest run and
+aggregate counts. It no longer embeds the full open findings, recently resolved
+records, or run history. Unraid scripts can use `open_count`, `open_by_reason`,
+`issue_groups`, `provider_field_gaps`, and `run.changes` directly.
+
+Run `metafusion --export-report findings` for full SQLite evidence or
+`metafusion --export-report action-needed` for findings that need review and
+overdue Plex readbacks. Both exports work without Plex or TMDb calls. When JSON
+output is enabled, detailed arrays are under the export's `data` object.
+The offline dashboard also lets you filter up to 250 open records by library or
+title.
 
 | JSON field | How to use it |
 | --- | --- |
 | `schema_version`, `generated_at` | Check format and freshness before interpreting any counts. A stopped container or a failure before job initialization leaves the previous snapshot in place. |
-| `run`, `run_history` | Compare build, mode, enabled operations, targeted runs, full-scan libraries, processing results and cleanup counts. An absent library has no coverage from that run. |
-| `open`, `open_by_reason` | Group outstanding issues by reason. Each item includes a stable ID, affected operation, available Plex and external IDs, last observation, evidence and suggested next action. |
-| `recently_resolved` | Read the resolution and its evidence. A verified local write can identify the fallback provider. Plex application requires a separate readback. |
+| `run` | Latest build, mode, enabled operations, full-scan libraries, processing results and cleanup counts. |
+| `open_count`, `open_by_reason` | Total and grouped counts of outstanding issues. The detailed export includes stable IDs, evidence, and suggested next actions. |
 | `run.changes` | New, persistent, resolved and previously open findings without fresh confirmation in this run. |
 
 For example, if a season poster is missing on Monday and Tuesday's incremental run skips

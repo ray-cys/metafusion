@@ -8,12 +8,14 @@ from itertools import chain
 from pathlib import Path
 from uuid import uuid4
 
+from helper.application_followup import upgrade_queue
 from helper.build_info import build_info
 from helper.config import get_feature_flags
 from helper.extraction_coverage import collect_coverage, prepare_coverage
 from helper.io import atomic_write_json
 from helper.metadata_provenance import value_fingerprint
 from helper.report_identity import report_identity
+from helper.reporting import retain_diagnostic_reports, write_diagnostic_report
 from helper.state_db import _connect
 
 RETENTION_DAYS = 30
@@ -521,16 +523,6 @@ def publish_findings(config, success, *, path, base_dir, now=None):
                 },
             }
             db.execute("INSERT INTO findings_runs VALUES(?,?,?)", (run_id, stamp, json.dumps(run)))
-            recent = [
-                json.loads(r[0])
-                for r in db.execute(
-                    "SELECT payload FROM native_findings WHERE resolved_at IS NOT NULL ORDER BY resolved_at DESC"
-                )
-            ]
-            history = [
-                json.loads(r[0])
-                for r in db.execute("SELECT payload FROM findings_runs ORDER BY finished_at DESC")
-            ]
         groups = {}
         for row in opened.values():
             group_code = row["evidence"].get("error_type") or row["reason_code"]
@@ -539,13 +531,12 @@ def publish_findings(config, success, *, path, base_dir, now=None):
             if len(group["examples"]) < 3:
                 group["examples"].append(row["finding_id"])
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "kind": "summary",
             "generated_at": stamp,
             "resolved_retention_days": RETENTION_DAYS,
             "run": run,
-            "run_history": history,
-            "open": sorted(opened.values(), key=lambda r: r["finding_id"]),
-            "recently_resolved": recent,
+            "open_count": len(opened),
             "issue_groups": groups,
             "provider_field_gaps": sum(row["reason_code"] == "source_missing" for row in opened.values()),
             "open_by_reason": dict(Counter(r["reason_code"] for r in opened.values())),
@@ -554,3 +545,114 @@ def publish_findings(config, success, *, path, base_dir, now=None):
         return run["changes"]
     finally:
         db.close()
+
+
+PASSIVE_FINDINGS = {"source_missing", "awaiting_provider_episode"}
+
+
+def export_findings(kind, base_dir, *, path, retention=10, now=None):
+    """Export detailed findings or the actionable queue using only SQLite."""
+    current = now or datetime.now(timezone.utc)
+    db = _connect(path, writable=False)
+    if db is None:
+        return None
+    try:
+        db.execute("BEGIN")
+        history_sql = "SELECT payload FROM findings_runs ORDER BY finished_at DESC"
+        if kind == "action-needed":
+            history_sql += " LIMIT 1"
+        history = [json.loads(row[0]) for row in db.execute(history_sql)]
+        if not history:
+            return None
+        records = [
+            json.loads(row[0]) for row in db.execute(
+                "SELECT payload FROM native_findings WHERE resolved_at IS NULL ORDER BY id"
+            )
+        ]
+        counts = dict(Counter(row["reason_code"] for row in records))
+        if kind == "findings":
+            resolved = [json.loads(row[0]) for row in db.execute(
+                "SELECT payload FROM native_findings WHERE resolved_at IS NOT NULL ORDER BY resolved_at DESC"
+            )]
+            data = {
+                "schema_version": 1,
+                "open": records, "open_by_reason": counts, "run": history[0],
+                "run_history": history, "recently_resolved": resolved,
+                "provider_field_gaps": counts.get("source_missing", 0),
+                "generated_at": current.isoformat(), "resolved_retention_days": RETENTION_DAYS,
+            }
+            lines = [f"MetaFusion findings | Open {len(records)} | Recently resolved {len(resolved)}"]
+            lines.extend(_finding_report_line(row) for row in records)
+            lines.extend(["", "Recently resolved", *(_finding_report_line(row) for row in resolved)])
+        else:
+            active = []
+            for row in records:
+                if row["reason_code"] in PASSIVE_FINDINGS:
+                    continue
+                deadline = _finding_deadline(row)
+                try:
+                    overdue_finding = bool(deadline and datetime.fromisoformat(deadline) < current)
+                except (TypeError, ValueError):
+                    overdue_finding = False
+                active.append({**row, "next_eligible_at": deadline, "overdue": overdue_finding,
+                               "operator_command": _finding_command(row)})
+            active.sort(key=lambda row: (not row["overdue"], row["first_seen"]))
+            passive = {code: count for code, count in counts.items() if code in PASSIVE_FINDINGS}
+            overdue = []
+            now_ns = int(current.timestamp() * 1e9)
+            for key, value in db.execute(
+                "SELECT state_key, state_value FROM application_state WHERE state_key LIKE 'kometa_readback:%'"
+            ):
+                server_id, library_uuid, _root = json.loads(key.split(":", 1)[1])
+                pending = json.loads(value)
+                upgrade_queue(pending)
+                for rating, outputs in pending.items():
+                    for output, schedule in outputs.items():
+                        if isinstance(schedule, dict) and isinstance(schedule.get("due"), int) and schedule["due"] < now_ns:
+                            overdue.append({
+                                "server_id": server_id, "library_uuid": library_uuid, "plex_rating_key": rating,
+                                "output": output, "due_at": datetime.fromtimestamp(schedule["due"] / 1e9, timezone.utc).isoformat(),
+                                "last_outcome": schedule.get("last_outcome"), "next_action": "verify_application",
+                            })
+            overdue.sort(key=lambda row: row["due_at"])
+            data = {"run": history[0], "actionable": active, "waiting_on_provider": passive, "overdue_readback": overdue}
+            lines = [f"MetaFusion action needed | Findings {len(active)} | Overdue Plex readbacks {len(overdue)}",
+                     f"Waiting on provider | {sum(passive.values())}", "",
+                     *(_finding_report_line(row) for row in active)]
+            for row in overdue:
+                lines.append(f"Plex rating key {row['plex_rating_key']} | {row['output']} | Due {row['due_at']} | Use --kometa-application-audit --rating-key {row['plex_rating_key']}")
+    finally:
+        db.close()
+    destination = Path(base_dir) / "reports" / f"{kind}-{current:%Y%m%d-%H%M%S%f}.txt"
+    report = write_diagnostic_report(destination, "\n".join(lines) + "\n",
+                                     report_type=kind.replace("-", "_"), data=data, generated_at=current)
+    retain_diagnostic_reports(report.parent, kind, retention)
+    return report
+
+
+def _finding_deadline(row):
+    evidence = row.get("evidence", {})
+    return evidence.get("next_eligible_at") or evidence.get("next_retry_at") or evidence.get("retry_after")
+
+
+def _finding_command(row):
+    rating = row.get("plex_rating_key")
+    action = row.get("next_action")
+    if row.get("operation") == "application/championship":
+        return None
+    command = {
+        "verify_application": "--kometa-application-audit",
+        "inspect_retry_queue": "--state-report --state-section problems",
+    }.get(action, "--explain-item" if rating else None)
+    return f"{command} --rating-key {rating}" if command and rating else command
+
+
+def _finding_report_line(row):
+    action = row.get("next_action") or row.get("resolution")
+    command = _finding_command(row)
+    next_check = _finding_deadline(row)
+    return (f"{row.get('library') or 'Global'} | {row.get('title') or row.get('component')} | "
+            f"{row['operation']} | {row['reason_code']} | Last checked {row.get('last_checked_at')} | "
+            f"{action}" + (f" | Next eligible {next_check}" if next_check else "")
+            + (" | Overdue" if row.get("overdue") else "")
+            + (f" | Use {command}" if command else ""))

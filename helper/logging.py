@@ -1948,14 +1948,18 @@ def log_final_summary(
             checked = file_counts.get(flag + "_checked", 0)
             present = file_counts.get(flag + "_present", 0)
             lane = f"{lib} / {label}"
-            not_due = libsum.get(prefix + "_schedule_not_due", 0)
             unreadable = file_counts.get(flag + "_unreadable", 0)
             absent = checked - present - unreadable
-            artwork_rows.append((lane, scheduled_count, not_due, evaluated, checked, present, absent, unreadable))
+            planned = libsum.get(prefix + "_schedule_planned", 0)
+            estimated = libsum.get(prefix + "_schedule_planned_unverified", 0)
+            deferred = libsum.get(prefix + "_deferred", 0)
+            unknown = libsum.get(prefix + "_schedule_inventory_unknown", 0)
+            artwork_rows.append((lane, scheduled_count, planned, max(0, scheduled_count - planned), evaluated, deferred, checked, present, absent, unreadable, unknown))
             if checked > present or libsum.get(prefix + "_failed"):
                 attention.append(f"{lane} | Absent: {absent:,} | Unreadable: {unreadable:,} | Failed: {libsum.get(prefix + '_failed', 0):,}")
-            if scheduled_count - evaluated not in (0, not_due):
-                attention.append(f"{lane} | Scheduled: {scheduled_count:,} | Evaluated: {evaluated:,} | Difference: {scheduled_count - evaluated:+,}")
+            if planned - estimated > evaluated:
+                missing_outcomes = planned - estimated - evaluated
+                attention.append(f"{lane} | Planned outcomes missing: {missing_outcomes:,} | Planned: {planned:,} | Evaluated: {evaluated:,}")
         season_count = summary.get("season_count")
         episode_count = summary.get("episode_count")
         summary_line = (
@@ -2279,7 +2283,7 @@ def log_final_summary(
         if len(artwork_rows) > 1:
             artwork_rows.append(("Total", *map(sum, zip(*(row[1:] for row in artwork_rows), strict=True))))
         brief.extend(["Artwork · This run", *_summary_table(
-            ("Library / artwork", "Scheduled", "Not due", "Evaluated", "Checked", "Present", "Absent", "Unreadable"),
+            ("Library / artwork", "In inventory", "Planned", "Not planned", "Evaluated", "Deferred", "Checked", "Present", "Absent", "Unreadable", "Unknown shows"),
             [(name, *(f"{n:,}" for n in numbers)) for name, *numbers in artwork_rows])])
         changes = [f"Written: {artwork_written:,}", f"Unchanged: {artwork_unchanged:,}", f"Failed: {artwork_failed:,}"]
         changes.extend(f"{label}: {value:,}" for label, value in (

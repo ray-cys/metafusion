@@ -108,6 +108,8 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
             "tmdb_id": str(100 + int(item.ratingKey)),
             "show_path": item.title,
             "seasons_episodes": {1: [1]},
+            "plex_seasons": [1],
+            "child_inventory_complete": True,
         }
 
     async def process_item(plex_item, **_kwargs):

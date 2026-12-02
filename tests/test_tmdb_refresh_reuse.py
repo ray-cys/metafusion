@@ -55,3 +55,47 @@ def test_uncached_purpose_counts(monkeypatch):
     assert counters["tmdb_requests"] == 6
     assert counters["tmdb_uncached_changes"] == 2
     assert all(counters["tmdb_uncached_" + reason] == 1 for reason in ("disabled", "other", "artwork", "section_repair"))
+
+
+def test_change_refresh_reuses_recent_success_only_until_expiry_or_newer_evidence(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from helper import tmdb_changes
+
+    cache = Cache()
+    monkeypatch.setattr(tmdb, "tmdb_response_cache", cache)
+    stamp = datetime(2026, 12, 2, 2, tzinfo=timezone.utc)
+    now = stamp.timestamp()
+    monkeypatch.setattr(tmdb.time, "time", lambda: now)
+    path = tmp_path / "meta_db"
+    config = _tmdb_config()
+    config["_tmdb_refresh_ids"] = {"movie": ["9"]}
+    good = {"id": 9, "title": "Updated"}
+    base = {"checkpoint_candidate": stamp.isoformat(), "status": "baseline_full_scan"}
+    tmdb_changes.commit_tmdb_change_checkpoint(base, {}, path=path)
+    plan = tmdb_changes.prepare_tmdb_change_plan(config, {"Movies": False}, now=stamp, path=path)
+    async def refresh(window, response, **kwargs):
+        run = {**config, "_tmdb_refreshed_queries": set(), "_tmdb_refresh_window": window}
+        session = Session(TMDbResponse(payload=response)) if response else Session()
+        value = await tmdb.tmdb_api_request(run, "movie/9", session=session, retries=1, **kwargs)
+        return value, int(response is not None) - len(session.responses)
+    assert asyncio.run(refresh(plan["refresh_window"], good)) == (good, 1)
+    tmdb_changes.commit_tmdb_change_checkpoint(plan, {}, path=path)
+    now += 4 * 3600
+    later = datetime.fromtimestamp(now, timezone.utc)
+    next_plan = tmdb_changes.prepare_tmdb_change_plan(config, {"Movies": False}, now=later, path=path)
+    window = next_plan["refresh_window"]
+    assert asyncio.run(refresh(window, None)) == (good, 0)
+    assert not window["refreshed"]
+    assert asyncio.run(refresh(window, good, refresh_cache=True)) == (good, 1)
+    window["evidence"]["movie/9"] = now - 1
+    assert asyncio.run(refresh(window, good)) == (good, 1)
+    window["evidence"].clear()
+    now += 2 * 3600
+    assert asyncio.run(refresh(window, good)) == (good, 1)
+    now -= 2 * 3600
+    cache.values.clear()
+    assert asyncio.run(refresh(window, good)) == (good, 1)
+    rolled = tmdb_changes.prepare_tmdb_change_plan(
+        config, {"Movies": False}, now=stamp.replace(day=3), path=path)
+    assert not rolled["refresh_window"]["previous"]

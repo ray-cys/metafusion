@@ -649,7 +649,7 @@ def artwork_schedule_summary(
     }
     summary = {
         lane: dict.fromkeys(
-            ("destinations", "due", "required", "forced", "not_due"), 0
+            ("destinations", "due", "required", "forced", "not_due", "planned", "planned_unverified"), 0
         )
         for lane in ("poster", "background", "season_poster")
     }
@@ -659,6 +659,8 @@ def artwork_schedule_summary(
     def classify(lane, timestamp, days, selected):
         values = summary[lane]
         values["destinations"] += 1
+        if selected:
+            values["planned"] += 1
         if not timestamp:
             values["required"] += 1
         elif timestamp_due(timestamp, days, now=check_time):
@@ -702,10 +704,12 @@ def artwork_schedule_summary(
         season_records, inventory_unknown = _season_destination_records(
             item, cached_record, (live_seasons or {}).get(rating_key)
         )
-        if inventory_unknown:
+        if inventory_unknown or ("season" in reasons and rating_key not in (live_seasons or {})):
             summary["season_poster"]["inventory_unknown"] += 1
         numbers = (live_seasons or {}).get(rating_key)
         limited = planned.premiere_seasons if planned is not None and numbers is not None else ()
+        if "season" in reasons and numbers is None:
+            summary["season_poster"]["planned_unverified"] += len(season_records)
         for index, season_record in enumerate(season_records):
             if limited and numbers[index] not in limited:
                 summary["season_poster"]["destinations"] += 1

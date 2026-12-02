@@ -61,14 +61,16 @@ def test_optional_details_use_scoped_open_findings_and_budget(tmp_path, monkeypa
         for r in rows
     ]
     publish_findings(cfg, True, path=tmp_path / "db", base_dir=tmp_path)
-    request = AsyncMock(side_effect=[{"changes": [{"key": "overview"}]}] * 3 + [TimeoutError()])
+    event = {"key": "overview", "items": [{"time": "2026-11-29T02:00:00Z"}, {}, {"time": "invalid"}]}
+    request = AsyncMock(side_effect=[{"changes": [event]}] * 3 + [TimeoutError()])
+    window = {"evidence": {}}
     monkeypatch.setattr(gaps, "tmdb_api_request", request)
 
     def run():
         return asyncio.run(
             gaps.refine_gap_work(
                 cfg,
-                {"start_date": "2026-11-28", "end_date": "2026-11-29"},
+                {"start_date": "2026-11-28", "end_date": "2026-11-29", "refresh_window": window},
                 {"Movies": rows},
                 {"Movies": {r["rating_key"] for r in rows}},
                 None,
@@ -77,6 +79,8 @@ def test_optional_details_use_scoped_open_findings_and_budget(tmp_path, monkeypa
 
     result = run()
     assert request.await_count == 4 and list(result["Movies"].values()) == [["metadata"]] * 3
+    assert len(window["evidence"]) == 3
+    assert set(window["evidence"].values()) == {datetime(2026, 11, 29, 2, tzinfo=timezone.utc).timestamp()}
     cfg["_findings_scopes"]["Movies"]["server_id"] = "other"
     assert run() == {} and request.await_count == 4
 

@@ -84,6 +84,7 @@ def log_performance_summary(logger, tracker):
         format_fields(
             ("Total duration", f"{data['elapsed_seconds']:.1f}s"),
             ("Plex inventory", f"{durations.get('plex_inventory', 0.0):.1f}s"),
+            ("TMDb change feed", f"{durations.get('tmdb_change_feed', 0.0):.1f}s"),
             (
                 "Library processing",
                 f"{durations.get('library_processing', 0.0):.1f}s",

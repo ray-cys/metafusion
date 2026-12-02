@@ -70,7 +70,7 @@ from helper.fanart import (
     fanart_response_cache,
     flush_fanart_cache,
 )
-from helper.findings import publish_findings
+from helper.findings import export_findings, publish_findings
 from helper.identity_diagnostics import run_identity_inspection
 from helper.incremental import (
     config_fingerprint,
@@ -508,7 +508,7 @@ def parse_cli_args(argv=None):
         choices=["list", "set", "remove"],
         help="List or maintain an explicit Plex-item to TMDb identity override",
     )
-    parser.add_argument("--export-report", choices=(*RECORDED_REPORTS,"unresolved-work"), help="Export recorded evidence without contacting providers")
+    parser.add_argument("--export-report", choices=(*RECORDED_REPORTS,"unresolved-work","findings","action-needed"), help="Export recorded evidence without contacting providers")
     parser.add_argument(
         "--identity-review-queue",
         action="store_true",
@@ -1402,7 +1402,9 @@ async def metafusion_main(config, logger):
                         "TMDb IDs not exposed by Plex GUIDs: "
                         + ", ".join(sorted(missing_tmdb_ids))
                     )
+                change_feed_elapsed = 0.0
                 if tmdb_change_plan.get("status") == "ready":
+                    change_feed_started = time.monotonic()
                     try:
                         change_summary = await collect_tmdb_change_rechecks(
                             config,
@@ -1432,6 +1434,8 @@ async def metafusion_main(config, logger):
                             "remain active: %s",
                             change_error,
                         )
+                    finally:
+                        change_feed_elapsed = time.monotonic() - change_feed_started
                 if execution.get("plan") or execution.get("library_audit"):
                     loaded_counts = {
                         scope["library_name"]: scope.get("item_count")
@@ -1457,8 +1461,9 @@ async def metafusion_main(config, logger):
                 performance = tracker_for(config)
                 if performance:
                     performance.add_duration(
-                        "plex_inventory", time.monotonic() - inventory_started
+                        "plex_inventory", time.monotonic() - inventory_started - change_feed_elapsed
                     )
+                    performance.add_duration("tmdb_change_feed", change_feed_elapsed)
 
                 if maintenance_action:
                     if not mode_check(config, "plex"):
@@ -1584,6 +1589,7 @@ async def metafusion_main(config, logger):
                         library_config["_lookup_outcomes"] = {}
                         library_config["_coverage_items"] = config.setdefault("_coverage_items", {})
                         library_config["_tmdb_gap_work"] = config.get("_tmdb_change_summary", {}).get("gap_work", {}).get(section.title, {})
+                        library_config["_tmdb_refresh_window"] = tmdb_change_plan.get("refresh_window") if tmdb_change_plan.get("status") == "ready" else None
                         library_config["_tmdb_refresh_ids"] = config.get(
                             "_tmdb_change_summary", {}
                         ).get("changed_ids", {})
@@ -2347,6 +2353,8 @@ def _handle_sqlite_only_command(args):
     if args.export_report:
         if args.export_report == "unresolved-work":
             report = write_unresolved_work_report(load_unresolved_work(path=STATE_DATABASE), retention=retention)
+        elif args.export_report in {"findings", "action-needed"}:
+            report = export_findings(args.export_report, BASE_CONFIG_DIR, path=STATE_DATABASE, retention=retention)
         else:
             report = export_recorded_report(args.export_report, BASE_CONFIG_DIR, path=STATE_DATABASE)
         print(f"Report saved to {report}" if report else "No recorded evidence for this report yet.")

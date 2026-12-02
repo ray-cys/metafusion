@@ -103,7 +103,7 @@ or `config.yml` values.
 | Diagnostics | `--explain-item` | None | Run a standalone unified item explanation covering identity, scheduled selection, policies, TV mapping, retries, cached artwork source, destinations, and per-output Kometa verification history. Requires `--rating-key`; writes only a report. |
 | Diagnostics | `--compatibility-check` | None | Test connectors, paths, and the configured Kometa/Plex output contract, write a compatibility report, and exit. |
 | Diagnostics | `--status` | None | Print current runtime status and recent durable job history as JSON, then exit. |
-| Diagnostics | `--export-report` | `artwork-gaps`, `adoption-audit`, `destination-history`, `plex-metadata`, `run-selection`, `unresolved-work` | Export recorded evidence from SQLite. See [on-demand exports and retention](diagnostics.md#on-demand-exports-and-retention). |
+| Diagnostics | `--export-report` | `artwork-gaps`, `adoption-audit`, `destination-history`, `plex-metadata`, `run-selection`, `unresolved-work`, `findings`, `action-needed` | Export recorded evidence from SQLite. See [on-demand exports and retention](diagnostics.md#on-demand-exports-and-retention). |
 | Diagnostics | `--problems` | None | Print the persistent open unresolved-work ledger as JSON without contacting Plex or an artwork provider. |
 | Diagnostics | `--support-report` | None | Perform a local value-free configuration/build/state inventory, write it under `/config/reports`, and exit without contacting providers. |
 | Diagnostics | `--capture-replay` | None | Capture sanitized support data for items selected by `--rating-key`; writes a text manifest and JSON companion without changing metadata, artwork, or state. |
