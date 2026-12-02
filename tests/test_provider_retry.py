@@ -90,6 +90,11 @@ def test_tmdb_wake_is_scoped_and_replay_safe():
     for key in [*keys, old]:
         start.finish(key, recovered=False, confirmed=True)
     retry = ProviderRetryState({"episodes": start.snapshot()}, now=2000).episodes
+    assert retry.wake({}) == 0
+    already_due = retry.observe(item, (2, 1), "verified", ("overview",), source=("100", "600", "999"))
+    assert retry.wake({("100", "600", None): 1400}) == 0
+    assert retry.rows[already_due]["provider_revision"] == 1400
+    retry.finish(already_due, recovered=True, confirmed=True)
     assert retry.wake({("100", "501", "402"): 1500}) == 0
     assert retry.wake({("100", "501", "401"): 2400}) == 0
     assert retry.wake({("100", "501", None): 1500, ("100", None, "402"): 1700}) == 2
