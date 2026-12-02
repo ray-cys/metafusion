@@ -436,6 +436,14 @@ def _prune_backups(backup_dir, filename, keep):
         old_backup.unlink()
 
 
+def verify_kometa_snapshot(path, expected_snapshot):
+    from helper.io import sha256_file
+
+    exists = path.exists()
+    if (exists, sha256_file(path) if exists else None) != expected_snapshot:
+        raise RuntimeError(f"Kometa metadata changed while MetaFusion was processing: {path}")
+
+
 def write_kometa_metadata(
     path,
     document,
@@ -451,17 +459,7 @@ def write_kometa_metadata(
         validate_metadata_document(document, library_type=library_type)
 
     if expected_snapshot is not None:
-        expected_exists, expected_digest = expected_snapshot
-        current_exists = path.exists()
-        current_digest = None
-        if current_exists:
-            from helper.io import sha256_file
-
-            current_digest = sha256_file(path)
-        if (current_exists, current_digest) != (expected_exists, expected_digest):
-            raise RuntimeError(
-                f"Kometa metadata changed while MetaFusion was processing: {path}"
-            )
+        verify_kometa_snapshot(path, expected_snapshot)
 
     backup = None
     backup_count = max(0, int(backup_count))

@@ -32,7 +32,6 @@ def test_episode_gap_rotation_prioritizes_waiting_shows_and_backs_off_empty_fiel
     assert retry.rows[key]["due"] == 101_900
     retry.finish(key, recovered=True, confirmed=True)
     assert key not in retry.rows
-    assert retry.observe(tuple(slot), (1, 1), "changed Plex identity", ()) is None
 
 
 def test_provider_retry_persistence_and_artwork_cooldown():
@@ -106,3 +105,17 @@ def test_tmdb_wake_is_scoped_and_replay_safe():
     assert retry.rows[keys[0]]["provider_revision"] == 1500
     assert retry.rows[keys[2]]["due"] > retry.now
     assert retry.rows[old]["due"] > retry.now
+
+
+def test_conflict_queue_wakes_on_only_matching_competing_episode_id():
+    retry = ProviderRetryState({}, now=1000).episodes
+    item = ("server", "library", "item")
+    key = retry.observe(item, (1, 1), "conflict", ("identity",), source=("100", "10", None),
+                        kind="conflict", target=(1, 1))
+    retry.rows[key]["conflicting_ids"] = ["20", "unknown", "21"]
+    retry.finish(key, recovered=False, confirmed=True)
+    restored = ProviderRetryState({"episodes": retry.snapshot()}, now=2000).episodes
+    assert restored.wake({("200", None, "21"): 1500, ("100", "11", "20"): 1500}) == 0
+    assert restored.wake({("100", None, "unknown"): 1500}) == 0
+    assert restored.wake({("100", None, "21"): 1500}) == 1
+    assert restored.wake({("100", None, "21"): 1500}) == 0

@@ -52,10 +52,13 @@ class EpisodeRecoveryQueue:
             if not isinstance(source, list) or len(source) != 3:
                 continue
             show, season, episode = source
+            identifiers = [episode]
+            if row.get("kind") == "conflict":
+                identifiers.extend(identifier for identifier in row.get("conflicting_ids", ()) if identifier.isascii() and identifier.isdecimal())
             stamp = max(
-                events.get((show, season, episode), 0),
                 events.get((show, season, None), 0),
-                events.get((show, None, episode), 0),
+                *(events.get((show, season, identifier), 0) for identifier in identifiers),
+                *(events.get((show, None, identifier), 0) for identifier in identifiers if identifier is not None),
             )
             if max(row["attempted"], row.get("provider_revision", 0)) < stamp <= self.now:
                 row["provider_revision"] = stamp
@@ -76,10 +79,6 @@ class EpisodeRecoveryQueue:
 
     def observe(self, item, slot, signature, gaps, *, source=None, target=None, direct=False, kind="fields", language=None):
         key = self.key(item, slot)
-        if not gaps:
-            self.rows.pop(key, None)
-            self.reserved.pop(key, None)
-            return None
         row = self.rows.get(key)
         if not row or row["signature"] != signature:
             self.rows[key] = {
@@ -98,6 +97,17 @@ class EpisodeRecoveryQueue:
             row["fields"] = list(gaps) if kind == "fields" else []
             row["language"] = language
         return key
+
+    def receipt(self, key):
+        """Leave the row recoverable until the caller confirms its output."""
+        self.finish(key, recovered=False, confirmed=False)
+        return key, self.rows[key]["signature"]
+
+    def acknowledge(self, receipts):
+        for key, signature in receipts:
+            row = self.rows.get(key)
+            if row and row["signature"] == signature:
+                self.finish(key, recovered=True, confirmed=True)
 
     def selected(self, item):
         return [(key, self.rows[key]) for key, owner in self.reserved.items() if owner == item]
@@ -181,6 +191,19 @@ class ProviderRetryState:
         except (StateDatabaseError, sqlite3.Error, OSError, AttributeError, KeyError, TypeError, ValueError) as error:
             logger.warning("[Recovery] Unable to read provider retry state | %s", error)
             return cls({})
+
+    def checkpoint(self, receipts, save_record):
+        """Persist newly staged rows before touching either metadata output."""
+        baseline = self.saved.get("episodes", {})
+        unpersisted = {}
+        for key, signature in receipts:
+            row = self.episodes.rows.get(key)
+            if row and row["signature"] == signature and baseline.get(key, {}).get("signature") != signature:
+                unpersisted[key] = row.copy()
+        if unpersisted:
+            record = {**self.saved, "episodes": baseline | unpersisted}
+            save_record(_STATE_KEY, record)
+            self.saved = record
 
     def save(self, save_record, logger):
         snapshot = {"episodes": self.episodes.snapshot(), "artwork": self.artwork.snapshot()}

@@ -265,20 +265,20 @@ def test_tmdb_canonical_change_uses_two_observations_not_relative_rating(
         "vote_average": 2,
         "vote_count": 1,
     }
-    assert utils._canonical_upgrade_decision(
+    assert utils.canonical_upgrade_decision(
         {},
         {**image, "file_path": ""},
         asset_type="poster",
         source_key="poster_source_path",
     ) is None
-    same_source = utils._canonical_upgrade_decision(
+    same_source = utils.canonical_upgrade_decision(
         {"poster_source_path": "/new-canonical.jpg"},
         image,
         asset_type="poster",
         source_key="poster_source_path",
     )
     assert same_source[0:2] == (True, "UPGRADE_TMDB_CANONICAL")
-    malformed_pending = utils._canonical_upgrade_decision(
+    malformed_pending = utils.canonical_upgrade_decision(
         {"poster_canonical_pending_observations": "invalid"},
         image,
         asset_type="poster",

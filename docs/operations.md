@@ -397,7 +397,8 @@ The values are adaptive bases, not a filesystem age scan:
   passes absolute validation. A changed canonical path for existing managed
   artwork is confirmed with two fresh TMDb responses. Reading the same cached
   response again does not count. A built-in 24-hour follow-up requests a new
-  response without waiting for the full library interval.
+  response without waiting for the full library interval. MetaFusion leaves the
+  managed file in place and downloads the candidate only after confirmation.
   Missing artwork installs a valid canonical image immediately. Setting the
   applicable interval to `0` also disables the timed confirmation follow-up.
 - Under the default `managed` policy, an unchanged provider image identifier
@@ -1004,12 +1005,22 @@ Verified gaps and conflicts get a turn across jobs through the SQLite retry
 queue. A valid response with fields or mappings still unresolved backs off
 from six hours up to seven days. Temporary failures retry sooner. A new, dated
 TMDb change that identifies the same season or episode can wake the gap early.
-Existing queued entries gain source identifiers as they are reverified.
+A change to a competing TMDb episode ID can also wake a mapping conflict.
+When a fresh conflict check returns a partial season, a cached copy can preserve
+previous evidence but cannot resolve the conflict.
+
+MetaFusion saves newly recovered queue entries before starting an output write.
+It closes a retry only after the expected fields are present in the saved Kometa
+YAML or confirmed in Plex. If a run is interrupted during output, the next run
+can retry it. A missing, moved, or locked Plex episode keeps its retry queued if
+the expected fields could not be confirmed.
 
 When a queued retry is the only scheduled work and the source identity still
 matches Plex, a field gap uses the individual episode endpoint. A mapping
 conflict refreshes its affected season to verify uniqueness. This scoped
 path keeps the rest of the show untouched and doesn't reconcile inventory.
+In Plex mode the writer looks up the target episode by rating key when available,
+or reads only the relevant season when it has to resolve the slot.
 Older queue entries and shows with custom or ambiguous ordering use the
 regular path.
 
@@ -1017,7 +1028,9 @@ The **TMDb episode recovery** line counts lookups and fields recovered.
 **Queued episode recovery cost** reports show processing time and network
 attempts for queue-only work. **TMDb forced refresh triggers** separates
 provider changes, artwork confirmation, season premieres, episode retries,
-episode conflicts, and other explicit refreshes.
+episode conflicts, and other explicit refreshes. The cost lines also show HTTP
+attempts, cumulative network time and measured decoded response bytes by trigger.
+Cached and coalesced reads do not add network attempts.
 
 A confirmed HTTP 404 or 410 puts that artwork URL on a one-hour cooldown.
 An empty destination can try the next eligible candidate, and an existing

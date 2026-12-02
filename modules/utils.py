@@ -799,7 +799,7 @@ def asset_write_allowed(
     return True, "managed"
 
 
-def _canonical_upgrade_decision(
+def canonical_upgrade_decision(
     cached,
     new_image_data,
     *,
@@ -918,7 +918,7 @@ def smart_asset_upgrade(
         context["error"] = str(e)
         return False, "ERROR_IMAGE_COMPARE", context
 
-    canonical_decision = _canonical_upgrade_decision(
+    canonical_decision = canonical_upgrade_decision(
         cached if isinstance(cached, dict) else {},
         new_image_data,
         asset_type=asset_type,
@@ -1022,7 +1022,7 @@ def smart_season_asset_upgrade(
     season_entry = {}
     if isinstance(cached, dict) and season_number is not None:
         season_entry = (cached.get("seasons") or {}).get(str(season_number), {})
-    canonical_decision = _canonical_upgrade_decision(
+    canonical_decision = canonical_upgrade_decision(
         season_entry if isinstance(season_entry, dict) else {},
         new_image_data,
         asset_type="season",

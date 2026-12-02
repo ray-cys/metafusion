@@ -29,17 +29,21 @@ class PerformanceTracker:
             self._durations[str(name)] += max(0.0, float(seconds))
 
     @contextmanager
-    def tmdb_detail_attempt(self, kind, episode_gap_only=False):
+    def tmdb_detail_attempt(self, kind, episode_gap_only=False, refresh_reason=None):
         started = self._clock()
         try:
             yield
         finally:
-            self.increment(f"tmdb_detail_{kind}_attempts")
             elapsed = self._clock() - started
-            self.add_duration(f"tmdb_detail_{kind}", elapsed)
-            if episode_gap_only:
-                self.increment(f"episode_gap_only_{kind}_attempts")
-                self.add_duration(f"episode_gap_only_{kind}", elapsed)
+            if kind:
+                self.increment(f"tmdb_detail_{kind}_attempts")
+                self.add_duration(f"tmdb_detail_{kind}", elapsed)
+                if episode_gap_only:
+                    self.increment(f"episode_gap_only_{kind}_attempts")
+                    self.add_duration(f"episode_gap_only_{kind}", elapsed)
+            if refresh_reason:
+                self.add_duration("tmdb_refresh_reason_" + refresh_reason, elapsed)
+                self.increment("tmdb_refresh_attempts_" + refresh_reason)
 
     def record_episode_gap_item(self, episode_gap_only, seconds):
         if episode_gap_only:
@@ -185,6 +189,14 @@ def log_performance_summary(logger, tracker):
         logger.info("[Performance] TMDb forced refresh triggers | %s", format_fields(
             *((label, int(counters.get("tmdb_refresh_reason_" + name, 0))) for name, label in refresh_causes)
         ))
+        for name, label in refresh_causes:
+            if attempts := counters.get("tmdb_refresh_attempts_" + name):
+                logger.info("[Performance] TMDb forced refresh cost | %s", format_fields(
+                    ("Trigger", label), ("Attempts", attempts),
+                    ("Network time", f"{durations.get('tmdb_refresh_reason_' + name, 0):.2f}s"),
+                    ("Decoded bytes measured", int(counters.get("tmdb_refresh_bytes_" + name, 0))),
+                    ("Bodies measured", int(counters.get("tmdb_refresh_bodies_" + name, 0))),
+                ))
     logger.info(
         "[Performance] Queued episode recovery cost | %s",
         format_fields(
@@ -203,6 +215,7 @@ def log_performance_summary(logger, tracker):
             ("Compared", int(counters.get("artwork_quality_comparisons", 0))),
             ("Quality rejections", int(counters.get("artwork_quality_rejections", 0))),
             ("Repeat downloads avoided", int(counters.get("artwork_quality_rejections_reused", 0))),
+            ("Canonical downloads avoided", int(counters.get("artwork_canonical_downloads_avoided", 0))),
             ("Missing URL cooldown hits", int(counters.get("artwork_missing_url_cooldown_hits", 0))),
         ),
     )

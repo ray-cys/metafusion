@@ -1668,6 +1668,7 @@ async def metafusion_main(config, logger):
                         key = (scope["server_id"], scope["library_uuid"])
                         if retry_state is not None:
                             library_config["_provider_retry_state"] = retry_state
+                            library_config["_save_provider_retry_record"] = _save_provider_retry_record
                             library_config["_provider_retry_scope"] = tuple(map(str, key))
                             library_config["_episode_gap_due"] = retry_state.episodes.ratings.get(tuple(map(str, key)), ())
                         if not (targeted or explain_selection or execution.get("library_audit") or feature_flags.get("dry_run")):
@@ -2022,6 +2023,10 @@ def request_shutdown(_signum=None, _frame=None):
         ).start()
 
 
+def _save_provider_retry_record(key, record):
+    return save_application_record(key, record, path=STATE_DATABASE)
+
+
 def run_metafusion_job(config, logger, runtime_status=None):
     configure_reporting(config)
     global _active_loop, _active_task
@@ -2280,9 +2285,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 finally:
                     performance_tracker.add_duration("metadata_provenance", time.monotonic() - provenance_started)
                 try:
-                    config["_provider_retry_state"].save(
-                        lambda key, record: save_application_record(key, record, path=STATE_DATABASE), logger
-                    )
+                    config["_provider_retry_state"].save(_save_provider_retry_record, logger)
                     tmdb_maintenance = tmdb_response_cache.maintain()
                     state_maintenance = maintain_state_database()
                     retry_summary = retry_queue_summary()

@@ -239,7 +239,8 @@ async def tmdb_api_request(
         return {}
 
     cache_hash = _query_hash(url, query)
-    refreshed = config.get("_tmdb_refreshed_queries")
+    check_conflict = refresh_reason == "episode_conflict"
+    refreshed = None if check_conflict else config.get("_tmdb_refreshed_queries")
     cached_response, reuse, recent_refresh = (
         _cached_query(cache_hash, endpoint_or_url, refresh_cache, refreshed, refresh_window)
         if cache else (_CACHE_MISS, False, False)
@@ -290,7 +291,7 @@ async def tmdb_api_request(
     ).hexdigest()
     request_identity = (
         f"{cache_hash}:{int(bool(cache))}:{int(bool(refresh_cache))}:"
-        f"{int(bool(raw))}:{max_response_bytes}:{option_hash}"
+        f"{int(bool(raw))}:{max_response_bytes}:{int(check_conflict)}:{option_hash}"
     )
     if not _coalesced_owner:
         loop = asyncio.get_running_loop()
@@ -339,11 +340,12 @@ async def tmdb_api_request(
     if reuse:
         refreshed.discard(cache_hash)  # An expired or evicted refresh needs fresh validation.
     cache_enabled = config.get("tmdb_cache", {}).get("enabled", True)
+    forced_reason = (refresh_reason or "explicit") if refresh_cache and cache and cache_enabled else None
     if performance:
         if cache and cache_enabled:
             performance.increment("tmdb_forced_refreshes" if refresh_cache else "tmdb_cache_misses")
-            if refresh_cache:
-                performance.increment("tmdb_refresh_reason_" + (refresh_reason or "explicit"))
+            if forced_reason:
+                performance.increment("tmdb_refresh_reason_" + forced_reason)
         else:
             if cache:
                 purpose = "disabled"
@@ -369,7 +371,7 @@ async def tmdb_api_request(
                 performance.increment("tmdb_requests")
             async with get_tmdb_limiter():
                 async with runtime_slot(config, "tmdb") as concurrency:
-                    with performance.tmdb_detail_attempt(detail_kind, config.get("_episode_gap_only", False)) if detail_kind else nullcontext():
+                    with performance.tmdb_detail_attempt(detail_kind, config.get("_episode_gap_only", False), forced_reason) if performance and (detail_kind or forced_reason) else nullcontext():
                         async with session.get(url, params=query, **kwargs) as response:
                             if response.status == 200:
                                 if raw:
@@ -384,6 +386,9 @@ async def tmdb_api_request(
                                         kind = "artwork" if raw else "json"
                                         performance.increment(f"tmdb_response_{kind}_bytes", body_bytes)
                                         performance.increment("tmdb_response_bodies_measured")
+                                        if forced_reason:
+                                            performance.increment("tmdb_refresh_bytes_" + forced_reason, body_bytes)
+                                            performance.increment("tmdb_refresh_bodies_" + forced_reason)
                             elif response.status == 429:
                                 retry_after = min(
                                     60,
@@ -456,6 +461,9 @@ async def tmdb_api_request(
                     data, keep = protect_tmdb(config, endpoint_or_url, data, previous)
                     data, sections_ok = await repair_sections(config, endpoint_or_url, data, previous, params, session, tmdb_api_request)
                     keep = keep and sections_ok
+                if check_conflict and not keep:
+                    outcome(config, endpoint_or_url, "provider_unavailable")
+                    return None
                 if keep and isinstance(data, dict) and data and "images" in query.get("append_to_response", "").split(","):
                     data = {**data, "_metafusion_observation": str(time.time_ns())}
                 if cache and keep:

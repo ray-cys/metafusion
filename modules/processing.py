@@ -60,6 +60,7 @@ from modules.kometa import (
     normalize_metadata_order,
     remove_deprecated_metadata_fields,
     validate_metadata_document,
+    verify_kometa_snapshot,
     write_kometa_metadata,
 )
 from modules.utils import get_asset_path
@@ -431,6 +432,22 @@ def cleanup_inventory_errors(metadata, feature_flags):
             )
     return errors
 
+def _checkpoint_episode_recoveries(config, receipts):
+    if save_record := config.get("_save_provider_retry_record"):
+        config["_provider_retry_state"].checkpoint(receipts, save_record)
+
+
+def _confirmed_yaml_recoveries(document, recoveries):
+    for title, claims in recoveries:
+        seasons = document.get("metadata", {}).get(title, {}).get("seasons", {})
+        for (season, episode), (receipt, proof) in claims.items():
+            season_data = seasons.get(season, seasons.get(str(season), {}))
+            episodes = season_data.get("episodes", {})
+            entry = episodes.get(episode, episodes.get(str(episode), {}))
+            if all(entry.get(field) == value for field, value in proof.items()):
+                yield receipt
+
+
 async def process_item(
     plex_item, consolidated_metadata, config, feature_flags=None, existing_yaml_data=None,  library_name="Unknown",
     existing_assets=None, session=None, ignored_fields=None, incremental_fingerprint=None,
@@ -556,12 +573,26 @@ async def process_item(
         )
     if not isinstance(stats, dict):
         raise ItemProcessingError(f"Builder returned no result for {full_title}")
-    plex_result = await apply_plex_metadata(
-        plex_item,
-        stats.pop("plex_candidate", None),
-        item_config,
-        meta,
-    )
+    candidate = stats.pop("plex_candidate", None)
+    recoveries = stats.get("_episode_recoveries") or {}
+    if recoveries and candidate and effective_flags.get("plex_metadata"):
+        if not effective_flags.get("dry_run", False):
+            _checkpoint_episode_recoveries(item_config, [receipt for receipt, _ in recoveries.values()])
+        candidate["_episode_recovery_slots"] = {
+            f"episode:{season}:{episode}": {
+                ("originallyAvailableAt" if field == "originally_available" else field): value
+                for field, value in proof.items()
+            }
+            for (season, episode), (_, proof) in recoveries.items()
+        }
+    plex_result = await apply_plex_metadata(plex_item, candidate, item_config, meta)
+    if recoveries and mode_check(item_config, "plex"):
+        stats.pop("_episode_recoveries", None)
+        if confirmed := plex_result.get("confirmed_episode_recoveries"):
+            item_config["_provider_retry_state"].episodes.acknowledge(
+                receipt for (season, episode), (receipt, _) in recoveries.items()
+                if f"episode:{season}:{episode}" in confirmed
+            )
     stats["plex_metadata_writes"] = plex_result.get("writes", 0)
     if "episode_writes" in plex_result:
         stats["metadata_episodes_updated"] = plex_result["episode_writes"]
@@ -1226,6 +1257,7 @@ async def process_library(
         all_stats = []
         successful_retry_keys = set()
         pending_incremental = []
+        kometa_episode_recoveries = []
 
         async def process_and_collect(planned):
             nonlocal consolidated_metadata, output_changed, poster_size, background_size, season_poster_size, total_asset_size
@@ -1350,6 +1382,9 @@ async def process_library(
                             consolidated_metadata = {**existing_yaml_data, "metadata": destination}
                         destination[name] = copy.deepcopy(entry)
                         output_changed = True
+                recovery_title = stats.pop("_episode_recovery_title", None)
+                if verified := stats.pop("_episode_recoveries", None):
+                    kometa_episode_recoveries.append((recovery_title, verified))
                 if collect_item_results:
                     all_stats.append(stats)
                 file_counts_by_type.update(stats.get("file_counts_by_type", {}))
@@ -1687,39 +1722,39 @@ async def process_library(
         if library_filesize is not None:
             library_filesize[library_name] = total_asset_size
 
-        if (
-            mode_check(config, "kometa")
-            and not feature_flags["dry_run"]
-            and items
-            and output_changed
-        ):
-            try:
-                output_config = config.get("output", {})
-                write_kometa_metadata(
-                    output_path,
-                    consolidated_metadata,
-                    validate_schema=output_config.get("validate_schema", True),
-                    backup_count=output_config.get("backup_count", 3),
-                    library_type=library_type,
-                    expected_snapshot=output_snapshot,
-                )
-                log_processing_event(
-                    "processing_metadata_saved",
-                    library_name=library_name,
-                    output_path=output_path,
-                    changed_items=meta_downloaded + meta_upgraded,
-                    normalized_entries=normalized_metadata_order,
-                )
-            except Exception as e:
-                log_processing_event(
-                    "processing_failed_write_metadata",
-                    library_name=library_name,
-                    output_path=output_path,
-                    error=str(e),
-                )
-                raise LibraryProcessingError(
-                    f"Unable to save metadata file: {output_path}"
-                ) from e
+        if mode_check(config, "kometa") and not feature_flags["dry_run"] and items:
+            if output_changed or kometa_episode_recoveries:
+                try:
+                    receipts = list(_confirmed_yaml_recoveries(consolidated_metadata, kometa_episode_recoveries))
+                    if receipts:
+                        _checkpoint_episode_recoveries(config, receipts)
+                    if output_changed:
+                        output_config = config.get("output", {})
+                        write_kometa_metadata(
+                            output_path, consolidated_metadata,
+                            validate_schema=output_config.get("validate_schema", True),
+                            backup_count=output_config.get("backup_count", 3),
+                            library_type=library_type,
+                            expected_snapshot=output_snapshot,
+                        )
+                        log_processing_event(
+                            "processing_metadata_saved",
+                            library_name=library_name, output_path=output_path,
+                            changed_items=meta_downloaded + meta_upgraded,
+                            normalized_entries=normalized_metadata_order,
+                        )
+                    else:
+                        verify_kometa_snapshot(output_path, output_snapshot)
+                except Exception as e:
+                    log_processing_event(
+                        "processing_failed_write_metadata", library_name=library_name,
+                        output_path=output_path, error=str(e),
+                    )
+                    raise LibraryProcessingError(
+                        f"Unable to save metadata file: {output_path}"
+                    ) from e
+                if receipts:
+                    config["_provider_retry_state"].episodes.acknowledge(receipts)
         elif mode_check(config, "kometa") and feature_flags["dry_run"]:
             log_processing_event("processing_metadata_dry_run", library_name=library_name)
 
