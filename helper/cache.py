@@ -78,6 +78,11 @@ def set_cache_scope(server_id=None, library_uuid=None, library_name=None):
     )
 
 
+def current_cache_scope():
+    """Return the authoritative Plex library scope for the current task."""
+    return _cache_scope.get() or {}
+
+
 def reset_cache_scope(token):
     _cache_scope.reset(token)
 

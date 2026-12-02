@@ -975,6 +975,16 @@ The INFO hit rate is cache hits divided by hits plus ordinary misses. A cached 4
 
 Movie, show, and season detail requests include TMDb's image lists when the corresponding artwork is scheduled for evaluation. Metadata-only requests keep the same metadata fields and locale. They can reuse a fresh combined response from the same locale and artwork-language configuration. An artwork lookup always requires the image-bearing variant. For a TMDb change recheck, combined cache reuse also requires valid refresh evidence. Existing combined cache entries age out through normal cache retention.
 
+TV show lookups request content ratings and linked IDs. Season lookups use the
+episode metadata included in the season response, including each episode's crew.
+Image lists are included when artwork is due. Compatible cache entries from
+earlier builds can still serve these smaller requests.
+
+Coverage uses the Plex library being processed to identify field evidence.
+MetaFusion can recover older unscoped evidence when its durable item and TMDb
+identity still match the current inventory. Recovered evidence counts as
+verified on an earlier run.
+
 The **TMDb detail fetches** line reports HTTP attempts and elapsed time separately
 for movies, TV shows, TV seasons, and TV episodes and groups. Standard episode
 records arrive within season responses, so their fetch time appears under TV

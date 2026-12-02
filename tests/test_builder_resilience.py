@@ -1623,9 +1623,9 @@ def test_season_only_work_does_not_generate_metadata_or_other_artwork(
     assert set(result["season_poster_actions"]) == {0, 1}
     assert set(downloads) == {"/season-0.jpg", "/season-1.jpg"}
 
-    assert "images" not in requests["tv/200"]["append_to_response"]
+    assert requests["tv/200"]["append_to_response"] == "content_ratings,external_ids"
     for season in (0, 1):
-        assert requests[f"tv/200/season/{season}"]["append_to_response"] == "credits,images"
+        assert requests[f"tv/200/season/{season}"]["append_to_response"] == "images"
 
 
 def test_metadata_certifications_follow_configured_region_with_us_fallback():
@@ -1707,10 +1707,10 @@ def test_movie_metadata_request_keeps_locale_without_requesting_images(
     assert params["region"] == "US"
     assert params["append_to_response"] == "credits,release_dates,external_ids"
     assert "include_image_language" not in params
-    assert combined == {
+    assert combined == ({
         "append_to_response": "credits,release_dates,external_ids,images",
         "include_image_language": "en,zh,ja,null",
-    }
+    },)
 
 
 def test_movie_builder_rejects_a_resolved_but_inconsistent_tmdb_identity(

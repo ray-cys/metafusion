@@ -120,13 +120,13 @@ def test_detail_variants_share_combined_cache_in_one_direction(monkeypatch):
 
         response = TMDbResponse(payload=metadata)
         response.content.total_bytes = 123
-        assert await query(Session(response), simple, cache_superset_params=artwork) == metadata
+        assert await query(Session(response), simple, cache_superset_params=(artwork,)) == metadata
         assert await query(Session(TMDbResponse(payload=combined)), artwork) == combined
         # A distinct locale has its own entry. A combined cache row seeds the slim
         # query only for the same metadata locale and artwork-language variant.
         jp = {"language": "ja-JP"}
         assert await query(Session(TMDbResponse(payload=combined)), artwork | jp) == combined
-        assert await query(Session(), simple | jp, cache_superset_params=artwork) == metadata
+        assert await query(Session(), simple | jp, cache_superset_params=(artwork,)) == metadata
         assert await query(Session(), artwork | jp) == combined
 
     asyncio.run(run())
@@ -155,11 +155,11 @@ def test_combined_detail_cache_requires_fresh_proof_for_change_recheck(monkeypat
         assert await query("movie/9", Session(TMDbResponse(payload=combined)), artwork) == combined
         window["previous"].update(window["refreshed"])
         cfg["_tmdb_refreshed_queries"].clear()
-        assert await query("movie/9", Session(), simple, cache_superset_params=artwork) == {"id": 9}
+        assert await query("movie/9", Session(), simple, cache_superset_params=(artwork,)) == {"id": 9}
         window["evidence"]["movie/9"] = tmdb.time.time() + 1
         assert await query(
             "movie/9", Session(TMDbResponse(payload={"id": 9, "title": "Changed"})),
-            simple, cache_superset_params=artwork,
+            simple, cache_superset_params=(artwork,),
         ) == {"id": 9, "title": "Changed"}
         assert await query(
             "movie/9", Session(TMDbResponse(payload=combined)), artwork
@@ -167,7 +167,7 @@ def test_combined_detail_cache_requires_fresh_proof_for_change_recheck(monkeypat
         assert await query("movie/10", Session(TMDbResponse(status=404)), artwork) is None
         assert await query(
             "movie/10", Session(TMDbResponse(payload={"id": 10})),
-            simple, cache_superset_params=artwork,
+            simple, cache_superset_params=(artwork,),
         ) == {"id": 10}
 
     asyncio.run(run())
@@ -219,3 +219,36 @@ def test_detail_timing_counts_network_attempts_by_resource(monkeypatch, caplog):
         "Movies: 0.50s across 1 attempts | TV shows: 0.50s across 1 attempts | "
         "TV seasons: 1.00s across 2 attempts | TV episodes and groups: 1.50s across 3 attempts"
     ) in caplog.text
+
+
+def test_shrunk_season_variants_reuse_only_compatible_responses(monkeypatch):
+    from modules.builder import _tmdb_detail_options
+
+    monkeypatch.setattr(tmdb, "tmdb_response_cache", Cache())
+    cfg = _tmdb_config()
+    cfg["_provider_shapes"] = {}
+    route = "tv/5/season/1"
+    old = {"append_to_response": "credits,images", "include_image_language": tmdb.artwork_language_codes(cfg)}
+    metadata = {"id": 20, "episodes": [{"episode_number": 1, "crew": [{"name": "Example"}]}]}
+    images = {"posters": []}
+    combined = {**metadata, "credits": {"crew": []}, "images": images}
+
+    async def run():
+        await tmdb.tmdb_api_request(cfg, route, params=old, session=Session(TMDbResponse(payload=combined)))
+        for needs_art in (False, True):
+            options = _tmdb_detail_options(cfg, "", artwork=needs_art, previous_sections="credits")
+            value = await tmdb.tmdb_api_request(cfg, route, session=Session(), **options)
+            assert value == (metadata | {"images": images} if needs_art else metadata)
+        cfg["_lookup_outcomes"] = {}
+        thin = _tmdb_detail_options(cfg, "", artwork=False, previous_sections="credits")
+        assert "append_to_response" not in thin["params"]
+        for _ in range(2):
+            assert await tmdb.tmdb_api_request(
+                cfg, route, session=Session(TMDbResponse(payload=metadata)), refresh_cache=True, **thin,
+            ) == metadata
+        assert f"{route}/credits" not in cfg["_lookup_outcomes"]
+
+    asyncio.run(run())
+    counters = cfg["_performance_tracker"].snapshot()["counters"]
+    assert counters["tmdb_requests"] == 3
+    assert counters["tmdb_combined_cache_hits"] == 2

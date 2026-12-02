@@ -747,7 +747,10 @@ def _record_artwork_gap(
 
 
 def _metadata_sections_ready(config, kind, identifier, meta, title):
-    sections = ("release_dates" if kind == "movie" else "content_ratings", "credits", "external_ids")
+    sections = (
+        ("release_dates", "credits", "external_ids")
+        if kind == "movie" else ("content_ratings", "external_ids")
+    )
     unavailable = [name for name in sections if config.get("_lookup_outcomes", {}).get(
         f"{kind}/{identifier}/{name}") == "provider_unavailable"]
     if unavailable:
@@ -1635,20 +1638,31 @@ def tv_plex_candidate(metadata, seasons, countries=None):
     }
 
 
-def _tmdb_detail_options(config, sections, *, artwork):
+def _tmdb_detail_options(config, sections, *, artwork, previous_sections=None):
     params = {
-        "append_to_response": sections,
         "language": config.get("tmdb", {}).get("language", "en-US"),
         "region": config.get("tmdb", {}).get("region", "US"),
     }
-    artwork_params = {
-        "append_to_response": f"{sections},images",
-        "include_image_language": artwork_language_codes(config),
+    image_languages = artwork_language_codes(config)
+    image_query = {
+        "append_to_response": f"{sections},images" if sections else "images",
+        "include_image_language": image_languages,
     }
+    compatible = []
     if artwork:
-        params.update(artwork_params)
-        return {"params": params}
-    return {"params": params, "cache_superset_params": artwork_params}
+        params.update(image_query)
+    else:
+        if sections:
+            params["append_to_response"] = sections
+        compatible.append(image_query)
+    if previous_sections:
+        if not artwork:
+            compatible.append({"append_to_response": previous_sections})
+        compatible.append({
+            "append_to_response": f"{previous_sections},images",
+            "include_image_language": image_languages,
+        })
+    return {"params": params, "cache_superset_params": tuple(compatible)}
 
 
 async def tmdb_details_with_recovery(
@@ -1661,7 +1675,7 @@ async def tmdb_details_with_recovery(
     title=None,
     year=None,
     params=None,
-    cache_superset_params=None,
+    cache_superset_params=(),
     session=None,
     authoritative=False,
 ):
@@ -2840,7 +2854,8 @@ async def _build_tv(
         title=title,
         year=year,
         **_tmdb_detail_options(
-            config, "credits,keywords,content_ratings,external_ids", artwork=run_poster or run_background
+            config, "content_ratings,external_ids", artwork=run_poster or run_background,
+            previous_sections="credits,keywords,content_ratings,external_ids",
         ),
         session=session,
         authoritative=bool(meta and meta.get("manual_identity_override")),
@@ -3132,7 +3147,8 @@ async def _build_tv(
             **({"refresh_cache": True} if str(season_number) in premiere_due else {}),
             **_tmdb_detail_options(
                 config,
-                "credits",
+                "",
+                previous_sections="credits",
                 artwork=(
                     use_season_artwork
                     and season_number in artwork_season_numbers

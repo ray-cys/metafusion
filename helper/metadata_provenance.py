@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+from helper.cache import current_cache_scope
 from helper.identity import cache_key_for_meta
 
 _KOMETA_UNORDERED_FIELDS = {
@@ -121,17 +122,21 @@ def provenance_record(
 ):
     """Build the normalized record accepted by the durable provenance ledger."""
     identity = identity if isinstance(identity, dict) else {}
+    scope = current_cache_scope()
+    if scope.get("server_id") == "unknown":
+        scope = {}
     normalized_child = str(child_key or "item")
     normalized_field = str(field_name or "unknown")
     return {
         "cache_key": str(identity.get("cache_key") or cache_key_for_meta(identity)),
-        "server_id": str(identity.get("server_id") or "unknown"),
+        "server_id": str(scope.get("server_id") or identity.get("server_id") or "unknown"),
         "library_uuid": str(
-            identity.get("library_uuid")
+            scope.get("library_uuid")
+            or identity.get("library_uuid")
             or identity.get("library_name")
             or "unknown"
         ),
-        "library_name": str(identity.get("library_name") or "Unknown library"),
+        "library_name": str(scope.get("library_name") or identity.get("library_name") or "Unknown library"),
         "rating_key": str(
             identity.get("rating_key")
             or identity.get("ratingKey")

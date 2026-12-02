@@ -100,6 +100,7 @@ class LibrarySample:
     batch: list
     probes: dict
     obsolete: set
+    recovered_provenance: set
 
 
 def probe_posters(sample, cursor, revisits, settings):
@@ -128,14 +129,50 @@ def probe_posters(sample, cursor, revisits, settings):
     )
 
 
+def _recover_provenance(db, scope, target, inventory):
+    """Reuse old, unscoped evidence only for the same current item and source."""
+    fields = defaultdict(dict)
+    identities = set()
+    if scope[0] == "unknown" or not inventory:
+        return fields, identities
+    active = {str(row["rating_key"]): row for row in inventory}
+    for row in db.execute(
+        """
+        SELECT p.cache_key, p.rating_key, p.media_type, p.tmdb_id,
+               p.child_key, p.field_name, p.action, p.value_fingerprint
+        FROM media_state m
+        JOIN metadata_field_provenance p ON p.cache_key=m.cache_key
+          AND p.rating_key=m.rating_key AND p.media_type=m.media_type
+          AND p.tmdb_id=m.tmdb_id
+        WHERE m.server_id=? AND m.library_uuid=? AND p.target=?
+          AND lower(p.library_name) IN ('unknown', 'unknown library')
+          AND p.server_id='unknown'
+          AND (lower(p.library_uuid) IN ('unknown', 'unknown library') OR p.library_uuid=m.library_uuid)
+          AND p.tmdb_id != ''
+        """,
+        (*scope, target),
+    ):
+        rating = row["rating_key"]
+        item = active.get(rating)
+        if not item or item["media_type"] != row["media_type"]:
+            continue
+        source_id = item.get("tmdb_id")
+        if source_id and str(source_id) != row["tmdb_id"]:
+            continue
+        fields[rating][row["child_key"] + "/" + row["field_name"].removesuffix(".sync")] = field_state(dict(row))
+        identities.add((row["cache_key"], target, rating, row["tmdb_id"]))
+    return fields, identities
+
+
 def prepare_coverage(db, config):
     plans = {}
     if not config.get("_coverage_inventory"):
         return plans
     mode = config.get("settings", {}).get("mode", "kometa").lower()
+    target = "plex_api" if mode == "plex" else "kometa_yaml"
     current = defaultdict(dict)
     for row in config.get("_metadata_provenance_records", []):
-        if row["target"] == ("plex_api" if mode == "plex" else "kometa_yaml"):
+        if row["target"] == target:
             field = row["field_name"].removesuffix(".sync")
             current[row["library_name"], str(row["rating_key"])][row["child_key"] + "/" + field] = (
                 field_state(row)
@@ -154,6 +191,7 @@ def prepare_coverage(db, config):
                 args,
             )
         }
+        recovered_fields, recovered_provenance = _recover_provenance(db, args[1:], target, inventory)
         managed = _managed_outputs(db, args[1:])
         stored = {}
         sample = []
@@ -183,6 +221,8 @@ def prepare_coverage(db, config):
             children = saved.get("children", {})
             fields = saved.setdefault("fields", {})
             posters = saved.setdefault("posters", {})
+            for field, state in recovered_fields.get(rating, {}).items():
+                fields.setdefault(field, state)
             fields.update(current[key])
             posters.update(observation.get("posters", {}))
             for output in expected_fields(mode, record["media_type"], children, flags, allowed):
@@ -242,6 +282,7 @@ def prepare_coverage(db, config):
             batch,
             probes,
             evidence.keys() - stored.keys(),
+            recovered_provenance,
         )
     return plans
 
@@ -250,6 +291,17 @@ def collect_coverage(db, config, plans):
     result = {}
     for library, plan in plans.items():
         args, stored, counts = plan.args, plan.stored, plan.counts
+        db.executemany(
+            """
+            UPDATE metadata_field_provenance
+            SET server_id=?, library_uuid=?, library_name=?
+            WHERE cache_key=? AND target=? AND rating_key=? AND tmdb_id=?
+              AND lower(library_name) IN ('unknown', 'unknown library')
+              AND server_id='unknown'
+              AND (lower(library_uuid) IN ('unknown', 'unknown library') OR library_uuid=?)
+            """,
+            ((*args[1:], library, *identity, args[2]) for identity in plan.recovered_provenance),
+        )
         managed = _managed_outputs(db, args[1:])
         queue = read_queue(db, args)
         original = dict(queue)

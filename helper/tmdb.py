@@ -178,7 +178,7 @@ async def tmdb_api_request(
     config, endpoint_or_url, params=None, retries=3, delay=2, backoff_factor=2, api_key=None,
     language=None, region=None, cache=True, raw=False, session=None,
     max_response_bytes=None, include_locale=True, refresh_cache=None,
-    _coalesced_owner=False, section_repair=False, cache_superset_params=None, **kwargs,
+    _coalesced_owner=False, section_repair=False, cache_superset_params=(), **kwargs,
 ):
     performance = tracker_for(config)
     change_feed_refresh = kwargs.pop("_change_feed_refresh", False)
@@ -235,17 +235,23 @@ async def tmdb_api_request(
         _cached_query(cache_hash, endpoint_or_url, refresh_cache, refreshed, refresh_window)
         if cache else (_CACHE_MISS, False, False)
     )
-    superset_hash = None
-    if cache and cache_superset_params and cached_response is _CACHE_MISS:
-        superset_hash = _query_hash(url, query | cache_superset_params)
-        combined, combined_reuse, combined_recent = _cached_query(
-            superset_hash, endpoint_or_url, refresh_cache, refreshed, refresh_window
-        )
-        if _positive_details(combined):
-            cached_response = {key: value for key, value in combined.items() if key != "images"}
+    superset_hashes = []
+    if cache and cached_response is _CACHE_MISS:
+        for superset_params in cache_superset_params:
+            superset_hash = _query_hash(url, query | superset_params)
+            superset_hashes.append(superset_hash)
+            combined, combined_reuse, combined_recent = _cached_query(
+                superset_hash, endpoint_or_url, refresh_cache, refreshed, refresh_window
+            )
+            if not _positive_details(combined):
+                continue
+            requested = set(query.get("append_to_response", "").split(","))
+            extra_sections = set(superset_params["append_to_response"].split(",")) - requested
+            cached_response = {key: value for key, value in combined.items() if key not in extra_sections}
             reuse, recent_refresh = combined_reuse, combined_recent
             if performance:
                 performance.increment("tmdb_combined_cache_hits")
+            break
     if cached_response is not _CACHE_MISS:
         if performance:
             performance.increment("tmdb_cache_hits")
@@ -430,7 +436,9 @@ async def tmdb_api_request(
                 keep = True
                 if cache and not raw and "_provider_shapes" in config:
                     previous = tmdb_response_cache.get(cache_hash)
-                    if not _positive_details(previous) and superset_hash is not None:
+                    for superset_hash in superset_hashes:
+                        if _positive_details(previous):
+                            break
                         previous = tmdb_response_cache.get(superset_hash)
                     data, keep = protect_tmdb(config, endpoint_or_url, data, previous)
                     data, sections_ok = await repair_sections(config, endpoint_or_url, data, previous, params, session, tmdb_api_request)

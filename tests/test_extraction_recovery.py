@@ -81,14 +81,17 @@ def test_cached_partial_payload_repaired_and_saved(monkeypatch):
     asyncio.run(request())
 
 
-@pytest.mark.parametrize("kind", ["movie", "tv"])
-def test_incomplete_sections_defer_metadata_even_with_artwork_enabled(monkeypatch, tmp_path, kind):
+@pytest.mark.parametrize(
+    ("kind", "section", "expected"),
+    [("movie", "credits", "deferred"), ("tv", "content_ratings", "deferred"), ("tv", "credits", "downloaded")],
+)
+def test_incomplete_sections_defer_metadata_even_with_artwork_enabled(monkeypatch, tmp_path, kind, section, expected):
     _patch_identity(monkeypatch)
     config = _config(tmp_path)
     config.update(
         _artwork_gaps=[],
         _lookup_outcomes={
-            f"{kind}/{100 if kind == 'movie' else 200}/credits": "provider_unavailable"
+            f"{kind}/{100 if kind == 'movie' else 200}/{section}": "provider_unavailable"
         },
     )
 
@@ -112,8 +115,9 @@ def test_incomplete_sections_defer_metadata_even_with_artwork_enabled(monkeypatc
             session=object(),
         )
     )
-    assert stats["metadata_action"] == stats["poster_action"] == "deferred"
-    assert doc == {"metadata": {}}
+    assert stats["metadata_action"] == expected
+    assert stats["poster_action"] == "deferred"
+    assert bool(doc["metadata"]) == (expected == "downloaded")
     assert all(g["category"] == "provider_unavailable" for g in config["_artwork_gaps"])
 
 
@@ -272,3 +276,55 @@ def test_field_expectations_follow_enabled_outputs():
         ("source_missing", "source_missing"),
     ]:
         assert extraction_coverage.field_state({"action": action}) == status
+
+
+def test_unscoped_field_evidence_recovers_only_current_matching_items(tmp_path):
+    from helper.cache import reset_cache_scope, set_cache_scope
+    from helper.metadata_provenance import provenance_record
+
+    path = tmp_path / "state"
+    db = state_db._connect(path)
+    def field(rating, tmdb_id):
+        return provenance_record(
+            {"ratingKey": rating, "tmdb_id": tmdb_id, "title": "Example", "library_type": "tv"},
+            target="kometa_yaml", child_key="item", field_name="summary",
+            source_provider="TMDb", action="unchanged", policy="kometa_merge",
+            reason="Same value", value="Existing summary",
+        )
+
+    db.executemany(
+        "INSERT INTO media_state(cache_key,server_id,library_uuid,rating_key,media_type,tmdb_id,payload) "
+        "VALUES(?, 'server', 'library', ?, 'tv', ?, '{}')",
+        [(f"tv:plex:{rating}", str(rating), str(tmdb_id)) for rating, tmdb_id in ((1, 101), (2, 102), (3, 103), (4, 104))],
+    )
+    db.commit()
+    state_db.save_metadata_provenance(
+        [field(1, 101), field(2, 102), field(3, 999), field(4, 104)], path=path,
+    )
+    token = set_cache_scope("server", "library", "Shows")
+    try:
+        current = field(1, 101)
+        assert (current["server_id"], current["library_uuid"], current["library_name"]) == ("server", "library", "Shows")
+    finally:
+        reset_cache_scope(token)
+
+    config = {
+        "_coverage_inventory": {"Shows": [
+            {"rating_key": str(rating), "tmdb_id": str(tmdb_id), "media_type": "tv"}
+            for rating, tmdb_id in ((1, 101), (2, 555), (3, 103))
+        ]},
+        "_findings_scopes": {"Shows": {"server_id": "server", "library_uuid": "library"}},
+    }
+    assert extraction_coverage._recover_provenance(
+        db, ("unknown", "library"), "kometa_yaml", config["_coverage_inventory"]["Shows"],
+    ) == ({}, set())
+    plans = extraction_coverage.prepare_coverage(db, config)
+    assert plans["Shows"].recovered_provenance == {("tv:plex:1", "kometa_yaml", "1", "101")}
+    with db:
+        result = extraction_coverage.collect_coverage(db, config, plans)
+    assert result["Shows"]["fields"]["previously_verified"] == 1
+    assert dict(db.execute("SELECT rating_key, library_name FROM metadata_field_provenance")) == {
+        "1": "Shows", "2": "Unknown library", "3": "Unknown library", "4": "Unknown library",
+    }
+    assert not extraction_coverage.prepare_coverage(db, config)["Shows"].recovered_provenance
+    db.close()

@@ -10,8 +10,6 @@ import yaml
 from helper.io import atomic_write_json
 from modules.kometa import validate_metadata_document, write_kometa_metadata
 
-CAPABILITY_VERSION = 1
-
 
 def record_generated_definition(config, media_type, key, entry):
     if config.get("settings", {}).get("mode", "kometa").lower() != "kometa":
