@@ -2088,6 +2088,11 @@ async def _build_movie(
                 merged=merged_entry,
             )
         changes = recursive_season_diff(existing_metadata, merged_entry)
+        if existing_metadata and mode_check(config, "kometa"):
+            result["kometa_coverage_delta"] = (
+                kometa_coverage_delta(existing_metadata, merged_entry)
+                if changes else {"new_episodes": 0, "lost_fields": 0}
+            )
         if changes:
             consolidated_metadata["metadata"][full_title] = merged_entry
             metadata_changed = True

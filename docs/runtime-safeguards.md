@@ -342,3 +342,11 @@ Cleanup requires a complete validated processing inventory.
 A decline in show coverage during a Kometa update can reflect an added episode
 with incomplete source data. The log distinguishes this from the loss of
 previously populated fields in the generated YAML.
+
+Kometa movie updates also distinguish a drop in source coverage from populated
+fields removed from the output. Movie coverage has no episode component.
+
+Plex discovery reads the edition from the library listing. A blank edition
+does not trigger a separate item request. Named editions remain available for
+identity and ownership checks. Full scans still obtain detailed Plex objects
+and verify inventory before cleanup.

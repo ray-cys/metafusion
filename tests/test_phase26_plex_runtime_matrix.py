@@ -231,3 +231,25 @@ def test_selected_plex_fetch_rejects_missing_objects():
     section = SimpleNamespace(title="Movies", _server=SimpleNamespace(fetchItems=lambda *_a, **_k: []))
     with pytest.raises(RuntimeError, match="changed during loading"):
         asyncio.run(plex.load_selected_plex_items(section, ["1"], {}))
+
+
+def test_inventory_reads_listed_editions_without_lazy_detail_reload():
+    from xml.etree.ElementTree import Element
+
+    class Listing(SimpleNamespace):
+        def __getattribute__(self, name):
+            if name in {"edition", "editionTitle"}:
+                raise AssertionError("discovery attempted an edition reload")
+            return super().__getattribute__(name)
+
+    for attributes, expected in [
+        ({}, None),
+        ({"editionTitle": "IMAX"}, "IMAX"),
+        ({"edition": "Director's Cut"}, "Director's Cut"),
+    ]:
+        item = Listing(ratingKey="12", title="Example", year=2026, type="movie",
+                       guids=["tmdb://8"], media=[], _data=Element("Video", attributes))
+        record = plex.plex_inventory_record(item)
+        assert record["edition"] == expected
+        assert record["tmdb_id"] == "8"
+        assert plex.plex_listed_edition(plex.plex_planning_item(record)) == expected

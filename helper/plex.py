@@ -608,6 +608,14 @@ def _library_total(section):
         return None
 
 
+def plex_listed_edition(item):
+    """Read an edition already present in a Plex listing without a detail reload."""
+    fields = vars(item)
+    data = fields.get("_data")
+    listed_edition = (data.get("editionTitle") or data.get("edition")) if data is not None else None
+    return listed_edition or fields.get("editionTitle") or fields.get("edition")
+
+
 def plex_inventory_record(item):
     """Keep only fields needed for cross-library identity reconciliation."""
     ids = _external_ids(item)
@@ -637,8 +645,7 @@ def plex_inventory_record(item):
         "title": getattr(item, "title", None),
         "year": getattr(item, "year", None),
         "media_type": media_type,
-        "edition": getattr(item, "editionTitle", None)
-        or getattr(item, "edition", None),
+        "edition": plex_listed_edition(item),
         "tmdb_id": ids.get("tmdb"),
         "tvdb_id": ids.get("tvdb"),
         "imdb_id": ids.get("imdb"),

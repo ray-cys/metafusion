@@ -41,7 +41,7 @@ from helper.logging import (
 )
 from helper.managed_poster_repair import repair_paths
 from helper.performance import tracker_for
-from helper.plex import get_plex_metadata, plex_operation
+from helper.plex import get_plex_metadata, plex_listed_edition, plex_operation
 from helper.plex_metadata import apply_plex_metadata
 from helper.report_identity import item_report_record
 from helper.state_db import (
@@ -1109,8 +1109,7 @@ async def process_library(
                 "library_type": (getattr(item, "type", None) or "").lower(),
                 "library_name": library_name,
                 "ratingKey": getattr(item, "ratingKey", None),
-                "edition_title": getattr(item, "editionTitle", None)
-                or getattr(item, "edition", None),
+                "edition_title": plex_listed_edition(item),
             }
             for item in all_items
         ]
