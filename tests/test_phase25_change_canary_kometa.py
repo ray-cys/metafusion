@@ -911,3 +911,29 @@ def test_successful_job_commits_canary_and_change_checkpoint_last(monkeypatch, t
     config["settings"]["dry_run"] = False
     assert metafusion.run_metafusion_job(config, metafusion.logging.getLogger("phase25"))
     assert [record[0] for record in committed] == ["canary", "tmdb"]
+
+
+def test_change_checkpoint_only_carries_recent_same_day_refresh_evidence(tmp_path, monkeypatch):
+    clock = datetime(2026, 12, 2, 2, tzinfo=UTC)
+    now = clock.timestamp()
+    monkeypatch.setattr(tmdb_changes.time, "time", lambda: now)
+    db = tmp_path / "state"
+    initial = {"status": "baseline_full_scan", "checkpoint_candidate": clock.isoformat()}
+    assert tmdb_changes.commit_tmdb_change_checkpoint(initial, {}, path=db)
+
+    def plan(date):
+        return tmdb_changes.prepare_tmdb_change_plan({}, {"Movies": False}, now=date, path=db)
+
+    window = plan(clock)
+    window["refresh_window"]["refreshed"].update(
+        current=now, expired=now - tmdb_changes.CHANGE_REFRESH_REUSE_SECONDS - 1, malformed="invalid"
+    )
+    assert tmdb_changes.commit_tmdb_change_checkpoint(window, {}, path=db)
+    assert plan(clock)["refresh_window"]["previous"] == {"current": now}
+    assert plan(clock + timedelta(days=1))["refresh_window"]["previous"] == {}
+    from helper.state_db import save_application_record
+    save_application_record(tmdb_changes.CHANGE_STATE_KEY, {
+        "completed_at": clock.isoformat(), "refresh_end_date": clock.date().isoformat(),
+        "refresh_queries": [],
+    }, path=db)
+    assert plan(clock)["refresh_window"]["previous"] == {}
