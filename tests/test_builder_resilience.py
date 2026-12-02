@@ -1563,6 +1563,11 @@ def test_season_only_work_does_not_generate_metadata_or_other_artwork(
     monkeypatch, tmp_path
 ):
     downloads = []
+    requests = {}
+
+    async def request(_config, endpoint, params=None, **_kwargs):
+        requests[endpoint] = params
+        return tmdb_response_cache.get(endpoint)
 
     async def cache_write(*_args, **_kwargs):
         return None
@@ -1574,6 +1579,7 @@ def test_season_only_work_does_not_generate_metadata_or_other_artwork(
 
     monkeypatch.setattr(builder, "meta_cache_async", cache_write)
     monkeypatch.setattr(builder, "download_poster", download)
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
     monkeypatch.setattr(
         builder,
         "smart_season_asset_upgrade",
@@ -1606,6 +1612,10 @@ def test_season_only_work_does_not_generate_metadata_or_other_artwork(
     assert result["background_action"] == "not_due"
     assert set(result["season_poster_actions"]) == {0, 1}
     assert set(downloads) == {"/season-0.jpg", "/season-1.jpg"}
+
+    assert "images" not in requests["tv/200"]["append_to_response"]
+    for season in (0, 1):
+        assert requests[f"tv/200/season/{season}"]["append_to_response"] == "credits,images"
 
 
 def test_metadata_certifications_follow_configured_region_with_us_fallback():
@@ -1650,13 +1660,13 @@ def test_artwork_fallback_languages_do_not_replace_metadata_language():
     assert config["tmdb"]["language"] == "en-US"
 
 
-def test_movie_request_keeps_metadata_language_while_including_artwork_fallbacks(
+def test_movie_metadata_request_keeps_locale_without_requesting_images(
     monkeypatch, tmp_path
 ):
     requests = []
 
-    async def request(_config, endpoint, params=None, **_kwargs):
-        requests.append((endpoint, params))
+    async def request(_config, endpoint, params=None, cache_superset_params=None, **_kwargs):
+        requests.append((endpoint, params, cache_superset_params))
         return movie_details()
 
     async def no_cache_write(*_args, **_kwargs):
@@ -1681,11 +1691,16 @@ def test_movie_request_keeps_metadata_language_while_including_artwork_fallbacks
         )
     )
 
-    endpoint, params = requests[0]
+    endpoint, params, combined = requests[0]
     assert endpoint == "movie/100"
     assert params["language"] == "en-US"
     assert params["region"] == "US"
-    assert params["include_image_language"] == "en,zh,ja,null"
+    assert params["append_to_response"] == "credits,release_dates,external_ids"
+    assert "include_image_language" not in params
+    assert combined == {
+        "append_to_response": "credits,release_dates,external_ids,images",
+        "include_image_language": "en,zh,ja,null",
+    }
 
 
 def test_movie_builder_rejects_a_resolved_but_inconsistent_tmdb_identity(

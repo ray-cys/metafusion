@@ -120,6 +120,15 @@ def log_performance_summary(logger, tracker):
         ),
     )
     logger.info(
+        "[Performance] TMDb response bodies | %s",
+        format_fields(
+            ("Decoded JSON bytes", f"{int(counters.get('tmdb_response_json_bytes', 0)):,}"),
+            ("Artwork bytes", f"{int(counters.get('tmdb_response_artwork_bytes', 0)):,}"),
+            ("Measured responses", int(counters.get("tmdb_response_bodies_measured", 0))),
+            ("Combined cache hits", int(counters.get("tmdb_combined_cache_hits", 0))),
+        ),
+    )
+    logger.info(
         "[Performance] TMDb uncached lookups | %s",
         format_fields(*[(label, int(counters.get("tmdb_uncached_" + key, 0)))
                         for key, label in (("artwork", "Artwork"), ("changes", "Change tracking"),

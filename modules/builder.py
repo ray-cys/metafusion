@@ -1635,6 +1635,22 @@ def tv_plex_candidate(metadata, seasons, countries=None):
     }
 
 
+def _tmdb_detail_options(config, sections, *, artwork):
+    params = {
+        "append_to_response": sections,
+        "language": config.get("tmdb", {}).get("language", "en-US"),
+        "region": config.get("tmdb", {}).get("region", "US"),
+    }
+    artwork_params = {
+        "append_to_response": f"{sections},images",
+        "include_image_language": artwork_language_codes(config),
+    }
+    if artwork:
+        params.update(artwork_params)
+        return {"params": params}
+    return {"params": params, "cache_superset_params": artwork_params}
+
+
 async def tmdb_details_with_recovery(
     config,
     media_type,
@@ -1645,6 +1661,7 @@ async def tmdb_details_with_recovery(
     title=None,
     year=None,
     params=None,
+    cache_superset_params=None,
     session=None,
     authoritative=False,
 ):
@@ -1656,6 +1673,7 @@ async def tmdb_details_with_recovery(
             config,
             f"{normalized_type}/{candidate_id}",
             params=params,
+            cache_superset_params=cache_superset_params,
             session=session,
         )
 
@@ -1846,12 +1864,9 @@ async def _build_movie(
         imdb_id=imdb_id,
         title=title,
         year=year,
-        params={
-            "append_to_response": "credits,release_dates,external_ids,images",
-            "language": config.get("tmdb", {}).get("language", "en-US"),
-            "region": config.get("tmdb", {}).get("region", "US"),
-            "include_image_language": artwork_language_codes(config),
-        },
+        **_tmdb_detail_options(
+            config, "credits,release_dates,external_ids", artwork=run_poster or run_background
+        ),
         session=session,
         authoritative=bool(meta and meta.get("manual_identity_override")),
     )
@@ -2824,12 +2839,9 @@ async def _build_tv(
         tvdb_id=tvdb_id,
         title=title,
         year=year,
-        params={
-            "append_to_response": "credits,keywords,content_ratings,external_ids,images",
-            "language": config.get("tmdb", {}).get("language", "en-US"),
-            "region": config.get("tmdb", {}).get("region", "US"),
-            "include_image_language": artwork_language_codes(config),
-        },
+        **_tmdb_detail_options(
+            config, "credits,keywords,content_ratings,external_ids", artwork=run_poster or run_background
+        ),
         session=session,
         authoritative=bool(meta and meta.get("manual_identity_override")),
     )
@@ -3068,10 +3080,13 @@ async def _build_tv(
         )
     }
     selected_seasons = config.get("_repair_seasons", config.get("_premiere_seasons", plex_season_numbers))
+    artwork_season_numbers = plex_season_numbers.intersection(selected_seasons)
     artwork_season_infos = [
         season_info_by_number.get(number, {"season_number": number})
-        for number in sorted(plex_season_numbers.intersection(selected_seasons))
+        for number in sorted(artwork_season_numbers)
     ]
+    use_season_artwork = bool(feature_flags and feature_flags.get("season", True))
+    excluded_seasons = set(config.get("_excluded_seasons", set()))
     if mapped_inventory_seasons:
         log_builder_event(
             "builder_split_series_mapping",
@@ -3119,10 +3134,16 @@ async def _build_tv(
             config,
             f"tv/{source_tmdb_id}/season/{source_season_number}",
             **({"refresh_cache": True} if str(season_number) in premiere_due else {}),
-            params={
-                "append_to_response": "credits,images",
-                "include_image_language": artwork_language_codes(config),
-            },
+            **_tmdb_detail_options(
+                config,
+                "credits",
+                artwork=(
+                    use_season_artwork
+                    and season_number in artwork_season_numbers
+                    and season_number not in excluded_seasons
+                    and source_season_number == default_source_season
+                ),
+            ),
             session=session,
         )
         if season_details:
@@ -4050,7 +4071,7 @@ async def _build_tv(
         season_poster_size = 0
         season_number = season_info.get("season_number")
         nonlocal season_poster_actions
-        if int(season_number) in set(config.get("_excluded_seasons", set())):
+        if int(season_number) in excluded_seasons:
             season_poster_actions[season_number] = "not_due"
             return
         
@@ -4329,7 +4350,7 @@ async def _build_tv(
         process_tv_poster,
         process_tv_background,
     ]
-    if feature_flags and feature_flags.get("season", True):
+    if use_season_artwork:
         for season_info in artwork_season_infos:
             season_number = season_info.get("season_number")
             if season_number is not None:
@@ -4342,8 +4363,7 @@ async def _build_tv(
         config=config,
     )
     if (
-        feature_flags
-        and feature_flags.get("season", True)
+        use_season_artwork
         and not feature_flags.get("dry_run", False)
         and "_repair_seasons" not in config
         and meta.get("child_inventory_complete", True)
