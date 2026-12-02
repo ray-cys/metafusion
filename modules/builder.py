@@ -54,6 +54,7 @@ from helper.provider_mappings import (
     resolve_split_series_mapping,
     reviewed_episode_bindings,
 )
+from helper.provider_retry import held_episode_output
 from helper.report_identity import item_report_record
 from helper.runtime import DiskPressureError
 from helper.state_db import resolve_identity_reviews, save_identity_binding
@@ -2939,7 +2940,14 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
     inventory = meta.get("seasons_episodes") or {}
     evidence = meta.get("episode_evidence") or {}
     season_documents = {}
-    for _, row in rows:
+    output_only = {}
+    for key, row in rows:
+        hold_slot = tuple(row.get("slot", ()))
+        if not kometa and row.get("language") == language and row.get("policy_hold") and row["source"][0] == tmdb_id:
+            proof = held_episode_output(row, evidence.get(hold_slot, {}))
+            if proof and hold_slot[1] in inventory.get(hold_slot[0], ()) and hold_slot[0] not in config.get("_excluded_seasons", ()):
+                output_only[key] = proof
+                continue
         if (not row.get("direct") or row["source"][0] != tmdb_id or row["language"] != language
                 or any(peer[0] != tmdb_id for peer in row.get("related_slots", ()))):
             return None
@@ -2958,9 +2966,12 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
     budget = config.setdefault("_tmdb_episode_detail_budget", [EPISODE_DETAIL_JOB_LIMIT])
     routes = {
         (row["source"][0], row["target"][0], None if row["kind"] == "conflict" else row["target"][1])
-        for _, row in rows
+        for key, row in rows if key not in output_only
     }
-    routes.update((show, season, None) for _, row in rows for show, season, _ in row.get("related_slots", ()))
+    routes.update(
+        (show, season, None) for key, row in rows if key not in output_only
+        for show, season, _ in row.get("related_slots", ())
+    )
     if len(routes) > min(budget[0], EPISODE_DETAIL_SHOW_LIMIT):
         return None
     budget[0] -= len(routes)
@@ -2970,6 +2981,10 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
     fetched_seasons: dict[int, Any] = {}
     for key, row in rows:
         season, number = row["slot"]
+        if key in output_only:
+            receipts[season, number] = queue.receipt(key)
+            updated[season, number] = output_only[key]
+            continue
         season_route = f"tv/{tmdb_id}/season/{season}"
         queue.claim(key, len(routes), EPISODE_DETAIL_SHOW_LIMIT)
         kind = row["kind"]
@@ -3454,9 +3469,12 @@ async def _build_tv(
     queue_item = (*scope, str(rating)) if scope and rating is not None else None
     queued_rows = queue.selected(queue_item) if queue is not None and queue_item is not None and run_metadata else ()
     queued_conflicts = {
-        (row["source"][0], row["target"][0]) for _, row in queued_rows if row.get("kind") == "conflict"
+        (row["source"][0], row["target"][0]) for _, row in queued_rows if row.get("kind") == "conflict" and not row.get("policy_hold")
     }
-    queued_conflicts.update((show, season) for _, row in queued_rows for show, season, _ in row.get("related_slots", ()))
+    queued_conflicts.update(
+        (show, season) for _, row in queued_rows if not row.get("policy_hold")
+        for show, season, _ in row.get("related_slots", ())
+    )
 
     season_details_by_number: dict[tuple[int, str, int], Any] = {}
 
@@ -3626,6 +3644,7 @@ async def _build_tv(
                 source=(source_id, str(season_id) if season_id else None, None),
                 target=(target_season, target_episode), kind="conflict",
                 language=config.get("tmdb", {}).get("language"),
+                evidence=meta.get("episode_evidence", {}).get(pair),
                 direct=(not series_mapping and not episode_overrides and source_id == str(tmdb_id)
                         and pair == (target_season, target_episode)),
             )
@@ -3644,6 +3663,18 @@ async def _build_tv(
             nonlocal show_probes_remaining
             gaps = episode_detail_gaps(episode, decision)
             queue_key = None
+            local_evidence = meta.get("episode_evidence", {}).get(slot, {})
+            if queue is not None and queue_item is not None and mode_check(config, "plex"):
+                key = queue.key(queue_item, slot)
+                row = queue.rows.get(key, {})
+                if (row.get("source", [None])[0] == str(source_id)
+                        and row.get("target") == [season_number, episode_number]
+                        and row.get("language") == config.get("tmdb", {}).get("language")):
+                    proof = held_episode_output(row, local_evidence)
+                    if proof:
+                        episode_receipts[slot] = queue.receipt(key)
+                        names = {"title": "name", "summary": "overview", "originally_available": "air_date"}
+                        return {**episode, **{names[field]: value for field, value in proof.items() if not episode.get(names[field])}}
             if queue is not None and queue_item is not None and gaps:
                 signature = value_fingerprint((
                     source_id, season_number, episode_number, episode.get("id"), gaps,
@@ -3654,6 +3685,7 @@ async def _build_tv(
                     queue_item, slot, signature, gaps,
                     source=(str(source_id), str(season_id) if season_id else None, str(episode.get("id"))),
                     target=(season_number, episode_number), language=config.get("tmdb", {}).get("language"),
+                    evidence=local_evidence,
                     direct=(decision == "id" and not series_mapping and not episode_overrides
                             and str(source_id) == str(tmdb_id) and slot == (season_number, episode_number)),
                 )

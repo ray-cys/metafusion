@@ -649,6 +649,7 @@ def log_processing_event(event, logger=None, **kwargs):
         "processing_cache_saved": "[Processing] Cache files saved.",
         "processing_failed_write_metadata": "[Metadata] {library_name} | Failed to write Kometa YAML | Destination: {output_path} | Error: {error}",
         "processing_metadata_dry_run": "[Dry Run] [Metadata] {library_name} | Evaluated Kometa YAML | No file written",
+        "processing_episode_policy_hold": "[Recovery] {library_name} | {full_title} | {episode} | Plex metadata held by policy | Reasons: {reasons}",
         "processing_failed_library": "[Processing] Failed to process library '{library_name}': {error}",
         "processing_selection_reason": "[Processing] Selected {title} (rating key {rating_key}) from {library_name} | Cause: {causes} | Work: {work}",
         "processing_selection_summary": "[Processing] Selection summary for {library_name} | Selected: {selected} | Unchanged/not due: {skipped} | Causes: {causes}",

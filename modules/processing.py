@@ -44,6 +44,7 @@ from helper.managed_poster_repair import repair_paths
 from helper.performance import tracker_for
 from helper.plex import get_plex_metadata, plex_listed_edition, plex_operation
 from helper.plex_metadata import apply_plex_metadata
+from helper.provider_retry import plex_recovery_policy
 from helper.report_identity import item_report_record
 from helper.state_db import (
     clear_item_retries,
@@ -432,11 +433,6 @@ def cleanup_inventory_errors(metadata, feature_flags):
             )
     return errors
 
-def _checkpoint_episode_recoveries(config, receipts):
-    if save_record := config.get("_save_provider_retry_record"):
-        config["_provider_retry_state"].checkpoint(receipts, save_record)
-
-
 def _confirmed_yaml_recoveries(document, recoveries):
     for title, claims in recoveries:
         seasons = document.get("metadata", {}).get(title, {}).get("seasons", {})
@@ -577,7 +573,7 @@ async def process_item(
     recoveries = stats.get("_episode_recoveries") or {}
     if recoveries and candidate and effective_flags.get("plex_metadata"):
         if not effective_flags.get("dry_run", False):
-            _checkpoint_episode_recoveries(item_config, [receipt for receipt, _ in recoveries.values()])
+            item_config["_provider_retry_state"].checkpoint(receipt for receipt, _ in recoveries.values())
         candidate["_episode_recovery_slots"] = {
             f"episode:{season}:{episode}": {
                 ("originallyAvailableAt" if field == "originally_available" else field): value
@@ -588,11 +584,29 @@ async def process_item(
     plex_result = await apply_plex_metadata(plex_item, candidate, item_config, meta)
     if recoveries and mode_check(item_config, "plex"):
         stats.pop("_episode_recoveries", None)
-        if confirmed := plex_result.get("confirmed_episode_recoveries"):
-            item_config["_provider_retry_state"].episodes.acknowledge(
-                receipt for (season, episode), (receipt, _) in recoveries.items()
-                if f"episode:{season}:{episode}" in confirmed
-            )
+        queue = item_config["_provider_retry_state"].episodes
+        confirmed = plex_result.get("confirmed_episode_recoveries", set())
+        held = plex_result.get("held_episode_recoveries", {})
+        for (season, episode), (receipt, proof) in recoveries.items():
+            child = f"episode:{season}:{episode}"
+            if child in confirmed:
+                queue.acknowledge((receipt,))
+            elif child in held:
+                reasons = held[child]
+                if queue.hold_output(
+                    receipt, proof, reasons, plex_recovery_policy(item_config),
+                    meta.get("episode_evidence", {}).get((season, episode), {}), meta.get("updatedAt"),
+                ):
+                    log_processing_event(
+                        "processing_episode_policy_hold", library_name=library_name, full_title=full_title,
+                        episode=f"S{season:02d}E{episode:02d}",
+                        reasons=", ".join(sorted({
+                            "locked_skipped": "Locked Plex field",
+                            "existing_skipped": "Existing Plex value",
+                            "policy_excluded": "Excluded by Plex metadata settings",
+                            "conflict": "Plex value was edited",
+                        }[reason] for reason in reasons.values())),
+                    )
     stats["plex_metadata_writes"] = plex_result.get("writes", 0)
     if "episode_writes" in plex_result:
         stats["metadata_episodes_updated"] = plex_result["episode_writes"]
@@ -1130,6 +1144,13 @@ async def process_library(
                     touch=False,
                     record_mismatch=not feature_flags.get("dry_run", False),
                 )
+        retry_state = config.get("_provider_retry_state")
+        if full_scan and not metadata_errors and retry_state and config.get("_provider_retry_scope"):
+            retry_state.episodes.note_inventory(
+                config["_provider_retry_scope"], preloaded_metadata,
+                {str(item.ratingKey): vars(item)["leafCount"] for item in items
+                 if isinstance(vars(item).get("leafCount"), int)},
+            )
         if feature_flags.get("cleanup", False):
             inventory_errors = cleanup_inventory_errors(
                 preloaded_metadata, feature_flags
@@ -1727,7 +1748,7 @@ async def process_library(
                 try:
                     receipts = list(_confirmed_yaml_recoveries(consolidated_metadata, kometa_episode_recoveries))
                     if receipts:
-                        _checkpoint_episode_recoveries(config, receipts)
+                        config["_provider_retry_state"].checkpoint(receipts)
                     if output_changed:
                         output_config = config.get("output", {})
                         write_kometa_metadata(

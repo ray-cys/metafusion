@@ -18,7 +18,6 @@ from test_phase27_coverage_closure_processing import (
 from test_phase27_coverage_closure_providers import Cache, Session, TMDbResponse, _tmdb_config
 from test_plex_metadata import EditableItem, identity, plex_config
 
-import metafusion
 from helper import state_db, tmdb
 from helper.episode_identity import numbered_episode_rows
 from helper.performance import log_performance_summary
@@ -36,23 +35,21 @@ def test_yaml_recovery_replays_after_interruption(tmp_path, monkeypatch, interru
     output = output_dir / "tv_metadata.yml"
     title = "Show (2020)"
     verified = {"metadata": {title: {"seasons": {1: {"episodes": {1: {"summary": "Recovered"}}}}}}}
-    monkeypatch.setattr(metafusion, "STATE_DATABASE", record_path)
-    save = metafusion._save_provider_retry_record
-    load = lambda key: state_db.load_application_record(key, path=record_path)
     logger = logging.getLogger(__name__)
     show = _item(media_type="show", title="Show")
+    show.leafCount = 1
     section = _Section([show])
     section.title = "TV Shows"
     section.type = "show"
     section.uuid = "tv"
     section._server = SimpleNamespace(machineIdentifier="server")
     config = _config(tmp_path, mode="kometa")
-    config["_save_provider_retry_record"] = save
-    run = config["_provider_retry_state"] = ProviderRetryState({})
+    config["_provider_retry_scope"] = ("server", "tv")
+    run = config["_provider_retry_state"] = ProviderRetryState({}, path=record_path)
     queued = run.episodes.observe(("server", "tv", "1"), (1, 1), "verified", ("overview",))
 
     async def extract(*_args, **_kwargs):
-        return _meta(show)
+        return {**_meta(show), "child_inventory_complete": True}
 
     real_write = processing.write_kometa_metadata
     if interruption == "unchanged_external_edit":
@@ -69,7 +66,7 @@ def test_yaml_recovery_replays_after_interruption(tmp_path, monkeypatch, interru
         }
 
     def interrupted_write(*_args, **_kwargs):
-        assert queued in ProviderRetryState.load(load, logger).episodes.rows
+        assert queued in ProviderRetryState.load(logger, path=record_path).episodes.rows
         if interruption == "write_error":
             raise OSError("simulated storage error")
         raise asyncio.CancelledError
@@ -77,7 +74,7 @@ def test_yaml_recovery_replays_after_interruption(tmp_path, monkeypatch, interru
     real_verify = processing.verify_kometa_snapshot
 
     def interrupted_snapshot(path, snapshot):
-        assert queued in ProviderRetryState.load(load, logger).episodes.rows
+        assert queued in ProviderRetryState.load(logger, path=record_path).episodes.rows
         path.write_text("metadata: {}\n", encoding="utf-8")
         real_verify(path, snapshot)
 
@@ -95,16 +92,17 @@ def test_yaml_recovery_replays_after_interruption(tmp_path, monkeypatch, interru
     with pytest.raises(error):
         asyncio.run(execute())
 
-    restored = config["_provider_retry_state"] = ProviderRetryState.load(load, logger)
+    restored = config["_provider_retry_state"] = ProviderRetryState.load(logger, path=record_path)
     assert queued in restored.episodes.rows
     monkeypatch.setattr(processing, "write_kometa_metadata", real_write)
     monkeypatch.setattr(processing, "verify_kometa_snapshot", real_verify)
     if interruption == "unchanged_external_edit":
         real_write(output, verified, library_type="show")
     asyncio.run(execute())
+    assert "1" in restored.episodes.inventory[("server", "tv")]
     assert not restored.episodes.rows
-    restored.save(save, logger)
-    assert not ProviderRetryState.load(load, logger).episodes.rows
+    restored.save(logger)
+    assert not ProviderRetryState.load(logger, path=record_path).episodes.rows
     assert "Recovered" in output.read_text(encoding="utf-8")
 
 
@@ -146,6 +144,9 @@ def test_scoped_plex_replay_confirms_only_the_verified_child(tmp_path, monkeypat
     confirmed = behavior in {"confirmed", "season_fallback"}
     assert result["confirmed_episode_recoveries"] == ({"episode:2:1"} if confirmed else set())
     assert child.summary == ("Recovered" if confirmed else "")
+    assert result.get("held_episode_recoveries", {}) == (
+        {"episode:2:1": {"summary": "locked_skipped"}} if behavior == "locked" else {}
+    )
     assert calls == (["season:2"] if behavior in {"season_fallback", "ambiguous"} else ["/library/metadata/123"])
 
 
@@ -188,21 +189,20 @@ def test_rate_limited_partial_season_does_not_erase_prior_provider_evidence(monk
     assert "TMDb forced refresh cost | Trigger: Episode conflicts | Attempts: 3" in caplog.text
 
 
-@pytest.mark.parametrize("confirmed", [False, True])
-def test_plex_item_closes_only_confirmed_recovery(tmp_path, monkeypatch, confirmed):
-    save = lambda key, value: state_db.save_application_record(key, value, path=tmp_path / "retry.sqlite3")
-    load = lambda key: state_db.load_application_record(key, path=tmp_path / "retry.sqlite3")
+@pytest.mark.parametrize("outcome", ["transient", "confirmed", "policy"])
+def test_plex_item_closes_only_confirmed_recovery(tmp_path, monkeypatch, outcome, caplog):
+    confirmed = outcome == "confirmed"
+    record_path = tmp_path / "retry.sqlite3"
     logger = logging.getLogger(__name__)
     config = _config(tmp_path)
     config["settings"]["dry_run"] = False
-    config["_save_provider_retry_record"] = save
-    state = config["_provider_retry_state"] = ProviderRetryState({})
+    state = config["_provider_retry_state"] = ProviderRetryState({}, path=record_path)
     item = _item(media_type="show", title="Show")
     key = state.episodes.observe(("server", "tv", "1"), (1, 1), "exact", ("overview",))
     proof = {"summary": "Recovered"}
 
     async def extract(*_args, **_kwargs):
-        return _meta(item)
+        return {**_meta(item), "episode_evidence": {(1, 1): {"rating_key": "21", "tmdb_id": "201"}}}
 
     async def build(*_args, **_kwargs):
         return {
@@ -212,34 +212,46 @@ def test_plex_item_closes_only_confirmed_recovery(tmp_path, monkeypatch, confirm
 
     async def apply(_item, candidate, _config, _meta):
         assert candidate["_episode_recovery_slots"] == {"episode:1:1": proof}
-        assert key in ProviderRetryState.load(load, logger).episodes.rows
+        assert key in ProviderRetryState.load(logger, path=record_path).episodes.rows
         return {
             "writes": int(confirmed), "failures": 0,
             "confirmed_episode_recoveries": {"episode:1:1"} if confirmed else set(),
+            "held_episode_recoveries": (
+                {"episode:1:1": {"summary": "locked_skipped"}} if outcome == "policy" else {}
+            ),
         }
 
     monkeypatch.setattr(processing, "get_plex_metadata", extract)
     monkeypatch.setattr(processing, "build_tv", build)
     monkeypatch.setattr(processing, "apply_plex_metadata", apply)
-    asyncio.run(processing.process_item(item, {}, config, feature_flags=_flags(
-        metadata_basic=True, plex_metadata=True, dry_run=False,
-    )))
+    with caplog.at_level(logging.INFO):
+        asyncio.run(processing.process_item(item, {}, config, feature_flags=_flags(
+            metadata_basic=True, plex_metadata=True, dry_run=False,
+        )))
     assert (key not in state.episodes.rows) is confirmed
+    if outcome == "policy":
+        state.save(logger)
+        held = ProviderRetryState.load(logger, path=record_path).episodes.rows[key]["policy_hold"]
+        assert held["reasons"] == {"summary": "locked_skipped"}
+        assert "Plex metadata held by policy" in caplog.text
+        assert "Locked Plex field" in caplog.text
 
 
-def test_checkpoint_and_acknowledgement_ignore_superseded_claims():
-    retry = ProviderRetryState({})
+def test_checkpoint_and_acknowledgement_ignore_superseded_claims(tmp_path, monkeypatch):
+    from helper import provider_retry
+
+    retry = ProviderRetryState({}, path=tmp_path / "retry.sqlite3")
     item = ("server", "tv", "1")
     queue = retry.episodes
     key = queue.observe(item, (1, 1), "first", ("overview",))
     first = queue.receipt(key)
     saved = []
-    write = lambda key, value: saved.append((key, value))
-    retry.checkpoint([first], write)
-    retry.checkpoint([first], write)
+    monkeypatch.setattr(provider_retry, "save_provider_retry_changes", lambda rows, **_kwargs: saved.append(rows))
+    retry.checkpoint([first])
+    retry.checkpoint([first])
     assert len(saved) == 1
     queue.observe(item, (1, 1), "replacement", ("name",))
-    retry.checkpoint([first], write)
+    retry.checkpoint([first])
     queue.acknowledge([first])
     assert queue.rows[key]["signature"] == "replacement"
     assert len(saved) == 1

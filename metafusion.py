@@ -142,7 +142,7 @@ from helper.plex_metadata import (
 from helper.plex_paths import advise_path_mappings
 from helper.provider_credentials import fanart_project_api_key
 from helper.provider_replay import write_sanitized_replay_capture
-from helper.provider_retry import ProviderRetryState
+from helper.provider_retry import ProviderRetryState, plex_recovery_policy
 from helper.provider_shape import publish_shapes
 from helper.quarantine import (
     QuarantineError,
@@ -180,7 +180,6 @@ from helper.state_db import (
     StateDatabaseError,
     apply_library_rebinding,
     find_media_state,
-    load_application_record,
     load_identity_overrides,
     load_identity_reviews,
     load_item_exceptions,
@@ -196,7 +195,6 @@ from helper.state_db import (
     remove_identity_override,
     remove_item_exception,
     retry_queue_summary,
-    save_application_record,
     save_identity_override,
     save_item_exception,
     save_metadata_provenance,
@@ -1124,6 +1122,7 @@ def missed_schedule_due(run_times, recent_runs, max_hours=24, now=None):
 
 async def metafusion_main(config, logger):
     unchanged_documents = {}
+    retry_state = config.get("_provider_retry_state")
     _plex_cache.clear()
     plex_metadata_dict.clear()
     try:
@@ -1609,8 +1608,21 @@ async def metafusion_main(config, logger):
                     media_type: frozenset(str(value) for value in ids if value is not None)
                     for media_type, ids in config["_tmdb_change_summary"].get("changed_ids", {}).items()
                 }
-                retry_state = config.get("_provider_retry_state")
                 if retry_state is not None and not (targeted or explain_selection or execution.get("library_audit")):
+                    retry_state.episodes.wake_plex_holds(
+                        {
+                            (str(scope["server_id"]), str(scope["library_uuid"])): plex_recovery_policy(
+                                config_for_library(config, scope["library_name"])
+                            )
+                            for scope in scan_scopes
+                        },
+                        {
+                            (str(scope["server_id"]), str(scope["library_uuid"]), str(item["rating_key"])):
+                                item.get("planning", {}).get("updatedAt")
+                            for scope in scan_scopes for item in section_inventory_records.get(scope["library_name"], ())
+                            if item.get("media_type") == "tv"
+                        },
+                    )
                     woken = retry_state.episodes.wake(tmdb_change_plan.get("episode_gap_changes", {}))
                     if performance:
                         performance.increment("episode_gaps_woken", woken)
@@ -1668,7 +1680,6 @@ async def metafusion_main(config, logger):
                         key = (scope["server_id"], scope["library_uuid"])
                         if retry_state is not None:
                             library_config["_provider_retry_state"] = retry_state
-                            library_config["_save_provider_retry_record"] = _save_provider_retry_record
                             library_config["_provider_retry_scope"] = tuple(map(str, key))
                             library_config["_episode_gap_due"] = retry_state.episodes.ratings.get(tuple(map(str, key)), ())
                         if not (targeted or explain_selection or execution.get("library_audit") or feature_flags.get("dry_run")):
@@ -1851,6 +1862,12 @@ async def metafusion_main(config, logger):
                     for s in scan_scopes if s["library_name"] in config.get("_successful_full_scan_libraries", [])
                     and s["library_name"] not in held and reports.get(s["library_name"], {}).get("status") in {"trusted", "accepted"}
                 }
+            if retry_state and not (targeted or explain_selection or execution.get("library_audit")
+                                    or missing_selected or feature_flags.get("dry_run", False)):
+                retry_state.episodes.retire(
+                    {tuple(map(str, scope)): ratings for scope, ratings in config["_findings_inventory"].items()},
+                    logger=logger,
+                )
             config["_held_inventory_scopes"] = {reconciliation_scopes[name] for name in held} | incremental_discovery_scopes
             for record in config.get("_library_audit_records", []):
                 record["inventory_guard"] = reports.get(record["library"], {})
@@ -2023,10 +2040,6 @@ def request_shutdown(_signum=None, _frame=None):
         ).start()
 
 
-def _save_provider_retry_record(key, record):
-    return save_application_record(key, record, path=STATE_DATABASE)
-
-
 def run_metafusion_job(config, logger, runtime_status=None):
     configure_reporting(config)
     global _active_loop, _active_task
@@ -2077,7 +2090,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_coverage_items"] = {}
     config["_tmdb_episode_detail_budget"] = [EPISODE_DETAIL_JOB_LIMIT]
     config["_provider_retry_state"] = ProviderRetryState.load(
-        lambda key: load_application_record(key, path=STATE_DATABASE), logger
+        logger, path=STATE_DATABASE, writable=not config.get("settings", {}).get("dry_run", False)
     )
     config["_managed_repair_batches"] = {}
     config["_findings_scopes"] = {}
@@ -2285,7 +2298,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 finally:
                     performance_tracker.add_duration("metadata_provenance", time.monotonic() - provenance_started)
                 try:
-                    config["_provider_retry_state"].save(_save_provider_retry_record, logger)
+                    config["_provider_retry_state"].save(logger)
                     tmdb_maintenance = tmdb_response_cache.maintain()
                     state_maintenance = maintain_state_database()
                     retry_summary = retry_queue_summary()

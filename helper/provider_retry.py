@@ -6,11 +6,36 @@ import sqlite3
 import time
 
 from helper.episode_identity import EPISODE_DETAIL_JOB_LIMIT, EPISODE_DETAIL_SHOW_LIMIT
-from helper.state_db import StateDatabaseError
+from helper.incremental import normalize_plex_updated_at
+from helper.metadata_provenance import value_fingerprint
+from helper.state_db import (
+    StateDatabaseError,
+    load_provider_retry_records,
+    save_provider_retry_changes,
+)
 
-_STATE_KEY = "provider_retry_windows"
 _ARTWORK_COOLDOWN = 3600
 _QUEUE_RETENTION = 90 * 86400
+_POLICY_RECHECK = 86400
+
+
+def plex_recovery_policy(config):
+    return value_fingerprint((config.get("settings", {}).get("mode"), config.get("plex_metadata", {})))
+
+
+def episode_binding(evidence):
+    return {field: str(evidence[field]) for field in ("rating_key", "tmdb_id") if evidence.get(field)}
+
+
+def changed_binding(previous, current):
+    return any(current.get(field) is not None and current[field] != value for field, value in previous.items())
+
+
+def held_episode_output(row, evidence):
+    hold = row.get("policy_hold")
+    if hold and hold["binding"] == episode_binding(evidence):
+        return hold["proof"]
+    return None
 
 
 class EpisodeRecoveryQueue:
@@ -22,6 +47,7 @@ class EpisodeRecoveryQueue:
         }
         self.reserved = {}
         self.ratings = {}
+        self.inventory = {}
 
     def reserve(self, active):
         """Give older eligible gaps priority across all libraries in the run."""
@@ -62,11 +88,80 @@ class EpisodeRecoveryQueue:
             )
             if max(row["attempted"], row.get("provider_revision", 0)) < stamp <= self.now:
                 row["provider_revision"] = stamp
+                row.pop("policy_hold", None)
                 if row["due"] > self.now:
                     row["due"] = self.now
                     row["empty_checks"] = 0
                     woken += 1
         return woken
+
+    def wake_plex_holds(self, policies, updates):
+        for row in self.rows.values():
+            hold = row.get("policy_hold")
+            if not hold:
+                continue
+            item = tuple(row["item"])
+            policy = policies.get(item[:2])
+            updated = normalize_plex_updated_at(updates.get(item))
+            if (policy is not None and hold["policy"] != policy) or (updated and updated != hold.get("show_updated_at")):
+                row["due"] = self.now
+
+    def hold_output(self, receipt, proof, reasons, policy, evidence, updated_at=None):
+        key, signature = receipt
+        row = self.rows.get(key)
+        binding = episode_binding(evidence)
+        if row and row["signature"] == signature and binding.get("rating_key"):
+            previous = row.get("policy_hold", {})
+            row["policy_hold"] = {
+                "proof": proof, "reasons": reasons, "policy": policy, "binding": binding,
+                "show_updated_at": normalize_plex_updated_at(updated_at),
+            }
+            row["binding"] = binding
+            row["due"] = self.now + _POLICY_RECHECK
+            return previous.get("reasons") != reasons
+        return False
+
+    def note_inventory(self, scope, items, expected_counts):
+        queued = {tuple(row["item"])[2] for row in self.rows.values() if tuple(row["item"][:2]) == scope}
+        self.inventory[scope] = {
+            str(meta["ratingKey"]): (meta["seasons_episodes"], meta.get("episode_evidence") or {})
+            for meta in items
+            if meta.get("child_inventory_complete") and meta.get("seasons_episodes") is not None
+            and str(meta.get("ratingKey")) in queued
+            and self._complete_episode_count(meta["seasons_episodes"], expected_counts.get(str(meta["ratingKey"])))
+        }
+
+    @staticmethod
+    def _complete_episode_count(seasons, expected):
+        return expected is None or sum(len(numbers) for numbers in seasons.values()) == expected
+
+    def retire(self, trusted_inventory, logger=None):
+        retired = 0
+        for key, row in list(self.rows.items()):
+            server, library, show = row["item"]
+            scope = server, library
+            ratings = trusted_inventory.get(scope)
+            if ratings is None:
+                continue
+            if show in ratings:
+                inventory = self.inventory.get(scope, {}).get(show)
+                slot = tuple(row.get("slot") or json.loads(key)[1])
+                if inventory is None or not self._obsolete_episode(row, slot, inventory):
+                    continue
+            self.finish(key, recovered=True, confirmed=True)
+            retired += 1
+        if retired and logger:
+            logger.info("[Recovery] Retired %d episode retries after verified Plex inventory", retired)
+        return retired
+
+    @staticmethod
+    def _obsolete_episode(row, slot, inventory):
+        seasons, evidence = inventory
+        season, episode = slot
+        matches = list(seasons.get(season, ())).count(episode)
+        return matches == 0 or (matches == 1 and changed_binding(
+            row.get("binding", {}), episode_binding(evidence.get(slot, {})),
+        ))
 
     @staticmethod
     def key(item, slot):
@@ -75,9 +170,9 @@ class EpisodeRecoveryQueue:
     def conflict(self, item, slot):
         key = self.key(item, slot)
         row = self.rows.get(key)
-        return key if row and row.get("kind") == "conflict" else None
+        return key if row and row.get("kind") == "conflict" and not row.get("policy_hold") else None
 
-    def observe(self, item, slot, signature, gaps, *, source=None, target=None, direct=False, kind="fields", language=None):
+    def observe(self, item, slot, signature, gaps, *, source=None, target=None, direct=False, kind="fields", language=None, evidence=None):
         key = self.key(item, slot)
         row = self.rows.get(key)
         if not row or row["signature"] != signature:
@@ -89,8 +184,11 @@ class EpisodeRecoveryQueue:
         row = self.rows[key]
         if source:
             row["source"] = list(source)
+        binding = episode_binding(evidence or {})
+        if binding:
+            row["binding"] = binding
+        row["slot"] = list(slot)
         if target:
-            row["slot"] = list(slot)
             row["target"] = list(target)
             row["kind"] = kind
             row["direct"] = direct
@@ -178,37 +276,43 @@ class ArtworkCooldown:
 
 
 class ProviderRetryState:
-    def __init__(self, saved, now=None):
+    def __init__(self, saved, now=None, *, path=None):
         self.saved = saved
+        self.path = path
         stamp = time.time() if now is None else now
         self.episodes = EpisodeRecoveryQueue(saved.get("episodes", {}), stamp)
         self.artwork = ArtworkCooldown(saved.get("artwork", {}), stamp)
 
     @classmethod
-    def load(cls, load_record, logger):
+    def load(cls, logger, *, path=None, writable=True):
         try:
-            return cls(load_record(_STATE_KEY) or {})
+            return cls(load_provider_retry_records(path=path, writable=writable), path=path)
         except (StateDatabaseError, sqlite3.Error, OSError, AttributeError, KeyError, TypeError, ValueError) as error:
             logger.warning("[Recovery] Unable to read provider retry state | %s", error)
-            return cls({})
+            return cls({}, path=path)
 
-    def checkpoint(self, receipts, save_record):
+    def checkpoint(self, receipts):
         """Persist newly staged rows before touching either metadata output."""
-        baseline = self.saved.get("episodes", {})
+        baseline = self.saved.setdefault("episodes", {})
         unpersisted = {}
         for key, signature in receipts:
             row = self.episodes.rows.get(key)
             if row and row["signature"] == signature and baseline.get(key, {}).get("signature") != signature:
                 unpersisted[key] = row.copy()
         if unpersisted:
-            record = {**self.saved, "episodes": baseline | unpersisted}
-            save_record(_STATE_KEY, record)
-            self.saved = record
+            save_provider_retry_changes(unpersisted, path=self.path)
+            baseline.update(unpersisted)
 
-    def save(self, save_record, logger):
-        snapshot = {"episodes": self.episodes.snapshot(), "artwork": self.artwork.snapshot()}
-        if snapshot != self.saved and (any(snapshot.values()) or self.saved):
+    def save(self, logger):
+        episodes = self.episodes.snapshot()
+        baseline = self.saved.get("episodes", {})
+        changed = {key: row for key, row in episodes.items() if baseline.get(key) != row}
+        removed = baseline.keys() - episodes.keys()
+        artwork = self.artwork.snapshot()
+        if artwork == self.saved.get("artwork", {}):
+            artwork = None
+        if changed or removed or artwork is not None:
             try:
-                save_record(_STATE_KEY, snapshot)
+                save_provider_retry_changes(changed, removed, artwork, path=self.path)
             except (StateDatabaseError, sqlite3.Error, OSError) as error:
                 logger.warning("[Recovery] Unable to save provider retry state | %s", error)

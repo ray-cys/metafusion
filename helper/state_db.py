@@ -20,7 +20,8 @@ from helper.migration_snapshot import migration_snapshot
 from helper.report_identity import report_identity
 
 STATE_DATABASE = CACHE_DIR / "meta_db.sqlite3"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
+_PROVIDER_RETRY_RECORD = "provider_retry_windows"
 FILE_MODE = 0o664
 IDENTITY_HISTORY_LIMIT = 10_000
 UNRESOLVED_HISTORY_LIMIT = 10_000
@@ -211,6 +212,11 @@ def _initialize_schema(connection):
             state_key TEXT PRIMARY KEY,
             state_value TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS provider_episode_retries (
+            retry_key TEXT PRIMARY KEY,
+            payload TEXT NOT NULL
         ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS library_scan_state (
@@ -651,6 +657,8 @@ def _initialize_schema(connection):
             )
     if version < 3:
         _backfill_asset_ownership(connection)
+    if version < 10:
+        _migrate_provider_episode_retries(connection)
     connection.execute(
         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
         (SCHEMA_VERSION, utc_now()),
@@ -1077,6 +1085,68 @@ def _set_state_value(connection, key, value):
         """,
         (key, str(value), utc_now()),
     )
+
+
+def _migrate_provider_episode_retries(connection):
+    # Valid legacy episode entries and removal from the JSON record commit together.
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO provider_episode_retries(retry_key, payload)
+        SELECT episode.key, episode.value
+        FROM application_state,
+             json_each(CASE WHEN json_valid(state_value) THEN state_value ELSE '{}' END, '$.episodes') episode
+        WHERE state_key = ? AND episode.type = 'object'
+          AND json_type(CASE WHEN json_valid(state_value) THEN state_value ELSE '{}' END, '$.episodes') = 'object'
+        """,
+        (_PROVIDER_RETRY_RECORD,),
+    )
+    connection.execute(
+        """
+        UPDATE application_state SET state_value = json_remove(state_value, '$.episodes')
+        WHERE state_key = ?
+          AND json_type(CASE WHEN json_valid(state_value) THEN state_value ELSE '{}' END, '$.episodes') = 'object'
+        """,
+        (_PROVIDER_RETRY_RECORD,),
+    )
+
+
+def load_provider_retry_records(*, path=None, writable=True):
+    connection = _connect(path, writable=writable)
+    if connection is None:
+        return {}
+    try:
+        raw = _state_value(connection, _PROVIDER_RETRY_RECORD)
+        record = _json_load(raw, "provider retry record") if raw else {}
+        # A dry run on an older database reads the legacy record without upgrading it.
+        if connection.execute("PRAGMA user_version").fetchone()[0] >= 10:
+            record["episodes"] = {
+                key: _json_load(payload, "episode retry row")
+                for key, payload in connection.execute("SELECT retry_key, payload FROM provider_episode_retries")
+            }
+        return record
+    finally:
+        connection.close()
+
+
+def save_provider_retry_changes(episodes, removed=(), artwork=None, *, path=None):
+    connection = _connect(path, writable=True)
+    try:
+        with connection:
+            connection.executemany(
+                """
+                INSERT INTO provider_episode_retries(retry_key, payload) VALUES (?, ?)
+                ON CONFLICT(retry_key) DO UPDATE SET payload = excluded.payload
+                WHERE payload <> excluded.payload
+                """,
+                ((key, _json_dump(row)) for key, row in episodes.items()),
+            )
+            connection.executemany(
+                "DELETE FROM provider_episode_retries WHERE retry_key = ?", ((key,) for key in removed),
+            )
+            if artwork is not None:
+                _set_state_value(connection, _PROVIDER_RETRY_RECORD, _json_dump({"artwork": artwork}))
+    finally:
+        connection.close()
 
 
 def load_application_record(key, *, path=None):

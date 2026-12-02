@@ -2441,3 +2441,41 @@ def test_first_canonical_observation_skips_image_bytes(tmp_path, monkeypatch, as
         assert not (await decide())[1]
         assert len(calls) == 2
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("scoped", [True, False])
+def test_policy_held_plex_episode_replays_verified_output_without_individual_tmdb_fetch(monkeypatch, tmp_path, scoped):
+    from helper.provider_retry import ProviderRetryState
+
+    config = build_config(tmp_path)
+    config["settings"]["mode"] = "plex"
+    config["_episode_gap_only"] = scoped
+    config["_provider_retry_scope"] = ("server", "library")
+    state = config["_provider_retry_state"] = ProviderRetryState({}, now=1000)
+    item = (*config["_provider_retry_scope"], "s1")
+    identity = {"rating_key": "1001", "tmdb_id": "401"}
+    key = state.episodes.observe(item, (1, 1), "verified", ("overview",), source=("200", "50", "401"),
+                                target=(1, 1), language="en-US", direct=True, evidence=identity)
+    proof = {"summary": "Verified summary"}
+    state.episodes.hold_output(state.episodes.receipt(key), proof, {"summary": "locked_skipped"}, "old", identity)
+    state.episodes.wake_plex_holds({item[:2]: "new"}, {})
+    state.episodes.reserve([item])
+    paths = []
+
+    async def request(_config, endpoint, **_options):
+        paths.append(endpoint)
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        assert endpoint == "tv/200/season/1"
+        return {"id": 50, "episodes": [{"id": 401, "episode_number": 1, "name": "Verified", "air_date": "2021-02-01"}]}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    meta = {**tv_meta(), "child_inventory_complete": True, "seasons_episodes": {1: [1]},
+            "episode_evidence": {(1, 1): identity}}
+    result = asyncio.run(builder.build_tv(
+        config, {"metadata": {}}, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, plex_metadata=True, dry_run=True),
+    ))
+    assert paths == ([] if scoped else ["tv/200", "tv/200/season/1"])
+    assert result["_episode_recoveries"][(1, 1)][1]["summary"] == "Verified summary"
+    assert result["plex_candidate"]["seasons"][1]["episodes"][1]["fields"]["summary"] == "Verified summary"

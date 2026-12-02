@@ -1012,8 +1012,19 @@ previous evidence but cannot resolve the conflict.
 MetaFusion saves newly recovered queue entries before starting an output write.
 It closes a retry only after the expected fields are present in the saved Kometa
 YAML or confirmed in Plex. If a run is interrupted during output, the next run
-can retry it. A missing, moved, or locked Plex episode keeps its retry queued if
-the expected fields could not be confirmed.
+can retry it. A missing or unreachable Plex episode uses temporary backoff.
+Locked fields, preserved values, and fields excluded by Plex metadata settings
+are recorded as policy holds. A hold can recheck Plex on a policy or observed
+show update, or on the first eligible run after 24 hours. A policy recheck
+can reuse verified fields while the episode binding matches. A newer TMDb
+change invalidates that reuse and calls for fresh provider evidence.
+
+Core state schema 10 stores episode retries as individual SQLite rows.
+Existing entries migrate on the first writable run, and the normal schema
+upgrade backup is created first. Checkpointing updates only the affected rows.
+A trusted full library scan retires retries for removed shows. It also retires
+retries for removed or rebound episodes when the child inventory is complete.
+Incomplete and ambiguous child snapshots preserve those retries.
 
 When a queued retry is the only scheduled work and the source identity still
 matches Plex, a field gap uses the individual episode endpoint. A mapping

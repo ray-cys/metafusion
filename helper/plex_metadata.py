@@ -426,6 +426,7 @@ def _apply_object(
     reporter,
     title,
     dry_run,
+    policy_holds=None,
 ):
     if hasattr(obj, "reload"):
         obj.reload()
@@ -437,6 +438,8 @@ def _apply_object(
     library = identity.get("library_name")
 
     def report(field, action, detail="", *, value=None, source_provider=None):
+        if policy_holds is not None and action in {"locked_skipped", "existing_skipped", "policy_excluded", "conflict"}:
+            policy_holds[field] = action
         reporter.record(
             library,
             title,
@@ -763,6 +766,7 @@ def _apply_candidate(item, candidate, config, meta, reporter):
     scoped = candidate.get("_episode_scope_only")
     expected_recoveries = candidate.get("_episode_recovery_slots", {})
     confirmed_recoveries = set()
+    held_recoveries = {}
     try:
         existing_children = {} if scoped else _existing_children(item)
         children = list(
@@ -785,6 +789,7 @@ def _apply_candidate(item, candidate, config, meta, reporter):
     rollback_batches = []
     for child_key, child, child_candidate in children:
         try:
+            blocked_fields = {} if child_key in expected_recoveries else None
             child_writes, child_records = _apply_object(
                 child,
                 child_candidate,
@@ -795,13 +800,18 @@ def _apply_candidate(item, candidate, config, meta, reporter):
                 reporter,
                 meta.get("title") or getattr(item, "title", "Unknown"),
                 config.get("settings", {}).get("dry_run", False),
+                blocked_fields,
             )
             writes += child_writes
-            if child_key in expected_recoveries and all(
-                _clean_scalar(getattr(child, field, ""), field) == _clean_scalar(expected, field)
-                for field, expected in expected_recoveries[child_key].items()
-            ):
-                confirmed_recoveries.add(child_key)
+            if blocked_fields is not None:
+                unmatched = {
+                    field for field, expected in expected_recoveries[child_key].items()
+                    if _clean_scalar(getattr(child, field, ""), field) != _clean_scalar(expected, field)
+                }
+                if not unmatched:
+                    confirmed_recoveries.add(child_key)
+                elif unmatched <= blocked_fields.keys():
+                    held_recoveries[child_key] = {field: blocked_fields[field] for field in sorted(unmatched)}
             if child_key.startswith("episode:") and child_writes:
                 episode_writes += 1
             if child_records and not config.get("settings", {}).get("dry_run", False):
@@ -868,6 +878,8 @@ def _apply_candidate(item, candidate, config, meta, reporter):
         result["episode_writes"] = episode_writes
     if expected_recoveries and not failures and not config.get("settings", {}).get("dry_run", False):
         result["confirmed_episode_recoveries"] = confirmed_recoveries
+        if held_recoveries:
+            result["held_episode_recoveries"] = held_recoveries
     deferred = max(
         0, reporter.counts.get("write_limit", 0) - write_limit_before
     )
@@ -923,8 +935,9 @@ async def apply_plex_metadata(item, candidate, config, meta):
                 response["episode_writes"] = total_episode_writes
             if result.get("deferred", 0):
                 response["deferred"] = result["deferred"]
-            if "confirmed_episode_recoveries" in result:
-                response["confirmed_episode_recoveries"] = result["confirmed_episode_recoveries"]
+            for key in ("confirmed_episode_recoveries", "held_episode_recoveries"):
+                if key in result:
+                    response[key] = result[key]
             return response
         if attempt < retries and delay:
             await asyncio.sleep(delay * attempt)
