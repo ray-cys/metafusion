@@ -496,3 +496,24 @@ def test_attention_summary_keeps_metadata_failures_and_missing_files_separate(mo
     assert any("Planned outcomes missing: 1" in line for line in info)
     assert any(line.split()[-10:] == ["816", "807", "9", "806", "0", "806", "805", "0", "1", "0"] for line in info)
     assert not any("Metadata schedule |" in line for line in info)
+
+
+def test_partial_metadata_summary_reports_held_and_updated_episodes(monkeypatch):
+    monkeypatch.setattr(app_logging, "_storage_mounts", lambda _config: [])
+    logger = CaptureLogger()
+    reason = "Conflicting TMDb episode records: S02E01"
+    app_logging.log_item_outcomes("TV", "Example", {
+        "metadata_action": "partial", "metadata_episodes_held": 1, "metadata_episodes_updated": 2,
+        "metadata_recovery_only": True, "metadata_failure_reason": reason,
+    }, {}, logger=logger)
+    assert logger.records[-1][0] == "warning"
+    assert "Episodes held: 1 | Episodes updated: 2 | Scope: Queued episode recovery" in logger.records[-1][1]
+    counts = {"meta_partial": 1, "metadata_episodes_held": 1, "metadata_episodes_updated": 2,
+              "metadata_partial_examples": [("Example", reason)]}
+    app_logging.log_final_summary(logger, 3, {"TV": {"library_type": "tv", "total_items": 1,
+        "library_summary": counts}}, {}, None, None, ["TV"], [{"title": "TV"}],
+        {"settings": {}}, {"metadata_basic": True})
+    info = [message for level, message in logger.records if level == "info"]
+    assert any("Titles partially processed: 1 | Episodes held: 1 | Episodes updated: 2" in line for line in info)
+    assert any("Partial" in line and "Below threshold" in line for line in info)
+    assert not any("Metadata failed:" in line for line in info)

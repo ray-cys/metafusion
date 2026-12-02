@@ -65,8 +65,17 @@ class EpisodeRecoveryQueue:
                     woken += 1
         return woken
 
-    def observe(self, item, slot, signature, gaps, *, source=None):
-        key = json.dumps((item, slot), separators=(",", ":"))
+    @staticmethod
+    def key(item, slot):
+        return json.dumps((item, slot), separators=(",", ":"))
+
+    def conflict(self, item, slot):
+        key = self.key(item, slot)
+        row = self.rows.get(key)
+        return key if row and row.get("kind") == "conflict" else None
+
+    def observe(self, item, slot, signature, gaps, *, source=None, target=None, direct=False, kind="fields", language=None):
+        key = self.key(item, slot)
         if not gaps:
             self.rows.pop(key, None)
             self.reserved.pop(key, None)
@@ -78,9 +87,20 @@ class EpisodeRecoveryQueue:
                 "attempted": row["attempted"] if row else 0, "due": 0, "empty_checks": 0,
                 "provider_revision": row.get("provider_revision", 0) if row and row.get("source") == list(source or ()) else 0,
             }
+        row = self.rows[key]
         if source:
-            self.rows[key]["source"] = list(source)
+            row["source"] = list(source)
+        if target:
+            row["slot"] = list(slot)
+            row["target"] = list(target)
+            row["kind"] = kind
+            row["direct"] = direct
+            row["fields"] = list(gaps) if kind == "fields" else []
+            row["language"] = language
         return key
+
+    def selected(self, item):
+        return [(key, self.rows[key]) for key, owner in self.reserved.items() if owner == item]
 
     def claim(self, key, remaining, show_remaining):
         row = self.rows[key]
@@ -99,6 +119,7 @@ class EpisodeRecoveryQueue:
         return bool(self.rows[key]["attempted"])
 
     def finish(self, key, *, recovered, confirmed):
+        self.reserved.pop(key, None)
         if recovered:
             self.rows.pop(key, None)
             return

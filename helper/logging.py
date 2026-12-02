@@ -980,6 +980,7 @@ def log_item_outcomes(
             "missing": "Missing",
             "failed": "Failed",
             "deferred": "Deferred",
+            "partial": "Partial update",
         }
         outcome = labels.get(action, str(action).replace("_", " ").title())
         if subject:
@@ -993,7 +994,7 @@ def log_item_outcomes(
         if level == "error" or (level is None and action == "failed"):
             logger.error(message)
         elif level == "warning" or (
-            level is None and action in {"missing", "policy_missing", "deferred"}
+            level is None and action in {"missing", "policy_missing", "deferred", "partial"}
         ):
             logger.warning(message)
         elif level == "info":
@@ -1020,6 +1021,12 @@ def log_item_outcomes(
         except (TypeError, ValueError):
             missing = "unknown"
         details.append(f"Missing fields: {missing}")
+        if stats.get("metadata_episodes_held"):
+            details.append(f"Episodes held: {stats['metadata_episodes_held']}")
+            details.append(f"Episodes updated: {stats.get('metadata_episodes_updated', 0)}")
+        if stats.get("metadata_recovery_only"):
+            details = [value for value in details if not value.endswith(": unknown")]
+            details.append("Scope: Queued episode recovery")
         if stats.get("metadata_failure_reason"):
             details.insert(0, "Reason: " + stats["metadata_failure_reason"])
         if (
@@ -1980,8 +1987,15 @@ def log_final_summary(
             incomplete = count["metadata_incomplete"]
             assessed = count["metadata_complete"] + incomplete
             metadata_rows.append((lib, summary["total_items"], count["meta_downloaded"],
-                                  count["meta_upgraded"], count["meta_skipped"], count["meta_failed"],
+                                  count["meta_upgraded"], count["meta_skipped"], count["meta_partial"], count["meta_failed"],
                                   incomplete, assessed))
+            if count["metadata_episodes_held"]:
+                attention.append(
+                    f"{lib} | Episode conflicts | Titles partially processed: {count['meta_partial']} | "
+                    f"Episodes held: {count['metadata_episodes_held']} | "
+                    f"Episodes updated: {count['metadata_episodes_updated']}"
+                )
+                attention.extend(f"  {title} | {reason}" for title, reason in libsum.get("metadata_partial_examples", []))
             if count["meta_failed"]:
                 attention.append(f"{lib} | Metadata failed: {count['meta_failed']}")
                 attention.extend(f"  {title} | {reason}" for title, reason in libsum.get("metadata_failure_examples", []))
@@ -2327,7 +2341,7 @@ def log_final_summary(
                 for name, *numbers, below, assessed in metadata_rows]
         target = "Plex" if feature_flags.get("plex_metadata") else "Kometa YAML"
         brief.extend([f"Metadata · {target}", *_summary_table(
-            ("Library", "Titles", "Created", "Updated", "Unchanged", "Failed", "Below threshold"), rows)])
+            ("Library", "Titles", "Created", "Updated", "Unchanged", "Partial", "Failed", "Below threshold"), rows)])
     if artwork_rows:
         if len(artwork_rows) > 1:
             artwork_rows.append(("Total", *map(sum, zip(*(row[1:] for row in artwork_rows), strict=True))))

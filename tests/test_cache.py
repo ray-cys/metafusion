@@ -227,16 +227,18 @@ def test_cache_tracks_and_clears_canonical_artwork_confirmation(tmp_path):
                 poster_checked=True,
                 poster_candidate_source_path="/new-poster.jpg",
                 poster_candidate_canonical=True,
+                poster_candidate_observation="first",
                 season_number=1,
                 season_candidate_source_path="/new-season.jpg",
                 season_candidate_canonical=True,
+                season_candidate_observation="first",
             )
 
     asyncio.run(observe())
     pending = cache_module.load_cache()["tv:Example:2020"]
-    assert pending["poster_canonical_pending_observations"] == 2
+    assert pending["poster_canonical_pending_observations"] == 1
     assert (
-        pending["seasons"]["1"]["season_canonical_pending_observations"] == 2
+        pending["seasons"]["1"]["season_canonical_pending_observations"] == 1
     )
 
     async def apply():
@@ -472,3 +474,10 @@ def test_cache_scope_is_persisted_with_media_identity(tmp_path):
 
     row = database_rows(tmp_path / "meta_db.sqlite3", "media_state")[0]
     assert row[1:5] == ("server-1", "library-1", "Movies", "10")
+
+
+def test_canonical_path_change_without_fresh_response_discards_old_observation():
+    entry = {"poster_canonical_pending_path": "/old.jpg", "poster_canonical_pending_observation": "1"}
+    cache_module._record_canonical_observation(entry, "poster", "/new.jpg", True, "now", None)
+    assert entry["poster_canonical_pending_path"] == "/new.jpg"
+    assert "poster_canonical_pending_observation" not in entry

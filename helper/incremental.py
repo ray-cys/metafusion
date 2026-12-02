@@ -414,7 +414,7 @@ def _work_for_due_causes(causes):
     return reasons
 
 
-def _canonical_confirmation_due(cached, asset_type, check_time):
+def canonical_confirmation_due(cached, asset_type, check_time):
     if asset_type == "season":
         seasons = cached.get("seasons") or {}
         records = seasons.values() if isinstance(seasons, dict) else ()
@@ -504,7 +504,7 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
     ):
         causes.add("plex_metadata_recheck")
     if flags.get("poster", False) and (
-        (days > 0 and _canonical_confirmation_due(cached, "poster", check_time))
+        (days > 0 and canonical_confirmation_due(cached, "poster", check_time))
         or timestamp_due(
             cached.get("poster_last_checked") or cached.get("poster_last_upgraded"),
             adaptive_artwork_days(cached, "poster", days),
@@ -515,7 +515,7 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
     if flags.get("background", False) and (
         (
             days > 0
-            and _canonical_confirmation_due(cached, "background", check_time)
+            and canonical_confirmation_due(cached, "background", check_time)
         )
         or timestamp_due(
             cached.get("background_last_checked")
@@ -531,7 +531,7 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
         and (
             (
                 get_image_upgrade_days(config, "season") > 0
-                and _canonical_confirmation_due(cached, "season", check_time)
+                and canonical_confirmation_due(cached, "season", check_time)
             )
             or timestamp_due(
                 cached.get("season_last_checked"),

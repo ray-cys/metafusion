@@ -176,6 +176,15 @@ def log_performance_summary(logger, tracker):
             ("Fields recovered", int(counters.get("tmdb_episode_fields_recovered", 0))),
         ),
     )
+    refresh_causes = (
+        ("provider_change", "Provider changes"), ("artwork", "Artwork confirmation"),
+        ("premiere", "Season premieres"), ("episode_retry", "Episode retries"),
+        ("episode_conflict", "Episode conflicts"), ("explicit", "Other explicit refreshes"),
+    )
+    if counters.get("tmdb_forced_refreshes"):
+        logger.info("[Performance] TMDb forced refresh triggers | %s", format_fields(
+            *((label, int(counters.get("tmdb_refresh_reason_" + name, 0))) for name, label in refresh_causes)
+        ))
     logger.info(
         "[Performance] Queued episode recovery cost | %s",
         format_fields(

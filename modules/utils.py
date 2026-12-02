@@ -835,7 +835,9 @@ def _canonical_upgrade_decision(
     suffix = "_SEASON" if season else ""
     if applied_source == source_path:
         return True, f"UPGRADE_TMDB_CANONICAL{suffix}", context
-    if pending_path == source_path and pending_observations >= 1:
+    prior_observation = cached.get(f"{asset_type}_canonical_pending_observation")
+    observation = new_image_data.get("tmdb_observation")
+    if pending_path == source_path and prior_observation and observation and observation != prior_observation:
         return True, f"UPGRADE_TMDB_CANONICAL{suffix}", context
     return False, f"TMDB_CANONICAL_CHANGE_PENDING{suffix}", context
 

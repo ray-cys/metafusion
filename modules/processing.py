@@ -99,6 +99,7 @@ def annotate_metadata_coverage(
     if not isinstance(stats, dict) or stats.get("metadata_action") in {
         "failed",
         "not_due",
+        "partial",
     }:
         return None
     current = _metadata_coverage_value(stats.get("percent"))
@@ -562,7 +563,12 @@ async def process_item(
         meta,
     )
     stats["plex_metadata_writes"] = plex_result.get("writes", 0)
-    if effective_flags.get("plex_metadata", False) and stats.get("metadata_action") not in {"deferred", "failed"}:
+    if "episode_writes" in plex_result:
+        stats["metadata_episodes_updated"] = plex_result["episode_writes"]
+    if stats.get("metadata_action") == "partial" and plex_result.get("failures"):
+        stats["metadata_action"] = "failed"
+        stats["metadata_failure_reason"] += f" | Plex metadata API failures: {plex_result['failures']}"
+    if effective_flags.get("plex_metadata", False) and stats.get("metadata_action") not in {"deferred", "failed", "partial"}:
         stats["metadata_action"] = (
             "failed"
             if plex_result.get("failures")
@@ -582,7 +588,7 @@ async def process_item(
             if hasattr(updated_at, "isoformat")
             else (str(updated_at) if updated_at is not None else None)
         )
-    if effective_flags.get("plex_metadata", False) and stats.get("metadata_action") not in {"deferred", "failed"} and not effective_flags.get(
+    if effective_flags.get("plex_metadata", False) and stats.get("metadata_action") not in {"deferred", "failed", "partial"} and not stats.get("metadata_recovery_only") and not effective_flags.get(
         "dry_run", False
     ):
         normalized_type = "tv" if library_type == "show" else library_type
@@ -637,7 +643,7 @@ async def process_item(
     )
     if (
         coverage_value is not None
-        and stats.get("metadata_action") not in {"failed", "deferred", "not_due"}
+        and stats.get("metadata_action") not in {"failed", "deferred", "not_due", "partial"}
         and not effective_flags.get("dry_run", False)
     ):
         normalized_type = "tv" if library_type == "show" else library_type
@@ -755,7 +761,9 @@ async def process_item(
         config["_coverage_items"][library_name, str(meta.get("ratingKey"))] = {
             "children": children, "posters": poster_evidence, "exceptions": sorted(exception_scopes),
             "excluded_seasons": sorted(item_config.get("_excluded_seasons", ())),
-            "metadata_deferred": stats.get("metadata_action") in {"failed", "deferred"},
+            "metadata_deferred": (
+                stats.get("metadata_action") in {"failed", "deferred", "partial"} or bool(stats.get("metadata_recovery_only"))
+            ),
         }
     stats["storage_files"] = storage_files
     stats["file_counts_by_type"] = dict(file_counts_by_type)
@@ -807,7 +815,8 @@ async def process_library(
     metadata_coverage_improved = metadata_coverage_regressed = 0
     metadata_coverage_first_incomplete = 0
     season_count = episode_count = 0
-    meta_downloaded = meta_upgraded = meta_skipped = meta_failed = 0
+    meta_downloaded = meta_upgraded = meta_skipped = meta_failed = meta_partial = 0
+    metadata_episodes_held = metadata_episodes_updated = 0
     plex_metadata_writes = 0
     poster_downloaded = poster_upgraded = poster_adopted = poster_skipped = poster_not_due = poster_preserved = poster_missing = poster_deferred = poster_failed = 0
     poster_policy_preserved = poster_policy_missing = 0
@@ -1212,6 +1221,7 @@ async def process_library(
 
         existing_assets = set()
         failure_examples = []
+        partial_examples = []
         file_counts_by_type = Counter()
         all_stats = []
         successful_retry_keys = set()
@@ -1220,7 +1230,8 @@ async def process_library(
         async def process_and_collect(planned):
             nonlocal consolidated_metadata, output_changed, poster_size, background_size, season_poster_size, total_asset_size
             nonlocal completed, incomplete, season_count, episode_count
-            nonlocal meta_downloaded, meta_upgraded, meta_skipped, meta_failed
+            nonlocal meta_downloaded, meta_upgraded, meta_skipped, meta_failed, meta_partial
+            nonlocal metadata_episodes_held, metadata_episodes_updated
             nonlocal metadata_coverage_improved, metadata_coverage_regressed
             nonlocal metadata_coverage_first_incomplete
             nonlocal plex_metadata_writes
@@ -1362,7 +1373,7 @@ async def process_library(
                 ):
                     pending_count = (
                         stats.get("metadata_pending_count", 0)
-                        if "metadata" in planned.reasons
+                        if "metadata" in planned.reasons and not stats.get("metadata_recovery_only")
                         else None
                     )
                     item_identity = meta_by_rating_key.get(str(getattr(item, "ratingKey", "")))
@@ -1381,9 +1392,14 @@ async def process_library(
                     meta_upgraded += 1
                 elif action == "skipped":
                     meta_skipped += 1
+                elif action == "partial":
+                    meta_partial += 1
+                    partial_examples.append((_item_failure_label(item), stats.get("metadata_failure_reason", "See item log")))
                 elif action == "failed":
                     meta_failed += 1
                     failure_examples.append((_item_failure_label(item), stats.get("metadata_failure_reason", "See item log")))
+                metadata_episodes_held += stats.get("metadata_episodes_held", 0)
+                metadata_episodes_updated += stats.get("metadata_episodes_updated", 0)
                 plex_metadata_writes += stats.get("plex_metadata_writes", 0)
                 coverage_transition = stats.get("metadata_coverage_transition")
                 if coverage_transition == "improved":
@@ -1533,7 +1549,8 @@ async def process_library(
                             "plex_metadata",
                         )
                     )
-                    and stats.get("metadata_action") != "not_due"
+                    and stats.get("metadata_action") not in {"not_due", "partial"}
+                    and not stats.get("metadata_recovery_only")
                 ):
                     is_complete = stats.get("field_coverage_met", stats.get("is_complete", False))
                     if is_complete:
@@ -1769,6 +1786,10 @@ async def process_library(
         library_summary = {
             "meta_downloaded": meta_downloaded, "meta_upgraded": meta_upgraded,
             "meta_skipped": meta_skipped, "meta_failed": meta_failed + len(item_errors),
+            "meta_partial": meta_partial,
+            "metadata_episodes_held": metadata_episodes_held,
+            "metadata_episodes_updated": metadata_episodes_updated,
+            "metadata_partial_examples": partial_examples[:5],
             "metadata_complete": completed,
             "metadata_incomplete": incomplete,
             "metadata_coverage_improved": metadata_coverage_improved,

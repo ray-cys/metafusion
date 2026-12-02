@@ -714,6 +714,7 @@ def _apply_candidate(item, candidate, config, meta, reporter):
         identity["server_id"], identity["library_uuid"], identity["rating_key"]
     )
     writes = 0
+    episode_writes = 0
     failures = 0
     try:
         existing_children = _existing_children(item)
@@ -735,6 +736,8 @@ def _apply_candidate(item, candidate, config, meta, reporter):
     pending_deleted = []
     rollback_batches = []
     for child_key, child, child_candidate in children:
+        if candidate.get("_episode_scope_only") and not child_key.startswith("episode:"):
+            continue
         try:
             child_writes, child_records = _apply_object(
                 child,
@@ -748,6 +751,8 @@ def _apply_candidate(item, candidate, config, meta, reporter):
                 config.get("settings", {}).get("dry_run", False),
             )
             writes += child_writes
+            if child_key.startswith("episode:") and child_writes:
+                episode_writes += 1
             if child_records and not config.get("settings", {}).get("dry_run", False):
                 pending_deleted.extend(
                     record["_delete_key"]
@@ -782,7 +787,7 @@ def _apply_candidate(item, candidate, config, meta, reporter):
             save_plex_metadata_ownership(
                 pending_records,
                 deleted=pending_deleted,
-                prune_scope=(
+                prune_scope=None if candidate.get("_episode_scope_only") else (
                     identity["server_id"],
                     identity["library_uuid"],
                     identity["rating_key"],
@@ -808,6 +813,8 @@ def _apply_candidate(item, candidate, config, meta, reporter):
                 identity=identity,
             )
     result = {"writes": writes, "failures": failures}
+    if candidate.get("_count_episode_writes"):
+        result["episode_writes"] = episode_writes
     deferred = max(
         0, reporter.counts.get("write_limit", 0) - write_limit_before
     )
@@ -827,6 +834,7 @@ async def apply_plex_metadata(item, candidate, config, meta):
     retries = max(1, int(runtime.get("plex_retries", 3)))
     delay = max(0.0, float(runtime.get("plex_retry_delay", 1.0)))
     total_writes = 0
+    total_episode_writes = 0
     result = {"writes": 0, "failures": 0}
     title = meta.get("title") or getattr(item, "title", "Unknown")
     for attempt in range(1, retries + 1):
@@ -837,6 +845,7 @@ async def apply_plex_metadata(item, candidate, config, meta):
             if result.get("failures"):
                 concurrency.failure("operation_failure")
         total_writes += result.get("writes", 0)
+        total_episode_writes += result.get("episode_writes", 0)
         if not result.get("failures"):
             if total_writes:
                 logging.getLogger(__name__).debug(
@@ -857,6 +866,8 @@ async def apply_plex_metadata(item, candidate, config, meta):
                     title,
                 )
             response = {"writes": total_writes, "failures": 0}
+            if candidate.get("_count_episode_writes"):
+                response["episode_writes"] = total_episode_writes
             if result.get("deferred", 0):
                 response["deferred"] = result["deferred"]
             return response
@@ -867,10 +878,9 @@ async def apply_plex_metadata(item, candidate, config, meta):
         title,
         retries,
     )
-    response = {
-        "writes": total_writes,
-        "failures": result.get("failures", 0),
-    }
+    response = {"writes": total_writes, "failures": result.get("failures", 0)}
+    if candidate.get("_count_episode_writes"):
+        response["episode_writes"] = total_episode_writes
     if result.get("deferred", 0):
         response["deferred"] = result["deferred"]
     return response
@@ -1100,6 +1110,7 @@ async def restore_plex_metadata(item, config, meta, unlock_only=False):
     retries = max(1, int(runtime.get("plex_retries", 3)))
     delay = max(0.0, float(runtime.get("plex_retry_delay", 1.0)))
     total_writes = 0
+    total_episode_writes = 0
     result = {"writes": 0, "failures": 0}
     for attempt in range(1, retries + 1):
         async with runtime_slot(config, "plex") as concurrency:
@@ -1109,6 +1120,7 @@ async def restore_plex_metadata(item, config, meta, unlock_only=False):
             if result.get("failures"):
                 concurrency.failure("operation_failure")
         total_writes += result.get("writes", 0)
+        total_episode_writes += result.get("episode_writes", 0)
         if not result.get("failures"):
             return {"writes": total_writes, "failures": 0}
         if attempt < retries and delay:

@@ -259,6 +259,7 @@ def test_tmdb_canonical_change_uses_two_observations_not_relative_rating(
         "provider": "tmdb",
         "file_path": "/new-canonical.jpg",
         "tmdb_canonical": True,
+        "tmdb_observation": "second",
         "width": 100,
         "height": 150,
         "vote_average": 2,
@@ -305,6 +306,7 @@ def test_tmdb_canonical_change_uses_two_observations_not_relative_rating(
         {
             "poster_canonical_pending_path": "/new-canonical.jpg",
             "poster_canonical_pending_observations": 1,
+            "poster_canonical_pending_observation": "first",
         }
     )
     confirmed = utils.smart_asset_upgrade(
@@ -339,6 +341,7 @@ def test_tmdb_season_canonical_change_uses_two_observations(tmp_path):
         "provider": "tmdb",
         "file_path": "/new-season.jpg",
         "tmdb_canonical": True,
+        "tmdb_observation": "second",
         "width": 100,
         "height": 150,
         "vote_average": 1,
@@ -350,6 +353,7 @@ def test_tmdb_season_canonical_change_uses_two_observations(tmp_path):
                 "season_average": 9,
                 "season_canonical_pending_path": "/new-season.jpg",
                 "season_canonical_pending_observations": 1,
+                "season_canonical_pending_observation": "first",
             }
         }
     }

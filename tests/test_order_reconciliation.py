@@ -526,3 +526,11 @@ def test_mapping_diagnosis_retains_conflict_alongside_group_fallback(monkeypatch
     result = asyncio.run(diag.diagnose_mapping(Obj(), {}))
     assert result["missing_standard"] == ["S01E01"]
     assert "episode_group_id" not in result
+
+
+def test_episode_identity_cannot_be_shared_across_numbered_slots():
+    rows = [{"id": 10, "episode_number": 1}, {"id": "10", "episode_number": 2}]
+    assert ep.numbered_episode_rows({"episodes": rows}) == ({}, {1: ["10"], 2: ["10"]})
+    group = {"episodes": {(1, 1): rows[0], (2, 1): rows[1]}}
+    assert ep.verified_group({}, group, set()) is None
+    assert ep.verified_group({}, group, set(), preserved={(2, 1)})["episodes"] == {(1, 1): rows[0]}

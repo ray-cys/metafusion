@@ -256,3 +256,32 @@ def test_shrunk_season_variants_reuse_only_compatible_responses(monkeypatch):
     counters = cfg["_performance_tracker"].snapshot()["counters"]
     assert counters["tmdb_requests"] == 3
     assert counters["tmdb_combined_cache_hits"] == 2
+
+
+def test_artwork_response_observation_survives_cache_and_refresh_records_reason(monkeypatch, caplog):
+    import logging
+
+    from helper.performance import log_performance_summary
+
+    monkeypatch.setattr(tmdb, "tmdb_response_cache", Cache())
+    config = _tmdb_config()
+    params = {"append_to_response": "images"}
+    body = {"id": 9, "poster_path": "/new.jpg", "images": {"posters": []}}
+
+    async def run():
+        initial = await tmdb.tmdb_api_request(config, "movie/9", params=params, include_observation=True,
+                                                   session=Session(TMDbResponse(payload=body)), retries=1)
+        cached = await tmdb.tmdb_api_request(config, "movie/9", params=params, include_observation=True, session=Session(), retries=1)
+        assert initial["_metafusion_observation"] == cached["_metafusion_observation"]
+        observed = await tmdb.tmdb_api_request(
+            config, "movie/9", params=params, include_observation=True, session=Session(TMDbResponse(payload=body)),
+            retries=1, refresh_cache=True, refresh_reason="artwork",
+        )
+        assert observed["_metafusion_observation"] != cached["_metafusion_observation"]
+        assert config["_performance_tracker"].snapshot()["counters"]["tmdb_refresh_reason_artwork"] == 1
+        with caplog.at_level(logging.INFO):
+            log_performance_summary(logging.getLogger(), config["_performance_tracker"])
+        assert "TMDb forced refresh triggers" in caplog.text
+        assert "Artwork confirmation: 1" in caplog.text
+
+    asyncio.run(run())

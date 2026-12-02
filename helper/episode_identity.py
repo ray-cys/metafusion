@@ -56,6 +56,19 @@ def numbered_episode_rows(season):
             if previous != episode:
                 conflicts[number] = {_episode_id_label(previous), _episode_id_label(episode)}
                 del indexed[number]
+    slots_by_id = {}
+    for number, episode in indexed.items():
+        identifier = _episode_id_label(episode)
+        if identifier != "unknown":
+            slots_by_id.setdefault(identifier, []).append(number)
+    for number, ids in conflicts.items():
+        for identifier in ids - {"unknown"}:
+            slots_by_id.setdefault(identifier, []).append(number)
+    for identifier, slots in slots_by_id.items():
+        if len(slots) > 1:
+            for number in slots:
+                conflicts.setdefault(number, set()).add(identifier)
+                indexed.pop(number, None)
     return indexed, {number: sorted(ids) for number, ids in conflicts.items()}
 
 
@@ -240,9 +253,15 @@ def verified_group(meta, group, missing_pairs, preserved=()):
         return None
     direct = str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED
     selected = {}
+    seen = set()
     for pair, episode in group.get("episodes", {}).items():
         if pair in preserved:
             continue
+        identifier = _episode_id_label(episode)
+        if identifier != "unknown":
+            if identifier in seen:
+                return None
+            seen.add(identifier)
         evidence = episode_evidence(meta.get("episode_evidence", {}).get(pair, {}), episode)
         if evidence == "conflict":
             return None

@@ -164,30 +164,27 @@ def _record_artwork_observation(entry, asset_type, candidate, missing_count=0):
 
 
 def _record_canonical_observation(
-    entry,
-    asset_type,
-    candidate_source,
-    candidate_canonical,
-    now_iso,
+    entry, asset_type, candidate_source, candidate_canonical, now_iso, observation,
 ):
-    """Track a canonical source until a second observation confirms replacement."""
+    """Remember the first independent response for a new canonical image."""
     pending_path_key = f"{asset_type}_canonical_pending_path"
     pending_count_key = f"{asset_type}_canonical_pending_observations"
     pending_at_key = f"{asset_type}_canonical_pending_at"
+    token_key = f"{asset_type}_canonical_pending_observation"
     candidate_source = str(candidate_source or "")
     applied_source = str(entry.get(f"{asset_type}_source_path") or "")
     if not candidate_canonical or not candidate_source or applied_source == candidate_source:
-        entry.pop(pending_path_key, None)
-        entry.pop(pending_count_key, None)
-        entry.pop(pending_at_key, None)
+        for key in (pending_path_key, pending_count_key, pending_at_key, token_key):
+            entry.pop(key, None)
         return
-    if str(entry.get(pending_path_key) or "") == candidate_source:
-        observations = int(entry.get(pending_count_key) or 0) + 1
-    else:
-        observations = 1
+    if str(entry.get(pending_path_key) or "") != candidate_source or (observation and not entry.get(token_key)):
         entry[pending_at_key] = now_iso
-    entry[pending_path_key] = candidate_source
-    entry[pending_count_key] = min(2, observations)
+        entry[pending_path_key] = candidate_source
+        entry[pending_count_key] = int(bool(observation))
+        if observation:
+            entry[token_key] = observation
+        else:
+            entry.pop(token_key, None)
 
 
 def _clear_applied_canonical_observation(entry, asset_type):
@@ -199,6 +196,7 @@ def _clear_applied_canonical_observation(entry, asset_type):
     entry.pop(pending_path_key, None)
     entry.pop(f"{asset_type}_canonical_pending_observations", None)
     entry.pop(f"{asset_type}_canonical_pending_at", None)
+    entry.pop(f"{asset_type}_canonical_pending_observation", None)
 
 
 async def meta_cache_async(
@@ -242,6 +240,7 @@ async def meta_cache_async(
                     "canonical_pending_path",
                     "canonical_pending_observations",
                     "canonical_pending_at",
+                    "canonical_pending_observation",
                 ):
                     entry.pop(f"{asset_type}_{suffix}", None)
             entry.pop("metadata_coverage_percent", None)
@@ -255,6 +254,7 @@ async def meta_cache_async(
                 season_entry.pop("season_canonical_pending_path", None)
                 season_entry.pop("season_canonical_pending_observations", None)
                 season_entry.pop("season_canonical_pending_at", None)
+                season_entry.pop("season_canonical_pending_observation", None)
         identity_fields = {
             "tmdb_id": tmdb_id,
             "title": title,
@@ -298,6 +298,7 @@ async def meta_cache_async(
                 ),
                 bool(kwargs.get("poster_candidate_canonical")),
                 now_iso,
+                kwargs.get("poster_candidate_observation"),
             )
             _record_artwork_observation(
                 entry,
@@ -324,6 +325,7 @@ async def meta_cache_async(
                 ),
                 bool(kwargs.get("background_candidate_canonical")),
                 now_iso,
+                kwargs.get("background_candidate_observation"),
             )
             _record_artwork_observation(
                 entry,
@@ -364,6 +366,7 @@ async def meta_cache_async(
                     kwargs.get("season_candidate_source_path"),
                     bool(kwargs.get("season_candidate_canonical")),
                     now_iso,
+                    kwargs.get("season_candidate_observation"),
                 )
             if season_source_verified:
                 season_entry["season_source_verified_at"] = now_iso

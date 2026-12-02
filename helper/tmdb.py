@@ -174,17 +174,26 @@ _DETAIL_ROUTES = (
 )
 
 
+def _detail_payload(data, include_observation):
+    if not include_observation and isinstance(data, dict) and "_metafusion_observation" in data:
+        return {key: value for key, value in data.items() if key != "_metafusion_observation"}
+    return data
+
+
 async def tmdb_api_request(
     config, endpoint_or_url, params=None, retries=3, delay=2, backoff_factor=2, api_key=None,
     language=None, region=None, cache=True, raw=False, session=None,
     max_response_bytes=None, include_locale=True, refresh_cache=None,
-    _coalesced_owner=False, section_repair=False, cache_superset_params=(), **kwargs,
+    _coalesced_owner=False, section_repair=False, cache_superset_params=(), refresh_reason=None,
+    include_observation=False, **kwargs,
 ):
     performance = tracker_for(config)
     change_feed_refresh = kwargs.pop("_change_feed_refresh", False)
     auto_refresh = refresh_cache is None or change_feed_refresh
     if refresh_cache is None:
         refresh_cache = _change_refresh_requested(config, endpoint_or_url)
+        if refresh_cache:
+            refresh_reason = "provider_change"
     refresh_window = config.get("_tmdb_refresh_window") if auto_refresh and refresh_cache and cache and not raw else None
     if endpoint_or_url.startswith("http"):
         url = endpoint_or_url
@@ -275,7 +284,7 @@ async def tmdb_api_request(
             cached_response, repaired = await repair_sections(config, endpoint_or_url, cached_response, None, params, session, tmdb_api_request)
             if repaired and cached_response != original_response:
                 tmdb_response_cache[cache_hash] = cached_response
-        return cached_response
+        return _detail_payload(cached_response, include_observation)
     option_hash = hashlib.sha256(
         json.dumps(kwargs, sort_keys=True, default=str).encode()
     ).hexdigest()
@@ -291,7 +300,7 @@ async def tmdb_api_request(
             if performance:
                 performance.increment("tmdb_coalesced_waits")
             log_tmdb_event("tmdb_request_coalesced", url=logged_url)
-            return await asyncio.shield(existing)
+            return _detail_payload(await asyncio.shield(existing), include_observation)
         task = asyncio.create_task(
             tmdb_api_request(
                 config,
@@ -309,6 +318,8 @@ async def tmdb_api_request(
                 max_response_bytes=max_response_bytes,
                 include_locale=include_locale,
                 refresh_cache=refresh_cache,
+                refresh_reason=refresh_reason,
+                include_observation=True,
                 section_repair=section_repair,
                 cache_superset_params=cache_superset_params,
                 _coalesced_owner=True,
@@ -324,13 +335,15 @@ async def tmdb_api_request(
                 current.pop(request_identity, None)
 
         task.add_done_callback(clear_inflight)
-        return await asyncio.shield(task)
+        return _detail_payload(await asyncio.shield(task), include_observation)
     if reuse:
         refreshed.discard(cache_hash)  # An expired or evicted refresh needs fresh validation.
     cache_enabled = config.get("tmdb_cache", {}).get("enabled", True)
     if performance:
         if cache and cache_enabled:
             performance.increment("tmdb_forced_refreshes" if refresh_cache else "tmdb_cache_misses")
+            if refresh_cache:
+                performance.increment("tmdb_refresh_reason_" + (refresh_reason or "explicit"))
         else:
             if cache:
                 purpose = "disabled"
@@ -443,6 +456,8 @@ async def tmdb_api_request(
                     data, keep = protect_tmdb(config, endpoint_or_url, data, previous)
                     data, sections_ok = await repair_sections(config, endpoint_or_url, data, previous, params, session, tmdb_api_request)
                     keep = keep and sections_ok
+                if keep and isinstance(data, dict) and data and "images" in query.get("append_to_response", "").split(","):
+                    data = {**data, "_metafusion_observation": str(time.time_ns())}
                 if cache and keep:
                     tmdb_response_cache[cache_hash] = data
                     if refresh_cache and cache_enabled and refreshed is not None and isinstance(data, dict) and data:
@@ -450,7 +465,7 @@ async def tmdb_api_request(
                         if refresh_window:
                             refresh_window["refreshed"][cache_hash] = time.time()
                 log_tmdb_event("tmdb_success", url=logged_url, attempt=attempt)
-                return data
+                return _detail_payload(data, include_observation)
             if rate_limit_waited and attempt < retries:
                 if performance:
                     performance.increment("tmdb_retries")

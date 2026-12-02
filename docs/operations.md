@@ -395,8 +395,9 @@ The values are adaptive bases, not a filesystem age scan:
 - A different candidate or successful upgrade resets the unchanged backoff.
 - TMDb's localized canonical `poster_path`/`backdrop_path` is preferred when it
   passes absolute validation. A changed canonical path for existing managed
-  artwork is confirmed on two provider observations; a built-in 24-hour
-  follow-up prevents a long library interval from delaying that confirmation.
+  artwork is confirmed with two fresh TMDb responses. Reading the same cached
+  response again does not count. A built-in 24-hour follow-up requests a new
+  response without waiting for the full library interval.
   Missing artwork installs a valid canonical image immediately. Setting the
   applicable interval to `0` also disables the timed confirmation follow-up.
 - Under the default `managed` policy, an unchanged provider image identifier
@@ -992,23 +993,31 @@ It fills only missing values after the episode ID and source slot agree, with
 up to two lookups per show and 24 per job.
 
 If TMDb repeats an identical episode record for the same numbered slot,
-MetaFusion processes it once. Conflicting records leave that episode's
-existing metadata in place in both modes. Other verified episodes can still
-update. Mapping warnings and read-only mapping diagnosis identify the affected
-Plex slot and the competing TMDb episode IDs.
+MetaFusion processes it once. Conflicting rows and reused episode IDs leave
+affected episode metadata in place. Other verified episodes can still update.
+In the summary, **Partial** counts titles with held episodes, separate from
+failed titles, and the attention section shows how many episodes were held and
+updated. Mapping findings and diagnosis report the affected slots and
+competing TMDb episode IDs.
 
-Verified gaps get a turn across jobs through the SQLite retry queue. A valid
-response with fields still missing backs off from six hours up to seven days.
-Temporary failures retry sooner. A new, dated TMDb change that identifies the
-same season or episode can wake the gap early. Replayed or show-wide changes
-do not reset that backoff. Existing queued entries gain their TMDb source IDs
-when next verified.
+Verified gaps and conflicts get a turn across jobs through the SQLite retry
+queue. A valid response with fields or mappings still unresolved backs off
+from six hours up to seven days. Temporary failures retry sooner. A new, dated
+TMDb change that identifies the same season or episode can wake the gap early.
+Existing queued entries gain source identifiers as they are reverified.
+
+When a queued retry is the only scheduled work and the source identity still
+matches Plex, a field gap uses the individual episode endpoint. A mapping
+conflict refreshes its affected season to verify uniqueness. This scoped
+path keeps the rest of the show untouched and doesn't reconcile inventory.
+Older queue entries and shows with custom or ambiguous ordering use the
+regular path.
 
 The **TMDb episode recovery** line counts lookups and fields recovered.
-**Queued episode recovery cost** reports show processing time and the network
-attempts and time for season and episode fetches when a queued gap is the only
-reason a show was selected. These measurements help decide whether narrower
-fetching would save meaningful time.
+**Queued episode recovery cost** reports show processing time and network
+attempts for queue-only work. **TMDb forced refresh triggers** separates
+provider changes, artwork confirmation, season premieres, episode retries,
+episode conflicts, and other explicit refreshes.
 
 A confirmed HTTP 404 or 410 puts that artwork URL on a one-hour cooldown.
 An empty destination can try the next eligible candidate, and an existing
