@@ -1863,9 +1863,10 @@ async def metafusion_main(config, logger):
                     and s["library_name"] not in held and reports.get(s["library_name"], {}).get("status") in {"trusted", "accepted"}
                 }
             if retry_state and not (targeted or explain_selection or execution.get("library_audit")
-                                    or missing_selected or feature_flags.get("dry_run", False)):
+                                    or failures or missing_selected or missing_discovered_libraries
+                                    or feature_flags.get("dry_run", False)):
                 retry_state.episodes.retire(
-                    {tuple(map(str, scope)): ratings for scope, ratings in config["_findings_inventory"].items()},
+                    {tuple(map(str, scope)): ratings for scope, ratings in config.get("_findings_inventory", {}).items()},
                     logger=logger,
                 )
             config["_held_inventory_scopes"] = {reconciliation_scopes[name] for name in held} | incremental_discovery_scopes
