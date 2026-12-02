@@ -1,12 +1,10 @@
 import asyncio
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from helper import state_db, tmdb_changes
-from helper import tmdb_gap_rechecks as gaps
-from helper.findings import publish_findings
+from helper import tmdb_change_details as details
 from helper.incremental import plan_items, premiere_due_seasons
 
 
@@ -32,16 +30,20 @@ def test_change_shapes_and_fallback():
     for response in (
         None,
         {"total_pages": 2},
+        {"changes": []},
         {"changes": [0]},
-        {"changes": [{"key": "season"}]},
+        {"changes": [{"key": "season", "items": [{"action": "updated"}]}]},
+        {"changes": [{"key": [1], "items": [{"action": "updated"}]}]},
         {"changes": [{"key": "images"}]},
         {"changes": [{"key": "images", "items": [None]}]},
+        {"changes": [{"key": "images", "items": [{"value": {"unknown": {}}}]}]},
+        {"changes": [{"key": "overview", "items": [{}]}]},
     ):
-        assert not gaps.change_work(response)
-    assert gaps.change_work(
+        assert not details.change_work(response)
+    assert details.change_work(
         {
             "changes": [
-                {"key": "overview"},
+                {"key": "overview", "items": [{"action": "updated"}]},
                 {
                     "key": "images",
                     "items": [{"value": {"poster": {}}}, {"value": {"backdrop": {}}}],
@@ -51,49 +53,40 @@ def test_change_shapes_and_fallback():
     ) == {"metadata", "poster", "background"}
 
 
-def test_optional_details_use_scoped_open_findings_and_budget(tmp_path, monkeypatch):
-    monkeypatch.setattr(state_db, "STATE_DATABASE", tmp_path / "db")
-    assert gaps.open_gap_items({}) == set()
-    cfg = {"_findings_scopes": {"Movies": {"server_id": "s", "library_uuid": "u"}}}
-    rows = [{"rating_key": str(i), "tmdb_id": str(10 + i), "media_type": "movie"} for i in range(8)]
-    cfg["_artwork_gaps"] = [
-        {**r, "category": "artwork_missing", "library": "Movies", "asset_type": "poster"}
-        for r in rows
-    ]
-    publish_findings(cfg, True, path=tmp_path / "db", base_dir=tmp_path)
-    event = {"key": "overview", "items": [{"time": "2026-11-29T02:00:00Z"}, {}, {"time": "invalid"}]}
-    request = AsyncMock(side_effect=[{"changes": [event]}] * 3 + [TimeoutError()])
+def test_detail_budget_deduplicates_editions_and_prioritizes_shows(monkeypatch):
+    rows = [{"rating_key": str(i), "tmdb_id": str(100 + i), "media_type": "movie"} for i in range(20)]
+    rows.append({**rows[0], "rating_key": "alt"})
+    shows = [{"rating_key": str(i), "tmdb_id": str(200 + i), "media_type": "tv"} for i in range(20)]
+    event = {"key": "overview", "items": [{"time": "2026-11-29T02:00:00Z"}, {"action": "updated"}, {"time": "invalid"}]}
     window = {"evidence": {}}
-    monkeypatch.setattr(gaps, "tmdb_api_request", request)
-
-    def run():
-        return asyncio.run(
-            gaps.refine_gap_work(
-                cfg,
-                {"start_date": "2026-11-28", "end_date": "2026-11-29", "refresh_window": window},
-                {"Movies": rows},
-                {"Movies": {r["rating_key"] for r in rows}},
-                None,
-            )
-        )
-
-    result = run()
-    assert request.await_count == 4 and list(result["Movies"].values()) == [["metadata"]] * 3
-    assert len(window["evidence"]) == 3
+    request = AsyncMock(side_effect=[{"changes": [event]}] * 11 + [TimeoutError()])
+    monkeypatch.setattr(details, "tmdb_api_request", request)
+    scope = {"Movies": {*[r["rating_key"] for r in rows]}, "TV": {*[r["rating_key"] for r in shows]}}
+    plan = {"start_date": "2026-11-28", "end_date": "2026-11-29", "refresh_window": window}
+    work, attempts = asyncio.run(details.classify_change_work({}, plan, {"Movies": rows, "TV": shows}, scope, None))
+    assert attempts == request.await_count == 12
+    endpoints = [call.args[1] for call in request.await_args_list]
+    assert len(set(endpoints)) == 12
+    assert sum(endpoint.startswith("tv/") for endpoint in endpoints) == 8
+    assert len(window["evidence"]) == 11
     assert set(window["evidence"].values()) == {datetime(2026, 11, 29, 2, tzinfo=timezone.utc).timestamp()}
-    cfg["_findings_scopes"]["Movies"]["server_id"] = "other"
-    assert run() == {} and request.await_count == 4
+    assert all(lanes == ["metadata"] for library in work.values() for lanes in library.values())
+    assert (("0" in work["Movies"]) == ("alt" in work["Movies"]))
+    assert asyncio.run(details.classify_change_work({}, plan, {}, {}, None)) == ({}, 0)
+    request.reset_mock(side_effect=True)
+    request.return_value = {"changes": [event]}
+    editions = [rows[0], rows[-1]]
+    assert asyncio.run(details.classify_change_work({}, plan, {"Movies": editions}, {"Movies": {"0", "alt"}}, None)) == (
+        {"Movies": {"0": ["metadata"], "alt": ["metadata"]}}, 1,
+    )
+    request.return_value = {"changes": [{"key": "overview"}]}
+    assert asyncio.run(details.classify_change_work({}, plan, {"Movies": editions}, {"Movies": {"0", "alt"}}, None)) == ({}, 1)
 
-    def unavailable(_config):
-        raise sqlite3.OperationalError()
-
-    monkeypatch.setattr(gaps, "open_gap_items", unavailable)
-    assert run() == {}
 
 
 def test_item_routing_keeps_other_due_work_and_plex_changes():
     now = datetime(2026, 12, 1, tzinfo=timezone.utc)
-    cfg = {"_tmdb_gap_work": {"1": ["metadata"]}, "image_upgrades": {"default_days": 30}}
+    cfg = {"_tmdb_change_work": {"1": ["metadata"]}, "image_upgrades": {"default_days": 30}}
     item = SimpleNamespace(type="movie", ratingKey="1", updatedAt="a")
     cached = {
         "rating_key": "1",
@@ -115,6 +108,9 @@ def test_item_routing_keeps_other_due_work_and_plex_changes():
         )[0].reasons
 
     assert reasons() == {"metadata"}
+    cfg["_managed_repairs"] = {"1": {"poster": "missing"}}
+    assert reasons() == {"metadata", "poster", "repair_only_poster"}
+    cfg.pop("_managed_repairs")
     cached.pop("poster_last_checked")
     assert reasons() == {"metadata", "poster"}
     item.updatedAt = "b"
@@ -146,6 +142,12 @@ def test_moved_premiere_only_triggers_once():
     cached["season_gap_air_dates"]["2"] = "2026-12-01"
     assert plan()[0].reasons == {"season"}
     assert "season_premiere_due" in plan()[0].selection_causes
+    combined = plan_items(
+        [item], {"x": cached}, "f", change_rating_keys=["1"],
+        config={"image_upgrades": {"default_days": 30}, "_tmdb_change_work": {"1": ["metadata"]}},
+        feature_flags={"metadata_basic": True, "season": True}, now=now,
+    )[0]
+    assert combined.reasons == {"metadata", "season"} and combined.premiere_seasons == {2}
     cached["season_last_checked"] = now.isoformat()
     assert not plan()
     cached["season_last_checked"] = "unknown"

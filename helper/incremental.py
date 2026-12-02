@@ -914,8 +914,8 @@ def plan_items(
                     if not cached.get("plex_child_fingerprint")
                     else "tv_child_inventory_changed"
                 )
-        gap_work = (config or {}).get("_tmdb_gap_work", {}).get(rating_key)
-        refine_change = selection_causes == {"tmdb_change_detected"} and bool(gap_work)
+        change_work = (config or {}).get("_tmdb_change_work", {}).get(rating_key)
+        refine_change = selection_causes == {"tmdb_change_detected"} and bool(change_work)
         media_type = getattr(item, "type", None)
         if selection_causes and not refine_change:
             reasons = enabled_work_reasons(media_type, feature_flags)
@@ -924,8 +924,8 @@ def plan_items(
             reasons = _work_for_due_causes(due)
             selection_causes.update(due)
             if refine_change:
-                reasons.update(set(gap_work) & enabled_work_reasons(media_type, feature_flags))
-                selection_causes.add("tmdb_gap_field_change")
+                reasons.update(set(change_work) & enabled_work_reasons(media_type, feature_flags))
+                selection_causes.add("tmdb_scoped_change")
         repair_outputs = (config or {}).get("_managed_repairs", {}).get(rating_key, {})
         lanes = {output.split()[0] for output in repair_outputs} & enabled_work_reasons(media_type, feature_flags)
         if lanes:
@@ -933,7 +933,8 @@ def plan_items(
             reasons.update(lanes)
             selection_causes.add("managed_poster_missing")
         premiere_seasons = frozenset()
-        if "season_premiere_due" in selection_causes and selection_causes <= {
+        season_causes = selection_causes - {"tmdb_change_detected", "tmdb_scoped_change"} if refine_change else selection_causes
+        if "season_premiere_due" in season_causes and season_causes <= {
             "season_premiere_due", "poster_refresh_due", "background_refresh_due",
             "metadata_pending_recheck", "plex_metadata_recheck",
         }:

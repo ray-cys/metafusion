@@ -13,7 +13,7 @@ from helper.state_db import (
     save_application_record,
 )
 from helper.tmdb import CHANGE_REFRESH_REUSE_SECONDS, tmdb_api_request
-from helper.tmdb_gap_rechecks import refine_gap_work
+from helper.tmdb_change_details import classify_change_work
 
 CHANGE_STATE_KEY = "tmdb_change_feed_v1"
 MAX_CHANGE_PAGES = 1000
@@ -187,9 +187,11 @@ async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, sessi
                 selected_items[media_type].add((str(library), str(rating_key)))
         if selected:
             rating_keys[str(library)] = selected
+    change_work, detail_probes = await classify_change_work(config, plan, inventory_by_library, rating_keys, session)
     return {
         "rating_keys": rating_keys,
-        "gap_work": await refine_gap_work(config, plan, inventory_by_library, rating_keys, session),
+        "change_work": change_work,
+        "detail_probes": detail_probes,
         "changed_ids": {media_type: sorted(values) for media_type, values in changed_ids.items()},
         "pages": {"movie": movie_result[1], "tv": tv_result[1]},
         "selected_items": {

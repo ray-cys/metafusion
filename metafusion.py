@@ -1456,13 +1456,15 @@ async def metafusion_main(config, logger):
                         logger.info(
                             "[TMDb] Change-aware recheck | Window: %s to %s | "
                             "Pages: Movies: %d, TV Shows: %d | "
-                            "Selected Plex items: Movies: %d, TV Shows: %d",
+                            "Selected Plex items: Movies: %d, TV Shows: %d | Detail probes: %d | Classified matches: %d",
                             tmdb_change_plan.get("start_date"),
                             tmdb_change_plan.get("end_date"),
                             change_summary.get("pages", {}).get("movie", 0),
                             change_summary.get("pages", {}).get("tv", 0),
                             selected_items.get("movie", 0),
                             selected_items.get("tv", 0),
+                            change_summary.get("detail_probes", 0),
+                            sum(len(items) for items in change_summary.get("change_work", {}).values()),
                         )
                     except TMDbChangeFeedError as change_error:
                         tmdb_change_plan["status"] = "feed_unavailable"
@@ -1616,7 +1618,7 @@ async def metafusion_main(config, logger):
                         library_config["_tmdb_refreshed_queries"] = config.setdefault("_tmdb_refreshed_queries", set())
                         library_config["_lookup_outcomes"] = {}
                         library_config["_coverage_items"] = config.setdefault("_coverage_items", {})
-                        library_config["_tmdb_gap_work"] = config.get("_tmdb_change_summary", {}).get("gap_work", {}).get(section.title, {})
+                        library_config["_tmdb_change_work"] = config.get("_tmdb_change_summary", {}).get("change_work", {}).get(section.title, {})
                         library_config["_tmdb_refresh_window"] = tmdb_change_plan.get("refresh_window") if tmdb_change_plan.get("status") == "ready" else None
                         library_config["_tmdb_refresh_ids"] = changed_tmdb_ids
                         library_config["_asset_destination_registry"] = (
