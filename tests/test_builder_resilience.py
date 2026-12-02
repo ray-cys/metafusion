@@ -1871,3 +1871,136 @@ def test_cached_tmdb_source_can_skip_artwork_download(monkeypatch, tmp_path):
     assert builder.cached_source_matches(
         "movie:plex:1", "/different.jpg", asset, "poster"
     ) is False
+
+
+def test_episode_detail_repairs_only_verified_gaps_within_budgets(monkeypatch, tmp_path):
+    calls = []
+
+    async def request(_config, endpoint, **options):
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        if endpoint == "tv/200/season/1":
+            return {"episodes": [
+                {"id": 400 + number, "episode_number": number, "name": f"Episode {number}",
+                 "overview": "Season summary" if number == 1 else "", "air_date": ""}
+                for number in range(1, 5)
+            ]}
+        number = int(endpoint.rsplit("/", 1)[1])
+        calls.append(number)
+        assert options["retries"] == 1 and options["timeout"] == 3
+        return {
+            "id": 401 if number == 1 else 999, "season_number": 1, "episode_number": number,
+            "overview": "Direct summary", "air_date": "2021-02-01",
+        }
+
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    meta = {
+        **tv_meta(),
+        "seasons_episodes": {1: [1, 2, 3, 4]},
+        "episode_evidence": {(1, n): {"tmdb_id": str(400 + n)} for n in range(1, 4)},
+    }
+    from helper.performance import PerformanceTracker
+
+    config = build_config(tmp_path)
+    tracker = config["_performance_tracker"] = PerformanceTracker()
+    config["_tmdb_episode_detail_budget"] = [3]
+    doc = {"metadata": {}}
+    asyncio.run(builder.build_tv(
+        config, doc, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert calls == [1, 2]
+    assert config["_tmdb_episode_detail_budget"] == [1]
+    episodes = doc["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"]
+    assert episodes[1]["summary"] == "Season summary"
+    assert episodes[1]["originally_available"] == "2021-02-01"
+    assert not episodes[2].get("summary")
+    counts = tracker.snapshot()["counters"]
+    assert counts["tmdb_episode_gap_lookups"] == 2
+    assert counts["tmdb_episode_fields_recovered"] == 1
+    config["_tmdb_episode_detail_budget"] = [0]
+    asyncio.run(builder.build_tv(
+        config, {"metadata": {}}, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert calls == [1, 2]
+
+
+@pytest.mark.parametrize("asset_type", ["poster", "season"])
+def test_repeat_quality_rejections_reuse_only_the_same_managed_comparison(monkeypatch, tmp_path, asset_type):
+    from helper.performance import PerformanceTracker
+
+    config = build_config(tmp_path)
+    tracker = config["_performance_tracker"] = PerformanceTracker()
+    stored = {}
+    state = {"seasons": {"0": stored}} if asset_type == "season" else stored
+    key = "tv:plex:1"
+    monkeypatch.setattr(builder, "load_cache", lambda: {key: state})
+    dest = tmp_path / "installed.jpg"
+    dest.write_bytes(b"installed")
+    source = {"file_path": "/candidate.jpg", "provider": "tmdb", "vote_average": 7}
+    downloads = []
+    comparison = False, "QUALITY_GUARD_REJECTED", {"quality_delta": -1}
+    def compare(*args, **kwargs):
+        return comparison
+    async def downloaded(_cfg, _meta, candidate, temp_path, *_args, **_kwargs):
+        downloads.append(candidate["vote_average"])
+        if candidate["vote_average"] == 6:
+            return candidate, False, 503, "Provider unavailable"
+        temp_path.write_bytes(b"new")
+        return candidate, True, 200, None
+    async def persist(*args, **kwargs):
+        stored.update(kwargs)
+    monkeypatch.setattr(builder, "_download_with_missing_failover", downloaded)
+    monkeypatch.setattr(builder, "smart_asset_upgrade", compare)
+    monkeypatch.setattr(builder, "smart_season_asset_upgrade", compare)
+    monkeypatch.setattr(builder, "meta_cache_async", persist)
+
+    async def evaluate(candidate, protection_status="managed"):
+        temp = tmp_path / "temp.jpg"
+        result = await builder._download_and_compare(
+            config, tv_meta(), candidate, temp, dest, [candidate],
+            cache_key=key, protection_status=protection_status,
+            asset_type=asset_type, media_type="tv", tmdb_id="200",
+            plex_season_number=0 if asset_type == "season" else None,
+        )
+        temp.unlink(missing_ok=True)
+        return result[-1]
+
+    async def run():
+        assert await evaluate(source) == comparison
+        assert (await evaluate(source))[-1]["cached_quality_rejection"]
+        source["vote_average"] = 8
+        assert await evaluate(source) == comparison
+        dest.write_bytes(b"replaced file")
+        assert await evaluate(source) == comparison
+        stored[f"{asset_type}_quality_rejection"]["checked"] = 0
+        assert await evaluate(source) == comparison
+        assert await evaluate(source, "unmanaged") == comparison
+        assert await evaluate({**source, "tmdb_canonical": True}) == comparison
+        config[f"{asset_type}_set"]["vote_threshold"] = 9
+        assert await evaluate(source) == comparison
+        unavailable = {**source, "vote_average": 6}
+        assert await evaluate(unavailable) is None
+        assert await evaluate(unavailable) is None
+        dest.unlink()
+        assert await evaluate(source) == comparison
+
+    asyncio.run(run())
+    assert downloads == [7, 8, 8, 8, 8, 8, 8, 6, 6, 8]
+    counts = tracker.snapshot()["counters"]
+    assert counts["artwork_quality_rejections"] == 8
+    assert counts["artwork_quality_rejections_reused"] == 1
+
+
+def test_episode_detail_repair_rejects_mismatched_slots_and_invalid_dates():
+    from helper.episode_identity import episode_detail_gaps, fill_episode_detail_gaps
+
+    original = {"id": 401, "overview": "", "air_date": ""}
+    assert not episode_detail_gaps(original, "number")
+    gaps = episode_detail_gaps(original, "id")
+    details = {"id": 401, "overview": "Verified", "air_date": "invalid", "season_number": 0, "episode_number": 2}
+    assert fill_episode_detail_gaps(original, None, 0, 2, gaps) == original
+    assert fill_episode_detail_gaps(original, details, 1, 2, gaps) == original
+    assert fill_episode_detail_gaps(original, details, 0, 2, gaps) == {**original, "overview": "Verified"}

@@ -103,6 +103,7 @@ def log_performance_summary(logger, tracker):
                 "Library processing",
                 f"{durations.get('library_processing', 0.0):.1f}s",
             ),
+            ("Metadata provenance write", f"{durations.get('metadata_provenance', 0.0):.3f}s"),
             ("Items/minute", f"{data['items_per_minute']:.1f}"),
         ),
     )
@@ -158,6 +159,21 @@ def log_performance_summary(logger, tracker):
                         for key, label in (("artwork", "Artwork"), ("changes", "Change tracking"),
                                            ("section_repair", "Section repairs"), ("disabled", "Cache disabled"),
                                            ("other", "Other"))]),
+    )
+    logger.info(
+        "[Performance] TMDb episode recovery | %s",
+        format_fields(
+            ("Lookups", int(counters.get("tmdb_episode_gap_lookups", 0))),
+            ("Fields recovered", int(counters.get("tmdb_episode_fields_recovered", 0))),
+        ),
+    )
+    logger.info(
+        "[Performance] Artwork comparisons | %s",
+        format_fields(
+            ("Compared", int(counters.get("artwork_quality_comparisons", 0))),
+            ("Quality rejections", int(counters.get("artwork_quality_rejections", 0))),
+            ("Repeat downloads avoided", int(counters.get("artwork_quality_rejections_reused", 0))),
+        ),
     )
     fanart_activity = sum(
         int(counters.get(name, 0))

@@ -12,8 +12,12 @@ from helper.concurrency import bounded_callables, bounded_map
 from helper.config import get_image_upgrade_days, mode_check
 from helper.diagnostics import record_kometa_metadata_audit
 from helper.episode_identity import (
+    EPISODE_DETAIL_JOB_LIMIT,
+    EPISODE_DETAIL_SHOW_LIMIT,
     anthology_sources,
+    episode_detail_gaps,
     episode_target,
+    fill_episode_detail_gaps,
     reciprocal_episode_ids,
     slot_evidence,
     verified_group,
@@ -29,7 +33,12 @@ from helper.incremental import premiere_due_seasons, same_source_verification_du
 from helper.io import atomic_replace_file, sha256_file
 from helper.kometa_reconciliation import record_generated_definition
 from helper.logging import format_fields, log_asset_status, log_builder_event
-from helper.metadata_provenance import kometa_coverage_delta, kometa_provenance_records
+from helper.metadata_provenance import (
+    kometa_coverage_delta,
+    kometa_provenance_records,
+    value_fingerprint,
+)
+from helper.performance import tracker_for
 from helper.plex import get_plex_country
 from helper.provider_mappings import (
     resolve_episode_overrides,
@@ -69,6 +78,7 @@ from modules.utils import (
     recursive_season_diff,
     smart_asset_upgrade,
     smart_season_asset_upgrade,
+    stale_image,
 )
 
 
@@ -592,6 +602,106 @@ async def _download_with_missing_failover(
     return initial_candidate, False, (
         failure_details[-1]["status"] if failure_details else None
     ), detail or "Artwork download failed"
+
+
+_QUALITY_REJECTION_TTL = 24 * 3600
+_QUALITY_REJECTION_CODES = {
+    "QUALITY_GUARD_REJECTED", "QUALITY_GUARD_REJECTED_SEASON",
+    "STALE_CANDIDATE_DOWNGRADE", "STALE_CANDIDATE_DOWNGRADE_SEASON",
+}
+
+
+def _quality_rejection_signature(config, candidate, destination, asset_type, entry, stale_days, tmdb_id):
+    try:
+        stat = destination.stat()
+    except OSError:
+        return None
+    return value_fingerprint({
+        "version": 1,
+        "item": tmdb_id,
+        "provider": _candidate_provider(candidate),
+        "canonical": bool(candidate.get("tmdb_canonical")),
+        "candidate": {key: candidate.get(key) for key in (
+            "file_path", "provider_image_id", "iso_639_1", "width", "height", "vote_average", "vote_count",
+        )},
+        "destination": str(destination),
+        "file": (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns),
+        "installed": {key: entry.get(key) for key in (
+            "bg_average" if asset_type == "background" else f"{asset_type}_average",
+            *(f"{asset_type}_{field}" for field in ("checksum", "source_path", "provider", "vote_count", "language")),
+        )},
+        "stale": stale_image(entry.get(f"{asset_type}_last_upgraded"), stale_days),
+        "upgrade_days": stale_days,
+        "policy": config.get(asset_type + "_set", {}),
+        "language": config.get("tmdb", {}).get("language"),
+        "fallback": config.get("tmdb", {}).get("fallback"),
+    })
+
+
+async def _download_and_compare(
+    config, meta, candidate, temp_path, destination, tmdb_candidates, *,
+    cache_key, protection_status, **selection,
+):
+    asset_type = selection["asset_type"]
+    season = selection.get("plex_season_number")
+    media_type = selection["media_type"]
+    interval_scope = "season" if season is not None else "series" if media_type == "tv" else "movie"
+    stale_days = get_image_upgrade_days(config, interval_scope)
+    signature = None
+    memo_key = f"{asset_type}_quality_rejection"
+    tracker = tracker_for(config)
+    if protection_status == "managed" and _candidate_provider(candidate) == "tmdb" and not candidate.get("tmdb_canonical"):
+        cached = load_cache().get(cache_key, {})
+        entry = cached if season is None else cached.get("seasons", {}).get(str(season), {})
+        signature = _quality_rejection_signature(
+            config, candidate, destination, asset_type, entry, stale_days, selection["tmdb_id"]
+        )
+        memo = entry.get(memo_key) or {}
+        if (
+            signature and memo.get("signature") == signature
+            and memo.get("status") in _QUALITY_REJECTION_CODES
+            and isinstance(memo.get("checked"), (int, float))
+            and 0 <= datetime.now(timezone.utc).timestamp() - memo["checked"] < _QUALITY_REJECTION_TTL
+        ):
+            if tracker:
+                tracker.increment("artwork_quality_rejections_reused")
+            context = {**memo.get("scores", {}), "cached_quality_rejection": True}
+            return candidate, True, None, None, (False, memo["status"], context)
+
+    best, success, status, error = await _download_with_missing_failover(
+        config, meta, candidate, temp_path, destination, tmdb_candidates, **selection,
+    )
+    if not success or not temp_path.exists():
+        return best, success, status, error, None
+    compare = smart_asset_upgrade if season is None else smart_season_asset_upgrade
+    options = {"asset_type": asset_type} if season is None else {"season_number": season}
+    cached = load_cache().get(cache_key, {})
+    comparison = await asyncio.to_thread(
+        compare, config, destination, best, new_image_path=temp_path, cache_key=cache_key,
+        stale_days=stale_days, cached_entry=cached, **options,
+    )
+    _, code, context = comparison
+    if tracker:
+        tracker.increment("artwork_quality_comparisons")
+        if code in _QUALITY_REJECTION_CODES:
+            tracker.increment("artwork_quality_rejections")
+    if signature and code in _QUALITY_REJECTION_CODES:
+        entry = cached if season is None else cached.get("seasons", {}).get(str(season), {})
+        if signature == _quality_rejection_signature(
+            config, best, destination, asset_type, entry, stale_days, selection["tmdb_id"]
+        ):
+            await meta_cache_async(
+                cache_key, meta.get("tmdb_id") or selection["tmdb_id"], meta.get("title"), meta.get("year"),
+                media_type, update_timestamp=False, season_number=season,
+                **{memo_key: {
+                    "signature": signature, "status": code,
+                    "checked": datetime.now(timezone.utc).timestamp(),
+                    "scores": {key: (context or {}).get(key, "?") for key in (
+                        "new_quality_score", "existing_quality_score", "quality_delta",
+                    )},
+                }},
+            )
+    return best, success, status, error, comparison
 
 
 def _asset_temp_path_or_defer(config, meta):
@@ -2337,13 +2447,15 @@ async def _build_movie(
             poster_action = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="poster",
                 media_type="movie",
                 tmdb_id=tmdb_id,
@@ -2365,17 +2477,12 @@ async def _build_movie(
                     f"Artwork provider chain failed: {error}",
                 )
                 poster_action = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "movie")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path, asset_type="poster",
-                    cache_key=cache_key, stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "movie", "poster", best,
-                    source_verified=True,
+                    source_verified=not (context or {}).get("cached_quality_rejection"),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2602,13 +2709,15 @@ async def _build_movie(
             background_action = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="background",
                 media_type="movie",
                 tmdb_id=tmdb_id,
@@ -2630,17 +2739,12 @@ async def _build_movie(
                     f"Artwork provider chain failed: {error}",
                 )
                 background_action = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "movie")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path, asset_type="background",
-                    cache_key=cache_key, stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "movie", "background", best,
-                    source_verified=True,
+                    source_verified=not (context or {}).get("cached_quality_rejection"),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3252,6 +3356,30 @@ async def _build_tv(
 
         split_pairs = set()
 
+        episode_detail_budget = config.setdefault(
+            "_tmdb_episode_detail_budget", [EPISODE_DETAIL_JOB_LIMIT]
+        )
+        show_probes_remaining = EPISODE_DETAIL_SHOW_LIMIT
+
+        async def fill_missing_episode_fields(episode, decision, source_id, season_number, episode_number):
+            nonlocal show_probes_remaining
+            gaps = episode_detail_gaps(episode, decision)
+            if not gaps or not show_probes_remaining or not episode_detail_budget[0]:
+                return episode
+            show_probes_remaining -= 1
+            episode_detail_budget[0] -= 1
+            endpoint = f"tv/{source_id}/season/{season_number}/episode/{episode_number}"
+            detail = await tmdb_api_request(config, endpoint, session=session, retries=1, timeout=3)
+            filled = fill_episode_detail_gaps(episode, detail, season_number, episode_number, gaps)
+            tracker = tracker_for(config)
+            if tracker:
+                tracker.increment("tmdb_episode_gap_lookups")
+                tracker.increment(
+                    "tmdb_episode_fields_recovered",
+                    sum(filled.get(field) != episode.get(field) for field in gaps),
+                )
+            return filled
+
         async def process_season(season_info):
             season_number = season_info.get("season_number")
             if (
@@ -3295,15 +3423,17 @@ async def _build_tv(
                     if episode.get("episode_number") is not None
                 }
                 swapped = reciprocal_episode_ids(meta, target_season, indexed, episode_overrides, series_mapping)
+                source_id, _ = season_source(season_number)
                 for plex_episode, target_episode in pairs:
                     pair = (season_number, plex_episode)
                     decision = slot_evidence(meta, pair, indexed, target_episode, episode_overrides, reviews, swapped if season_number == target_season else ())
                     if decision == "split_preserved":
                         split_pairs.add(pair)
                     elif target_episode in indexed and decision != "conflict":
-                        episodes[plex_episode] = episode_metadata(
-                            indexed[target_episode]
+                        episode = await fill_missing_episode_fields(
+                            indexed[target_episode], decision, source_id, target_season, target_episode
                         )
+                        episodes[plex_episode] = episode_metadata(episode)
             season_metadata = {
                 "title": get_meta_field(season_details, "name", "") or "",
                 "summary": get_meta_field(season_details, "overview", "") or "",
@@ -3711,13 +3841,15 @@ async def _build_tv(
             poster_action = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="poster",
                 media_type="tv",
                 tmdb_id=tmdb_id,
@@ -3740,17 +3872,12 @@ async def _build_tv(
                     f"Artwork provider chain failed: {error}",
                 )
                 poster_action = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "series")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path, asset_type="poster",
-                    cache_key=cache_key, stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "poster", best,
-                    source_verified=True,
+                    source_verified=not (context or {}).get("cached_quality_rejection"),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3976,13 +4103,15 @@ async def _build_tv(
             background_action = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="background",
                 media_type="tv",
                 tmdb_id=tmdb_id,
@@ -4005,17 +4134,12 @@ async def _build_tv(
                     f"Artwork provider chain failed: {error}",
                 )
                 background_action = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "series")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path, asset_type="background",
-                    cache_key=cache_key, stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "background", best,
-                    source_verified=True,
+                    source_verified=not (context or {}).get("cached_quality_rejection"),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4246,13 +4370,15 @@ async def _build_tv(
             season_poster_actions[season_number] = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="season",
                 media_type="tv",
                 tmdb_id=source_tmdb_id,
@@ -4280,19 +4406,13 @@ async def _build_tv(
                     f"Artwork provider chain failed: {error}",
                 )
                 season_poster_actions[season_number] = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "season")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_season_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path,
-                    cache_key=cache_key, season_number=season_number,
-                    stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "season", best,
                     season_number=season_number,
-                    source_verified=True,
+                    source_verified=not (context or {}).get("cached_quality_rejection"),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)

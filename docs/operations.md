@@ -985,6 +985,21 @@ MetaFusion can recover older unscoped evidence when its durable item and TMDb
 identity still match the current inventory. Recovered evidence counts as
 verified on an earlier run.
 
+When a Plex episode has a verified TMDb match and its season response omits a
+summary or air date, MetaFusion can check the individual episode. It uses up to
+two lookups per show and 24 per job. It fills only missing values after the
+episode ID and source slot agree. Alternate episode-group matching continues
+to follow its own checks. The **TMDb episode recovery** line counts lookups
+and fields recovered.
+
+For managed artwork, MetaFusion can reuse a quality rejection of the same TMDb
+image for up to 24 hours. The comparison is invalidated by changes to the
+candidate, installed file, scoring preferences, or upgrade eligibility.
+Canonical TMDb changes and failed downloads go through their normal checks.
+The **Artwork comparisons** line includes the number of repeat downloads
+avoided. **Metadata provenance write** tracks the time spent validating items
+in batches and writing their field evidence to SQLite.
+
 The **TMDb detail fetches** line reports HTTP attempts and elapsed time separately
 for movies, TV shows, TV seasons, and TV episodes and groups. Standard episode
 records arrive within season responses, so their fetch time appears under TV

@@ -3,6 +3,10 @@
 
 import re
 from collections import Counter
+from datetime import date
+
+EPISODE_DETAIL_JOB_LIMIT = 24
+EPISODE_DETAIL_SHOW_LIMIT = 2
 
 TMDB_AIRED = {"tmdb", "tmdbaired", "tmdbairing", "tmdb_aired"}
 
@@ -22,6 +26,36 @@ def episode_evidence(plex, source):
             return "conflict"
     return "number"
 
+
+
+def episode_detail_gaps(episode, decision):
+    if decision not in {"id", "title_date", "reviewed", "reciprocal_id_swap"} or not episode.get("id"):
+        return ()
+    return tuple(
+        field for field in ("overview", "air_date")
+        if not str(episode.get(field) or "").strip()
+    )
+
+
+def fill_episode_detail_gaps(episode, detail, season_number, episode_number, gaps):
+    if (
+        not isinstance(detail, dict)
+        or str(detail.get("id")) != str(episode["id"])
+        or detail.get("season_number") != season_number
+        or detail.get("episode_number") != episode_number
+    ):
+        return episode
+    recovered = {
+        field: detail[field]
+        for field in gaps
+        if isinstance(detail.get(field), str) and detail[field].strip()
+    }
+    if "air_date" in recovered:
+        try:
+            recovered["air_date"] = date.fromisoformat(recovered["air_date"]).isoformat()
+        except ValueError:
+            del recovered["air_date"]
+    return episode | recovered
 
 def reciprocal_episode_ids(meta, season, indexed, overrides, mapping):
     """Recognize two exchanged IDs only when each numbered record corroborates the other."""

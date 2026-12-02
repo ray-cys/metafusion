@@ -64,6 +64,7 @@ from helper.diagnostics import (
     write_support_report,
     write_unresolved_work_report,
 )
+from helper.episode_identity import EPISODE_DETAIL_JOB_LIMIT
 from helper.episode_order_audit import audit_episode_order
 from helper.fanart import (
     begin_fanart_cache,
@@ -1619,6 +1620,7 @@ async def metafusion_main(config, logger):
                         )
                         library_config["_tmdb_refreshed_queries"] = config.setdefault("_tmdb_refreshed_queries", set())
                         library_config["_lookup_outcomes"] = {}
+                        library_config["_tmdb_episode_detail_budget"] = config.setdefault("_tmdb_episode_detail_budget", [EPISODE_DETAIL_JOB_LIMIT])
                         library_config["_coverage_items"] = config.setdefault("_coverage_items", {})
                         library_config["_tmdb_change_work"] = config.get("_tmdb_change_summary", {}).get("change_work", {}).get(section.title, {})
                         library_config["_tmdb_refresh_window"] = tmdb_change_plan.get("refresh_window") if tmdb_change_plan.get("status") == "ready" else None
@@ -2048,6 +2050,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_findings_started"] = datetime.now(timezone.utc).isoformat()
     config["_coverage_inventory"] = {}
     config["_coverage_items"] = {}
+    config["_tmdb_episode_detail_budget"] = [EPISODE_DETAIL_JOB_LIMIT]
     config["_managed_repair_batches"] = {}
     config["_findings_scopes"] = {}
     config["_findings_inventory"] = {}
@@ -2236,6 +2239,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
             flush_tmdb_cache()
             flush_fanart_cache()
             if not config.get("settings", {}).get("dry_run", False):
+                provenance_started = time.monotonic()
                 try:
                     provenance_changes = save_metadata_provenance(
                         config.get("_metadata_provenance_records", [])
@@ -2250,6 +2254,8 @@ def run_metafusion_job(config, logger, runtime_status=None):
                         "[Metadata] Field provenance recording was deferred: %s",
                         provenance_error,
                     )
+                finally:
+                    performance_tracker.add_duration("metadata_provenance", time.monotonic() - provenance_started)
                 try:
                     tmdb_maintenance = tmdb_response_cache.maintain()
                     state_maintenance = maintain_state_database()

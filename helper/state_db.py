@@ -1645,56 +1645,60 @@ def save_metadata_provenance(records, *, prune=True, path=None):
     connection = _connect(path, writable=True)
     try:
         with connection:
-            changed = 0
-            for record in normalized:
-                media_exists = connection.execute(
-                    "SELECT 1 FROM media_state WHERE cache_key = ?",
-                    (str(record["cache_key"]),),
-                ).fetchone()
-                if media_exists is None:
-                    continue
-                cursor = connection.execute(
-                    """
-                    INSERT INTO metadata_field_provenance(
-                        cache_key, server_id, library_uuid, library_name,
-                        rating_key, media_type, title, tmdb_id, target,
-                        child_key, field_name, field_path, source_provider,
-                        source_id, action, policy, reason, value_fingerprint,
-                        first_recorded_at, last_changed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(cache_key, target, field_path) DO UPDATE SET
-                        server_id = excluded.server_id,
-                        library_uuid = excluded.library_uuid,
-                        library_name = excluded.library_name,
-                        rating_key = excluded.rating_key,
-                        media_type = excluded.media_type,
-                        title = excluded.title,
-                        tmdb_id = excluded.tmdb_id,
-                        child_key = excluded.child_key,
-                        field_name = excluded.field_name,
-                        source_provider = excluded.source_provider,
-                        source_id = excluded.source_id,
-                        action = excluded.action,
-                        policy = excluded.policy,
-                        reason = excluded.reason,
-                        value_fingerprint = excluded.value_fingerprint,
-                        last_changed_at = excluded.last_changed_at
-                    WHERE metadata_field_provenance.server_id IS NOT excluded.server_id
-                       OR metadata_field_provenance.library_uuid IS NOT excluded.library_uuid
-                       OR metadata_field_provenance.library_name IS NOT excluded.library_name
-                       OR metadata_field_provenance.rating_key IS NOT excluded.rating_key
-                       OR metadata_field_provenance.media_type IS NOT excluded.media_type
-                       OR metadata_field_provenance.title IS NOT excluded.title
-                       OR metadata_field_provenance.tmdb_id IS NOT excluded.tmdb_id
-                       OR metadata_field_provenance.child_key IS NOT excluded.child_key
-                       OR metadata_field_provenance.field_name IS NOT excluded.field_name
-                       OR metadata_field_provenance.source_provider IS NOT excluded.source_provider
-                       OR metadata_field_provenance.source_id IS NOT excluded.source_id
-                       OR metadata_field_provenance.action IS NOT excluded.action
-                       OR metadata_field_provenance.policy IS NOT excluded.policy
-                       OR metadata_field_provenance.reason IS NOT excluded.reason
-                       OR metadata_field_provenance.value_fingerprint IS NOT excluded.value_fingerprint
-                    """,
+            connection.execute("BEGIN IMMEDIATE")
+            keys = list(dict.fromkeys(str(record["cache_key"]) for record in normalized))
+            existing: set[str] = set()
+            for offset in range(0, len(keys), 500):
+                batch = keys[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                existing.update(row[0] for row in connection.execute(
+                    f"SELECT cache_key FROM media_state WHERE cache_key IN ({placeholders})",
+                    batch,
+                ))
+            normalized = [record for record in normalized if str(record["cache_key"]) in existing]
+            cursor = connection.executemany(
+                """
+                INSERT INTO metadata_field_provenance(
+                    cache_key, server_id, library_uuid, library_name,
+                    rating_key, media_type, title, tmdb_id, target,
+                    child_key, field_name, field_path, source_provider,
+                    source_id, action, policy, reason, value_fingerprint,
+                    first_recorded_at, last_changed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key, target, field_path) DO UPDATE SET
+                    server_id = excluded.server_id,
+                    library_uuid = excluded.library_uuid,
+                    library_name = excluded.library_name,
+                    rating_key = excluded.rating_key,
+                    media_type = excluded.media_type,
+                    title = excluded.title,
+                    tmdb_id = excluded.tmdb_id,
+                    child_key = excluded.child_key,
+                    field_name = excluded.field_name,
+                    source_provider = excluded.source_provider,
+                    source_id = excluded.source_id,
+                    action = excluded.action,
+                    policy = excluded.policy,
+                    reason = excluded.reason,
+                    value_fingerprint = excluded.value_fingerprint,
+                    last_changed_at = excluded.last_changed_at
+                WHERE metadata_field_provenance.server_id IS NOT excluded.server_id
+                   OR metadata_field_provenance.library_uuid IS NOT excluded.library_uuid
+                   OR metadata_field_provenance.library_name IS NOT excluded.library_name
+                   OR metadata_field_provenance.rating_key IS NOT excluded.rating_key
+                   OR metadata_field_provenance.media_type IS NOT excluded.media_type
+                   OR metadata_field_provenance.title IS NOT excluded.title
+                   OR metadata_field_provenance.tmdb_id IS NOT excluded.tmdb_id
+                   OR metadata_field_provenance.child_key IS NOT excluded.child_key
+                   OR metadata_field_provenance.field_name IS NOT excluded.field_name
+                   OR metadata_field_provenance.source_provider IS NOT excluded.source_provider
+                   OR metadata_field_provenance.source_id IS NOT excluded.source_id
+                   OR metadata_field_provenance.action IS NOT excluded.action
+                   OR metadata_field_provenance.policy IS NOT excluded.policy
+                   OR metadata_field_provenance.reason IS NOT excluded.reason
+                   OR metadata_field_provenance.value_fingerprint IS NOT excluded.value_fingerprint
+                """,
+                (
                     (
                         str(record["cache_key"]),
                         str(record.get("server_id") or "unknown"),
@@ -1720,9 +1724,11 @@ def save_metadata_provenance(records, *, prune=True, path=None):
                         ),
                         current,
                         current,
-                    ),
-                )
-                changed += max(0, int(cursor.rowcount))
+                    )
+                    for record in normalized
+                ),
+            )
+            changed = max(0, int(cursor.rowcount))
             if prune:
                 grouped: dict[tuple[str, str], set[str]] = {}
                 for record in normalized:
