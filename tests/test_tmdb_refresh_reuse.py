@@ -175,3 +175,47 @@ def test_combined_detail_cache_requires_fresh_proof_for_change_recheck(monkeypat
     assert counters["tmdb_combined_cache_hits"] == 1
     assert counters["tmdb_refresh_reused_across_runs"] == 1
     assert counters["tmdb_requests"] == 5
+
+
+def test_detail_timing_counts_network_attempts_by_resource(monkeypatch, caplog):
+    import logging
+
+    from helper.performance import PerformanceTracker, log_performance_summary
+
+    monkeypatch.setattr(tmdb, "tmdb_response_cache", Cache())
+    now = [0.0]
+
+    class TimedResponse(TMDbResponse):
+        async def __aenter__(self):
+            now[0] += 0.5
+            return await super().__aenter__()
+
+    cfg = _tmdb_config()
+    tracker = PerformanceTracker(clock=lambda: now[0])
+    cfg["_performance_tracker"] = tracker
+
+    async def run():
+        for route in (
+            "movie/1",
+            "tv/2",
+            "tv/2/season/0",
+            "tv/2/season/0/episode/3",
+            "tv/2/episode_groups",
+            "tv/episode_group/example",
+            "movie/changes",
+        ):
+            await tmdb.tmdb_api_request(
+                cfg, route, session=Session(TimedResponse(payload={"id": 1})), retries=1,
+            )
+        await tmdb.tmdb_api_request(cfg, "movie/1", session=Session(), retries=1)
+        await tmdb.tmdb_api_request(
+            cfg, "tv/2/season/3", session=Session(TimedResponse(status=404)), retries=1,
+        )
+
+    asyncio.run(run())
+    with caplog.at_level(logging.INFO):
+        log_performance_summary(logging.getLogger("test"), tracker)
+    assert (
+        "Movies: 0.50s across 1 attempts | TV shows: 0.50s across 1 attempts | "
+        "TV seasons: 1.00s across 2 attempts | TV episodes and groups: 1.50s across 3 attempts"
+    ) in caplog.text

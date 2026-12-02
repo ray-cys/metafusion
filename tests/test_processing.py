@@ -695,8 +695,9 @@ def test_explain_selection_reports_causes_without_loading_metadata(
         )
 
     assert result == []
-    assert "new: 2" in caplog.text
-    assert "due: 1" in caplog.text
+    assert "New: 2" in caplog.text
+    assert "Due: 1" in caplog.text
+    assert "Work: Season poster" in caplog.text
     assert "Selected: 2" in caplog.text
 
 

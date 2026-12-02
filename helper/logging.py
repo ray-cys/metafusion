@@ -144,6 +144,42 @@ def format_fields(*fields):
     return " | ".join(rendered)
 
 
+_LOG_CODE_LABELS = {
+    "tmdb": "TMDb",
+    "plex": "Plex",
+    "fanart": "Fanart.tv",
+    "item": "Library item",
+    "nested": "Child operations",
+    "healthy_window": "Recent requests were healthy",
+    "never_checked": "Never checked",
+    "previously_verified": "Verified on an earlier run",
+    "policy_protected": "Protected by policy",
+    "source_missing": "Missing at source",
+    "not_applicable": "Not applicable",
+    "ok": "Completed",
+    "new_rating_key": "New Plex item",
+    "missing_plex_update_marker": "Plex update time unavailable",
+    "plex_updated_at_changed": "Plex item changed",
+    "tmdb_change_detected": "TMDb change detected",
+    "tmdb_scoped_change": "TMDb change type confirmed",
+    "tv_child_inventory_baseline": "First season and episode inventory",
+    "tv_child_inventory_changed": "Season or episode inventory changed",
+    "managed_poster_missing": "Managed poster missing",
+    "season": "Season poster",
+    "repair_only_season": "Repair missing season posters only",
+}
+
+
+def log_code_label(code):
+    """Render a controlled status or reason for people reading plain-text logs."""
+    value = str(code)
+    return _LOG_CODE_LABELS.get(value, value[:1].upper() + value[1:].replace("_", " "))
+
+
+def format_log_counts(counts):
+    return ", ".join(f"{log_code_label(code)}: {count:,}" for code, count in sorted(counts.items())) or "None"
+
+
 def log_section(logger, component, title):
     """Emit a lightweight divider that remains readable in plain Docker logs."""
     line = f"[{component}] ── {title} ──"
@@ -648,7 +684,7 @@ def log_builder_event(event, logger=None, **kwargs):
     messages = {
         "builder_missing_tmdb_and_imdb_id": "[Identity] {media_type} | {full_title} | Missing required external ID | Expected: TMDb or IMDb",
         "builder_missing_tvdb_id_and_tmdb_id": "[Identity] {media_type} | {full_title} | Missing required external ID | Expected: TVDb or TMDb",
-        "builder_missing_tvdb_id_and_imdb_id": "[Identity] {media_type} | {full_title} | Kometa metadata skipped | No TVDb or IMDb match ID | Enabled artwork checks continue",
+        "builder_unsafe_kometa_show_match": "[Identity] {media_type} | {full_title} | Kometa metadata skipped | IMDb ID or unique Plex title and year required | Enabled artwork checks continue",
         "builder_no_tmdb_id": "[Identity] {media_type} | {full_title} | TMDb identity unresolved | Action: Skipped",
         "builder_invalid_tmdb_id": "[Identity] {media_type} | {full_title} | TMDb resource unavailable | Action: Skipped",
         "builder_tmdb_id_recovered": "[Identity] {media_type} | {full_title} | Recovered stale TMDb identity | Old: {old_id} | New: {new_id}",
@@ -708,7 +744,7 @@ def log_builder_event(event, logger=None, **kwargs):
     levels = {
         "builder_missing_tmdb_and_imdb_id": "warning",
         "builder_missing_tvdb_id_and_tmdb_id": "warning",
-        "builder_missing_tvdb_id_and_imdb_id": "warning",
+        "builder_unsafe_kometa_show_match": "warning",
         "builder_no_tmdb_id": "warning",
         "builder_invalid_tmdb_id": "warning",
         "builder_tmdb_id_recovered": "warning",

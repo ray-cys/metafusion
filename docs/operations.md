@@ -956,11 +956,29 @@ warnings against an existing Plex rating key.
 
 Core state and Formula 1 state use SQLite online backups before upgrading a supported older schema. MetaFusion independently opens the copy, runs `quick_check`, and verifies the original schema version before publishing it beside the database. The filename records the old schema, UTC time and build commit (or `unknown` for an unidentified build). The newest two recovery points per database are retained. A backup or verification failure stops the migration. Routine starts at the current schema create no snapshot. Restore remains an explicit administrator action.
 
+### TV identity in Kometa and Plex
+
+MetaFusion gets TV metadata from TMDb. Plex mode applies eligible metadata to the
+Plex item by rating key. Kometa mode generates an IMDb match when an IMDb ID is
+available, or uses a unique Plex title and year. Kometa interprets a numeric TV
+`mapping_id` as TVDb, so MetaFusion does not write TMDb IDs into that field.
+Existing generated entries switch to the new match when their metadata is
+reprocessed. TVDb IDs can still help resolve a TMDb identity or look up TV
+artwork from Fanart.tv. Plex episode ordering is a separate setting.
+
 ### Interpreting TMDb cache efficiency
 
 The INFO hit rate is cache hits divided by hits plus ordinary misses. A cached 404 counts as a hit. Forced refreshes are counted separately. Once a changed title or season has returned a complete response for an exact query, another edition or library can reuse that result for the rest of the job. Reuse counts as a hit. Different locale or image-language queries are independent. An incomplete or failed refresh remains eligible for another attempt, and each new job starts with fresh tracking.
 
 Movie, show, and season detail requests include TMDb's image lists when the corresponding artwork is scheduled for evaluation. Metadata-only requests keep the same metadata fields and locale. They can reuse a fresh combined response from the same locale and artwork-language configuration. An artwork lookup always requires the image-bearing variant. For a TMDb change recheck, combined cache reuse also requires valid refresh evidence. Existing combined cache entries age out through normal cache retention.
+
+The **TMDb detail fetches** line reports HTTP attempts and elapsed time separately
+for movies, TV shows, TV seasons, and TV episodes and groups. Standard episode
+records arrive within season responses, so their fetch time appears under TV
+seasons. Requests for episode details or alternate episode groups appear in the
+episode bucket. These are accumulated request times, excluding cache hits,
+concurrency waits and retry delays. Parallel requests can overlap, so the totals
+can exceed the wall-clock library processing time.
 
 The response bodies line reports decoded JSON bytes separately from artwork bytes across measured successful TMDb responses. Combined cache hits count metadata-only requests served by an image-bearing cache entry. Compare bytes alongside the number of measured responses and the work performed in each run.
 

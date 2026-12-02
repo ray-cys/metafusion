@@ -1,6 +1,7 @@
 import threading
 import time
 from collections import Counter
+from contextlib import contextmanager
 from contextvars import ContextVar
 
 from helper.logging import format_fields
@@ -26,6 +27,15 @@ class PerformanceTracker:
     def add_duration(self, name, seconds):
         with self._lock:
             self._durations[str(name)] += max(0.0, float(seconds))
+
+    @contextmanager
+    def tmdb_detail_attempt(self, kind):
+        started = self._clock()
+        try:
+            yield
+        finally:
+            self.increment(f"tmdb_detail_{kind}_attempts")
+            self.add_duration(f"tmdb_detail_{kind}", self._clock() - started)
 
     def record_item(self, library, rating_key, seconds):
         duration = max(0.0, float(seconds))
@@ -118,6 +128,20 @@ def log_performance_summary(logger, tracker):
                 int(counters.get("tmdb_circuit_rejections", 0)),
             ),
         ),
+    )
+    logger.info(
+        "[Performance] TMDb detail fetches | %s",
+        format_fields(*[
+            (
+                label,
+                f"{durations.get(f'tmdb_detail_{kind}', 0.0):.2f}s across "
+                f"{int(counters.get(f'tmdb_detail_{kind}_attempts', 0)):,} attempts",
+            )
+            for kind, label in (
+                ("movie", "Movies"), ("show", "TV shows"),
+                ("season", "TV seasons"), ("episode", "TV episodes and groups"),
+            )
+        ]),
     )
     logger.info(
         "[Performance] TMDb response bodies | %s",

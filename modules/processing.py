@@ -22,6 +22,7 @@ from helper.identity import (
     cache_key_for_meta,
     item_identity,
     metadata_key_for_meta,
+    metadata_title_group,
     plex_identity_fingerprint,
 )
 from helper.incremental import (
@@ -35,7 +36,8 @@ from helper.incremental import (
 )
 from helper.logging import (
     PlexMetadataProgress,
-    format_fields,
+    format_log_counts,
+    log_code_label,
     log_item_outcomes,
     log_processing_event,
 )
@@ -977,18 +979,15 @@ async def process_library(
                     library_name=library_name,
                     rating_key=getattr(planned.item, "ratingKey", "unknown"),
                     title=getattr(planned.item, "title", "Unknown"),
-                    causes=", ".join(sorted(planned.selection_causes)),
-                    work=", ".join(sorted(planned.reasons)),
+                    causes=", ".join(map(log_code_label, sorted(planned.selection_causes))),
+                    work=", ".join(map(log_code_label, sorted(planned.reasons))),
                 )
             log_processing_event(
                 "processing_selection_summary",
                 library_name=library_name,
                 selected=len(planned_items),
                 skipped=max(0, candidate_count - len(planned_items)),
-                causes=(
-                    format_fields(*sorted(cause_counts.items()))
-                    or "none"
-                ),
+                causes=format_log_counts(cause_counts),
             )
             return []
 
@@ -1114,7 +1113,7 @@ async def process_library(
             for item in all_items
         ]
         identity_groups = global_identity_counts or Counter(
-            (
+            metadata_title_group(
                 ("tv" if (meta.get("library_type") or "").lower() == "show" else (meta.get("library_type") or "").lower()),
                 meta.get("title"),
                 meta.get("year"),
@@ -1169,7 +1168,7 @@ async def process_library(
                 )
             elif media_type == "tv":
                 meta["requires_unique_key"] = identity_groups[
-                    ("tv", meta.get("title"), meta.get("year"))
+                    metadata_title_group("tv", meta.get("title"), meta.get("year"))
                 ] > 1
             key = (meta.get("title"), meta.get("year"), media_type, item_identity(meta))
             plex_metadata_dict[key] = meta

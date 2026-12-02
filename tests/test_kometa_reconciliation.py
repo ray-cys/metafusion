@@ -119,6 +119,10 @@ def test_corrupt_native_state_fails_closed(tmp_path):
 @pytest.mark.parametrize(
     ("match", "kind", "records", "expected"),
     [
+        ({"title": "Show", "year": 2025}, "tv", [{"title": "SHOW", "year": "2025"}], True),
+        ({"title": "Show", "year": 2025}, "tv", [{"title": "Show", "year": 2024}], False),
+        ({"title": "Show", "year": 2025}, "tv", [{"title": "Show"}], None),
+        ({"title": "Show", "year": 2025}, "tv", [{"title": "Show", "year": 2025}] * 2, None),
         ({}, "tv", [], None),
         ({"mapping_id": "tt1"}, "tv", [{"imdb_id": "tt1"}], True),
         ({"mapping_id": 1}, "movie", [{}], None),

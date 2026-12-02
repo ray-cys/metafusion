@@ -71,6 +71,7 @@ from helper.fanart import (
     flush_fanart_cache,
 )
 from helper.findings import export_findings, publish_findings
+from helper.identity import metadata_title_group
 from helper.identity_diagnostics import run_identity_inspection
 from helper.incremental import (
     config_fingerprint,
@@ -89,10 +90,12 @@ from helper.logging import (
     check_sys_requirements,
     finish_run_file_logging,
     format_fields,
+    format_log_counts,
     get_meta_banner,
     get_setup_logging,
     log_artwork_gap_snapshot,
     log_cleanup_event,
+    log_code_label,
     log_config_event,
     log_final_summary,
     log_main_event,
@@ -1409,7 +1412,7 @@ async def metafusion_main(config, logger):
                             media_type = normalize_library_type(record.get("media_type"))
                             title = record.get("title")
                             year = record.get("year")
-                            identity_counts[(media_type, title, year)] += 1
+                            identity_counts[metadata_title_group(media_type, title, year)] += 1
                             if media_type == "movie":
                                 edition = record.get("edition")
                                 edition_counts[(title, year, edition)] += 1
@@ -1934,7 +1937,15 @@ async def metafusion_main(config, logger):
                 unchanged_documents=unchanged_documents,
             )
             unchanged_documents.clear()
-            logger.info("[Kometa] Metadata reconciliation | %s", reconciliation)
+            logger.info(
+                "[Kometa] Metadata reconciliation | %s",
+                format_fields(
+                    ("Status", log_code_label(reconciliation["status"])),
+                    ("Restored", reconciliation["restored"]),
+                    ("Deferred", reconciliation["deferred"]),
+                    ("Protected", reconciliation["protected"]),
+                ),
+            )
 
             if not targeted:
                 config["_coverage_inventory"] = section_inventory_records
@@ -2297,7 +2308,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
                     counts = publish_findings(config, success, path=STATE_DATABASE, base_dir=BASE_CONFIG_DIR)
                     for library, evidence in config.get("_coverage_summary", {}).items():
                         logger.info("[Coverage] %s | Metadata fields: %s | Posters: %s | Unknown child inventories: %s | Managed files sampled: %s of %s | Estimated sweep runs: %s | Estimated sweep days: %s",
-                                    library, dict(evidence["fields"]), dict(evidence["posters"]),
+                                    library, format_log_counts(evidence["fields"]), format_log_counts(evidence["posters"]),
                                     evidence["unknown_child_inventories"], evidence["managed_files_sampled"], evidence["eligible_posters"],
                                     evidence["estimated_sweep_runs"], evidence["estimated_sweep_days"] if evidence["estimated_sweep_days"] is not None else "unscheduled")
                     logger.info("[Findings] New: %d | Persistent: %d | Resolved: %d | Not rechecked: %d",

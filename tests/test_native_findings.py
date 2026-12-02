@@ -246,13 +246,16 @@ def test_job_logs_scoped_coverage(tmp_path, monkeypatch, caplog):
 
     _patch_job_services(monkeypatch, tmp_path)
     def publish(config, *_args, **_kwargs):
-        config["_coverage_summary"] = {"Movies": {"fields": {"verified": 1}, "posters": {"never_checked": 1},
+        config["_coverage_summary"] = {"Movies": {"fields": {"previously_verified": 1}, "posters": {"never_checked": 1, "policy_protected": 2},
                                                   "unknown_child_inventories": 0, "managed_files_sampled": 0, "eligible_posters": 0, "estimated_sweep_runs": 0, "estimated_sweep_days": None}}
         return dict.fromkeys(("new", "persistent", "resolved", "not_rechecked"), 0)
     monkeypatch.setattr(metafusion, "publish_findings", publish)
     with caplog.at_level(logging.INFO):
         assert metafusion.run_metafusion_job({"settings": {"mode": "kometa"}}, logging.getLogger("findings"))
-    assert "[Coverage] Movies" in caplog.text and "never_checked" in caplog.text
+    assert "[Coverage] Movies" in caplog.text
+    assert "Verified on an earlier run: 1" in caplog.text
+    assert "Never checked: 1" in caplog.text and "Protected by policy: 2" in caplog.text
+    assert "never_checked" not in caplog.text and "catalogue_sha256" not in caplog.text
 
 
 def test_compact_findings_and_cli_action_report(tmp_path, monkeypatch, capsys):

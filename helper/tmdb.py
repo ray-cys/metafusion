@@ -5,6 +5,7 @@ import re
 import time
 import unicodedata
 import weakref
+from contextlib import nullcontext
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiolimiter import AsyncLimiter
@@ -163,6 +164,14 @@ def _cached_query(cache_hash, endpoint, refresh, refreshed, window):
     if recent and not reuse and not _positive_details(value):
         return _CACHE_MISS, False, False
     return value, reuse, recent
+
+
+_DETAIL_ROUTES = (
+    (re.compile(r"movie/\d+"), "movie"),
+    (re.compile(r"tv/\d+"), "show"),
+    (re.compile(r"tv/\d+/season/\d+"), "season"),
+    (re.compile(r"tv/\d+/(?:season/\d+/episode/\d+|episode_groups)|tv/episode_group/[^/]+"), "episode"),
+)
 
 
 async def tmdb_api_request(
@@ -329,6 +338,9 @@ async def tmdb_api_request(
                 purpose = "other"
             performance.increment("tmdb_uncached_" + purpose)
 
+    detail_kind = next(
+        (kind for route, kind in _DETAIL_ROUTES if route.fullmatch(endpoint_or_url)), None
+    ) if performance and not raw else None
     for attempt in range(1, retries + 1):
         rate_limit_waited = False
         retry_after = 0
@@ -338,80 +350,81 @@ async def tmdb_api_request(
                 performance.increment("tmdb_requests")
             async with get_tmdb_limiter():
                 async with runtime_slot(config, "tmdb") as concurrency:
-                    async with session.get(url, params=query, **kwargs) as response:
-                        if response.status == 200:
-                            if raw:
-                                data = await _read_limited(response, max_response_bytes)
-                            else:
-                                data = await response.json()
-                            if performance:
-                                body_bytes = len(data) if raw else getattr(
-                                    getattr(response, "content", None), "total_bytes", None
-                                )
-                                if isinstance(body_bytes, int):
-                                    kind = "artwork" if raw else "json"
-                                    performance.increment(f"tmdb_response_{kind}_bytes", body_bytes)
-                                    performance.increment("tmdb_response_bodies_measured")
-                        elif response.status == 429:
-                            retry_after = min(
-                                60,
-                                max(0, int(response.headers.get("Retry-After", delay))),
-                            )
-                            concurrency.failure(
-                                "rate_limit",
-                                cooldown=retry_after,
-                            )
-                            log_tmdb_event("tmdb_rate_limited", retry_after=retry_after, query=logged_query)
-                            if performance:
-                                performance.increment("tmdb_rate_limits")
-                                performance.increment(
-                                    "tmdb_rate_limit_wait_seconds", retry_after
-                                )
-                            rate_limit_waited = True
-                        else:
-                            if response.status >= 500:
-                                concurrency.failure("server_error")
-                            elif response.status in {401, 403}:
-                                concurrency.failure("authorization_error")
-                            body = redact_secrets(await response.text(), *sensitive_values)
-                            log_tmdb_event("tmdb_non_200", status=response.status, url=logged_url, query=logged_query, body=body[:500])
-                            if response.status == 404 or (raw and response.status == 410):
-                                if cache:
-                                    negative_hours = max(
-                                        0.1,
-                                        float(
-                                            config.get("tmdb_cache", {}).get(
-                                                "negative_ttl_hours", 12.0
-                                            )
-                                        ),
+                    with performance.tmdb_detail_attempt(detail_kind) if detail_kind else nullcontext():
+                        async with session.get(url, params=query, **kwargs) as response:
+                            if response.status == 200:
+                                if raw:
+                                    data = await _read_limited(response, max_response_bytes)
+                                else:
+                                    data = await response.json()
+                                if performance:
+                                    body_bytes = len(data) if raw else getattr(
+                                        getattr(response, "content", None), "total_bytes", None
                                     )
-                                    if "/season/" in str(endpoint_or_url):
-                                        negative_hours = min(
-                                            negative_hours,
-                                            max(
-                                                0.1,
-                                                float(
-                                                    config.get("incremental", {}).get(
-                                                        "metadata_pending_recheck_hours",
-                                                        24.0,
-                                                    )
-                                                ),
+                                    if isinstance(body_bytes, int):
+                                        kind = "artwork" if raw else "json"
+                                        performance.increment(f"tmdb_response_{kind}_bytes", body_bytes)
+                                        performance.increment("tmdb_response_bodies_measured")
+                            elif response.status == 429:
+                                retry_after = min(
+                                    60,
+                                    max(0, int(response.headers.get("Retry-After", delay))),
+                                )
+                                concurrency.failure(
+                                    "rate_limit",
+                                    cooldown=retry_after,
+                                )
+                                log_tmdb_event("tmdb_rate_limited", retry_after=retry_after, query=logged_query)
+                                if performance:
+                                    performance.increment("tmdb_rate_limits")
+                                    performance.increment(
+                                        "tmdb_rate_limit_wait_seconds", retry_after
+                                    )
+                                rate_limit_waited = True
+                            else:
+                                if response.status >= 500:
+                                    concurrency.failure("server_error")
+                                elif response.status in {401, 403}:
+                                    concurrency.failure("authorization_error")
+                                body = redact_secrets(await response.text(), *sensitive_values)
+                                log_tmdb_event("tmdb_non_200", status=response.status, url=logged_url, query=logged_query, body=body[:500])
+                                if response.status == 404 or (raw and response.status == 410):
+                                    if cache:
+                                        negative_hours = max(
+                                            0.1,
+                                            float(
+                                                config.get("tmdb_cache", {}).get(
+                                                    "negative_ttl_hours", 12.0
+                                                )
                                             ),
                                         )
-                                    tmdb_response_cache.set(
-                                        cache_hash,
-                                        {_NEGATIVE_STATUS_KEY: 404},
-                                        ttl_seconds=negative_hours * 3600,
-                                    )
-                                    log_tmdb_event(
-                                        "tmdb_negative_cached",
-                                        url=logged_url,
-                                        ttl_hours=negative_hours,
-                                    )
-                                outcome(config, endpoint_or_url, "source_empty")
-                                # Missing resources are retried after a short negative
-                                # TTL instead of on every item or caching them forever.
-                                return None
+                                        if "/season/" in str(endpoint_or_url):
+                                            negative_hours = min(
+                                                negative_hours,
+                                                max(
+                                                    0.1,
+                                                    float(
+                                                        config.get("incremental", {}).get(
+                                                            "metadata_pending_recheck_hours",
+                                                            24.0,
+                                                        )
+                                                    ),
+                                                ),
+                                            )
+                                        tmdb_response_cache.set(
+                                            cache_hash,
+                                            {_NEGATIVE_STATUS_KEY: 404},
+                                            ttl_seconds=negative_hours * 3600,
+                                        )
+                                        log_tmdb_event(
+                                            "tmdb_negative_cached",
+                                            url=logged_url,
+                                            ttl_hours=negative_hours,
+                                        )
+                                    outcome(config, endpoint_or_url, "source_empty")
+                                    # Missing resources are retried after a short negative
+                                    # TTL instead of on every item or caching them forever.
+                                    return None
             if response.status == 200:
                 outcome(config, endpoint_or_url)
                 keep = True

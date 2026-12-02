@@ -24,13 +24,21 @@ def record_generated_definition(config, media_type, key, entry):
     }
 
 
+def _title_year(record):
+    title, year = record.get("title"), record.get("year")
+    if isinstance(title, str) and title.strip() and str(year).isdigit():
+        return title.casefold(), str(year)
+    return None
+
+
 def _identity(match, kind):
     value = str(match.get("mapping_id") or "")
     if value.isdigit():
         return ("tmdb_id" if kind == "movie" else "tvdb_id", value)
     if value.startswith("tt") and value[2:].isdigit():
         return "imdb_id", value
-    return None
+    title_year = _title_year(match)
+    return ("title_year", title_year) if kind == "tv" and title_year else None
 
 
 class InventoryIndex:
@@ -39,12 +47,16 @@ class InventoryIndex:
     def __init__(self, records):
         self.matches = {}
         self.editions = {}
-        self.complete = {"tmdb_id", "tvdb_id", "imdb_id"} if records else set()
+        self.complete = {"tmdb_id", "tvdb_id", "imdb_id", "title_year"} if records else set()
         for record in records:
-            for provider in ("tmdb_id", "tvdb_id", "imdb_id"):
-                value = record.get(provider)
+            for provider, value in (
+                ("tmdb_id", str(record.get("tmdb_id") or "")),
+                ("tvdb_id", str(record.get("tvdb_id") or "")),
+                ("imdb_id", str(record.get("imdb_id") or "")),
+                ("title_year", _title_year(record)),
+            ):
                 if value:
-                    identity = (provider, str(value))
+                    identity = (provider, value)
                     self.matches.setdefault(identity, []).append(record)
                     self.editions.setdefault(identity, set()).add(record.get("edition") or None)
                 else:
@@ -56,6 +68,8 @@ class InventoryIndex:
             return None
         matching = self.matches.get(identity)
         if matching:
+            if identity[0] == "title_year" and len(matching) != 1:
+                return None
             if match.get("edition"):
                 return isinstance(match["edition"], str) and match["edition"] in self.editions[identity]
             if match.get("blank_edition"):
@@ -93,7 +107,6 @@ def reconcile_kometa_metadata(config, inventories, *, complete, unchanged_docume
         "deferred": 0,
         "restored": 0,
         "protected": 0,
-        "imported": 0,
         "actions": [],
     }
     config["_kometa_reconciliation"] = result
@@ -226,8 +239,5 @@ def reconcile_kometa_metadata(config, inventories, *, complete, unchanged_docume
                 del pending[name]
             atomic_write_json(state_path, state, backup=True)
     result["status"] = "ok"
-    result["catalogue_sha256"] = hashlib.sha256(
-        json.dumps(state, sort_keys=True).encode()
-    ).hexdigest()
     result["actions"] = result["actions"][:50]
     return result

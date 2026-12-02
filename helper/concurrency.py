@@ -11,7 +11,7 @@ from pathlib import Path
 
 import psutil
 
-from helper.logging import format_fields
+from helper.logging import format_fields, log_code_label
 from helper.state_db import (
     StateDatabaseError,
     load_provider_health,
@@ -439,7 +439,7 @@ class AdaptiveConcurrencyController:
             logger.warning(
                 "[Concurrency] Adjustment | %s",
                 format_fields(
-                    ("Lane", kind),
+                    ("Lane", log_code_label(kind)),
                     ("State", "circuit opened"),
                     ("Cooldown", str(reason).split(":", 1)[-1]),
                     ("Previous limit", previous),
@@ -450,7 +450,7 @@ class AdaptiveConcurrencyController:
             logger.info(
                 "[Concurrency] Adjustment | %s",
                 format_fields(
-                    ("Lane", kind),
+                    ("Lane", log_code_label(kind)),
                     ("State", "circuit closed"),
                     ("Previous limit", previous),
                     ("Current limit", current),
@@ -460,10 +460,10 @@ class AdaptiveConcurrencyController:
             logger.info(
                 "[Concurrency] Adjustment | %s",
                 format_fields(
-                    ("Lane", kind),
+                    ("Lane", log_code_label(kind)),
                     ("Previous limit", previous),
                     ("Current limit", current),
-                    ("Reason", reason),
+                    ("Reason", log_code_label(reason)),
                 ),
             )
 

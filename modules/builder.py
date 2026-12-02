@@ -2994,28 +2994,14 @@ async def _build_tv(
             **cache_fields,
         )
 
-    mapping_id = None
-    if tvdb_id:
-        mapping_id = int(tvdb_id)
-    elif imdb_id:
-        mapping_id = imdb_id
-    elif run_metadata and mode_check(config, "kometa"):
-        external_ids = details.get("external_ids") or await tmdb_api_request(
-            config,
-            f"tv/{tmdb_id}/external_ids",
-            session=session,
-        )
-        if external_ids:
-            tvdb_id_from_tmdb = external_ids.get("tvdb_id", "")
-            imdb_id_from_tmdb = external_ids.get("imdb_id", "")
-            if tvdb_id_from_tmdb:
-                mapping_id = tvdb_id_from_tmdb
-            elif imdb_id_from_tmdb:
-                mapping_id = imdb_id_from_tmdb
-
-    if run_metadata and mode_check(config, "kometa") and not mapping_id:
-        result["metadata_failure_reason"] = "No TVDB or IMDb match ID for Kometa"
-        log_builder_event("builder_missing_tvdb_id_and_imdb_id", media_type="TV Show", full_title=full_title)
+    # Kometa interprets numeric show mapping IDs as TVDb IDs. TMDb still
+    # supplies metadata, while Kometa matches by IMDb or the Plex title/year.
+    mapping_id = imdb_id or (details.get("external_ids") or {}).get("imdb_id")
+    if run_metadata and mode_check(config, "kometa") and not mapping_id and (
+        meta.get("requires_unique_key") or not title or not year
+    ):
+        result["metadata_failure_reason"] = "Kometa needs an IMDb ID or a unique Plex title and year"
+        log_builder_event("builder_unsafe_kometa_show_match", media_type="TV Show", full_title=full_title)
         metadata_action = "failed"
         run_metadata = False
 

@@ -1506,12 +1506,10 @@ def test_tv_builder_uses_external_ids_and_skips_missing_season_data(
     monkeypatch, tmp_path
 ):
     requests = []
-    details = tv_details()
+    details = {**tv_details(), "external_ids": {"tvdb_id": 456, "imdb_id": "tt456"}}
 
     async def request(_config, endpoint, **_kwargs):
         requests.append(endpoint)
-        if endpoint.endswith("external_ids"):
-            return {"tvdb_id": 456}
         if endpoint == "tv/200":
             return details
         return None
@@ -1534,9 +1532,9 @@ def test_tv_builder_uses_external_ids_and_skips_missing_season_data(
         )
     )
 
-    assert result_doc["metadata"]["Example Show (2021)"]["match"]["mapping_id"] == 456
+    assert result_doc["metadata"]["Example Show (2021)"]["match"]["mapping_id"] == "tt456"
     assert result["seasons"] == {}
-    assert "tv/200/external_ids" in requests
+    assert "tv/200/external_ids" not in requests
     assert "tv/200/season/0" in requests
 
 
