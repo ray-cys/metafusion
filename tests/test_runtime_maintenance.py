@@ -93,10 +93,12 @@ def test_daily_repair_requires_complete_qualification_before_protected_merge():
     root = Path(__file__).resolve().parents[1]
     text = (root / ".github/workflows/dependency-maintenance.yml").read_text()
     assert "BASE_BRANCH: develop" in text and "matrix.branch" not in text and 'cron: "17 16 * * *"' in text
-    assert text.index("gh run watch") < text.index("gh pr merge")
-    assert "--exit-status" in text and "--match-head-commit" in text
+    assert text.index("dispatched-run.sh") < text.index("gh pr merge")
+    assert "--match-head-commit" in text
+    assert "workflow_run:" not in text
+    assert "github.workflow_sha" in text
     assert "--admin" not in text and "gh pr review" not in text
-    assert "--event workflow_dispatch" in text and '--commit "${REPAIR_SHA}"' in text
+    assert '2100 "${REPAIR_SHA}"' in text and '2100 "${merged_sha}"' in text
     assert "--force-with-lease" in text
     assert "refs/tags" not in text
     assert '--github-summary "${GITHUB_STEP_SUMMARY}"' in text
