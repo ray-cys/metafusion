@@ -465,6 +465,7 @@ title.
 | `schema_version`, `generated_at` | Check format and freshness before interpreting any counts. A stopped container or a failure before job initialization leaves the previous snapshot in place. |
 | `run` | Latest build, mode, enabled operations, full-scan libraries, processing results and cleanup counts. |
 | `open_count`, `open_by_reason` | Total and grouped counts of outstanding issues. The detailed export includes stable IDs, evidence, and suggested next actions. |
+| `actionable_count`, `new_actionable_count`, `actionable_examples`, `provider_gaps_by_title` | Actionable findings with recent examples first, plus the number of titles with absent provider fields and up to 12 examples with their most recent check. |
 | `run.changes` | New, persistent, resolved and previously open findings without fresh confirmation in this run. |
 
 For example, if a season poster is missing on Monday and Tuesday's incremental run skips
@@ -517,3 +518,13 @@ The Coverage line and findings snapshot show eligible posters, the number sample
 On ordinary Kometa and Plex runs, the adaptive rotating sample queues a missing movie, series, or season poster in SQLite when its destination belongs to that exact Plex library, item, and artwork type. The next eligible run can select that output even when its upgrade interval is weeks away. A repair-only season check targets the affected season and leaves the normal season upgrade schedule intact. No extra setting or command is required.
 
 The queue survives container restarts. Up to eight queued destinations per library are considered per run. If a checked destination is still missing after an attempt, the repair queue waits 24 hours before trying it again. A nonempty regular file at the managed destination clears the finding on verification. A later deletion can start the same cycle again. Manually restored files, changed destinations, excluded outputs, and unreadable or unexpected file types are protected. An empty file is reported for inspection.
+
+
+An older Plex episode beyond the available TMDb season listing is reported
+as a mapping review when its known air date is over 30 days old. Without a
+Plex date, dated TMDb evidence from an ended series or an earlier regular
+season can establish that the catalogue is historical. The finding includes
+the Plex episode ID, ordering, evidence dates, requested TMDb slot and last
+reported episode number when available. Trusted direct TMDb ordering can
+retry the affected season through the existing queue. MetaFusion preserves
+the Plex or Kometa values until it verifies the episode identity.

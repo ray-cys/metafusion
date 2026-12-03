@@ -2553,3 +2553,76 @@ def test_manual_artwork_memos_avoid_repeat_download_and_checksum(monkeypatch, tm
     asyncio.run(check())
     assert tracker.snapshot()["counters"]["artwork_adoption_comparisons_avoided"] == 1
     assert tracker.snapshot()["counters"]["artwork_ownership_comparisons_avoided"] == 1
+
+
+@pytest.mark.parametrize("airdate_evidence", ["plex", "ended", "old_season"])
+def test_old_episode_outside_catalogue_queues_verified_season_review(monkeypatch, tmp_path, airdate_evidence):
+    from helper.provider_retry import ProviderRetryState
+
+    config = build_config(tmp_path)
+    scope = config["_provider_retry_scope"] = ("server", "library")
+    retry = config["_provider_retry_state"] = ProviderRetryState({}, now=1_800_000_000)
+    meta = {
+        **tv_meta(), "seasons_episodes": {1: [1, 2, 3]}, "child_inventory_complete": True,
+        "episode_ordering": "tmdb",
+        "episode_evidence": {
+            (1, 2): {"date": "2021-01-02", "title": "Old episode", "tmdb_id": "402"},
+            (1, 3): {"date": "2099-01-02", "title": "Upcoming", "tmdb_id": "403"},
+        },
+    }
+    calls = []
+    original = season_details(1)["episodes"][0]
+    show_details = {**tv_details(), "seasons": [{"season_number": 1}]}
+    if airdate_evidence != "plex":
+        meta["episode_evidence"][(1, 2)].pop("date")
+    if airdate_evidence == "ended":
+        show_details["status"] = "Ended"
+    if airdate_evidence == "old_season":
+        show_details["seasons"].append({"season_number": 2})
+    season_rows = [original]
+
+    async def fetch(_config, route, **options):
+        calls.append(route)
+        return show_details if route == "tv/200" else {"id": 10, "episodes": season_rows}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", fetch)
+    flags = feature_flags(poster=False, background=False, season=False, dry_run=True)
+
+    async def test():
+        document = {"metadata": {}}
+        output = await builder.build_tv(config, document, meta=meta, session=object(), feature_flags=flags)
+        assert output["metadata_action"] == "partial" and output["metadata_pending_count"] == 1
+        assert "S01E02" in output["metadata_failure_reason"]
+        assert "S01E03" not in output["metadata_failure_reason"]
+        assert next(iter(retry.episodes.rows.values()))["kind"] == "mapping"
+
+        config["_episode_gap_only"] = True
+        config["_provider_retry_state"] = next_retry = ProviderRetryState(
+            {"episodes": retry.episodes.snapshot()}, now=retry.episodes.now + 21601,
+        )
+        next_retry.episodes.reserve([(*scope, "s1")])
+        calls.clear()
+        assert await builder._retry_tv_episode_slots(
+            config, {}, document, {**meta, "episode_ordering": "tvdb"}, flags, object()
+        ) is None
+        assert not calls
+        held = await builder.build_tv(
+            config, {"metadata": {}}, meta=meta, session=object(), feature_flags=flags, existing_yaml_data=document
+        )
+        assert calls == ["tv/200/season/1"] and held["metadata_action"] == "partial"
+
+        config["_provider_retry_state"] = final_retry = ProviderRetryState(
+            {"episodes": next_retry.episodes.snapshot()}, now=next_retry.episodes.now + 43201,
+        )
+        final_retry.episodes.reserve([(*scope, "s1")])
+        season_rows.append({"id": 402, "episode_number": 2, "name": "Old episode",
+                            "overview": "Confirmed summary", "air_date": "2021-01-02"})
+        calls.clear()
+        revised = {"metadata": {}}
+        recovered = await builder.build_tv(
+            config, revised, meta=meta, session=object(), feature_flags=flags, existing_yaml_data=document
+        )
+        assert calls == ["tv/200/season/1"] and recovered["metadata_action"] == "upgraded"
+        assert revised["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][2]["summary"] == "Confirmed summary"
+
+    asyncio.run(test())

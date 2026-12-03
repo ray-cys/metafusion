@@ -1230,6 +1230,7 @@ async def metafusion_main(config, logger):
             targeted = bool(execution.get("targeted"))
             explain_selection = bool(execution.get("explain_selection"))
             config["_verified_movie_destinations"] = {}
+            config["_verified_movie_live"] = {}
             config["_library_orders"] = await library_orders(sections)
             scan_scopes = build_scan_scopes(plex, sections, config)
             config["_findings_scopes"] = {s["library_name"]: s for s in scan_scopes}
@@ -1697,6 +1698,7 @@ async def metafusion_main(config, logger):
                             scope["scan_reason"] = "requested full scan"
                         elif tmdb_change_plan.get("force_full_scan"):
                             scope["scan_reason"] = "TMDb baseline required"
+                        library_config["_findings_scope"] = scope
                         if adaptive and not missing_discovered_libraries:
                             observation = LibraryObservation(scope, section_inventory_records[section.title])
                             observations[section.title] = observation
@@ -1718,7 +1720,9 @@ async def metafusion_main(config, logger):
                                 and inspect_inventory(scope, section_inventory_records[section.title])["status"] == "trusted"):
                             context = movie_rebind_context(library_config, scope, section_inventory_records)
                             asset_destination_registry.reconcile_departed_movies(context, cache_store)
-                            config.setdefault("_verified_movie_destinations", {})[(scope["server_id"], scope["library_uuid"])] = context["destinations"]
+                            scope_key = (scope["server_id"], scope["library_uuid"])
+                            config["_verified_movie_destinations"][scope_key] = context["destinations"]
+                            config["_verified_movie_live"][scope_key] = context["live"]
                         discovery = section_inventory_records[section.title]
                         hydrate = None
                         if (not section_full_scan and not targeted and not explain_selection

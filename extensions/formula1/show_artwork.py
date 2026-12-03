@@ -1143,14 +1143,10 @@ def _asset_integrity(path, expected_checksum):
     return "managed"
 
 
-def _pair_integrity(current):
-    statuses = {
-        _asset_integrity(current["poster_destination"], current["poster_checksum"]),
-        _asset_integrity(current["background_destination"], current["background_checksum"]),
-    }
-    if "manual" in statuses:
+def _pair_integrity(poster_integrity, background_integrity):
+    if "manual" in (poster_integrity, background_integrity):
         return "manual"
-    if "missing" in statuses:
+    if "missing" in (poster_integrity, background_integrity):
         return "missing"
     return "managed"
 
@@ -1771,13 +1767,14 @@ def _rerender_current_poster(
     background_integrity,
     action,
     planned_action,
+    provider_sources=None,
 ):
     """Restore or update a managed poster without touching its background."""
     trigger_round = int(race.round_number)
     source_identity = candidate.source_sha1 or hashlib.sha256(
         candidate.image_url.encode()
     ).hexdigest()
-    provider_sources = {"roster": "state", "search": "state", "image": image_source}
+    provider_sources = provider_sources or {"roster": "state", "search": "state", "image": image_source}
     _save_round_source(
         state,
         config,
@@ -1799,8 +1796,8 @@ def _rerender_current_poster(
     )
     poster_reference, background_reference = _current_references(current)
     issue = (
-        "Background artwork is manually modified; it was preserved while the managed "
-        "poster renderer was updated"
+        f"Background artwork is manually modified and was preserved at {current['background_destination']}. "
+        "Move the edited file to a backup location to resume automatic background rotation."
         if background_integrity == "manual"
         else None
     )
@@ -2048,13 +2045,13 @@ async def run_show_artwork_rotation(
     poster_repairing = False
     background_integrity = "managed"
     if current is not None:
-        integrity = _pair_integrity(current)
         poster_integrity = _asset_integrity(
             current["poster_destination"], current["poster_checksum"]
         )
         background_integrity = _asset_integrity(
             current["background_destination"], current["background_checksum"]
         )
+        integrity = _pair_integrity(poster_integrity, background_integrity)
         poster_reference, background_reference = _current_references(current)
         same_round = trigger_round == int(current["trigger_round"])
         current_source = current.get("source", {})
@@ -2087,6 +2084,31 @@ async def run_show_artwork_rotation(
             and poster_integrity in {"managed", "missing"}
             and background_integrity != "missing"
         )
+        if background_integrity == "manual" and poster_integrity == "managed" and trigger_round > int(current["trigger_round"]):
+            try:
+                candidate, photo_path, providers = await _select_source(
+                    session, state, config, show.year, current, trigger_round, logger
+                )
+                source_identity = candidate.source_sha1 or hashlib.sha256(candidate.image_url.encode()).hexdigest()
+                relative = Path(str(show.year)) / (
+                    f"round-{trigger_round:02d}-{_slug(candidate.constructor_id)}-{source_identity[:10]}"
+                ) / "poster.png"
+                target = config["paths"]["show_assets"] / relative
+                if target.exists() or target.is_symlink():
+                    raise RuntimeError(f"Existing poster at {target} requires ownership verification")
+                return _rerender_current_poster(
+                    state, config, show, race, path_data,
+                    {**current, "poster_destination": str(target), "source": {
+                        **current_source, "poster_reference": _asset_reference(config, relative),
+                        "background_rotation_held": True,
+                    }},
+                    candidate, photo_path, providers.get("image"), poster_render_fingerprint,
+                    background_render_fingerprint, render_fingerprint,
+                    background_integrity="manual", action="rotated", planned_action="rotate-planned",
+                    provider_sources=providers,
+                )
+            except RuntimeError as error:
+                logger.warning("[Show Artwork] Managed poster rotation deferred | Reason: %s", error)
         if integrity == "manual" and not poster_only_maintenance:
             episode_references, episode_actions = _existing_episode_outputs(
                 state, config, show, race
@@ -2097,7 +2119,11 @@ async def run_show_artwork_rotation(
                 poster_reference,
                 background_reference,
                 current["constructor_id"],
-                "Managed show artwork was modified; automatic rotation is paused",
+                "Edited artwork is protected at "
+                + ", ".join(current[f"{asset}_destination"] for asset, status in (
+                    ("poster", poster_integrity), ("background", background_integrity)
+                ) if status == "manual")
+                + ". Move the edited file to a backup location to resume its automatic rotation.",
                 episode_references=episode_references,
                 episode_actions=episode_actions,
             )
@@ -2129,6 +2155,7 @@ async def run_show_artwork_rotation(
                 episode_actions=episode_actions,
             )
         if same_round and integrity == "managed":
+            background_rerendering = background_rerendering or bool(current_source.get("background_rotation_held"))
             rerendering = poster_rerendering or background_rerendering
             poster_only_maintenance = (
                 poster_rerendering and not background_rerendering
@@ -2203,11 +2230,7 @@ async def run_show_artwork_rotation(
                     background_vehicle=_current_background_vehicle(current),
                 )
 
-    restoring = (
-        current is not None
-        and trigger_round == int(current["trigger_round"])
-        and _pair_integrity(current) == "missing"
-    )
+    restoring = current is not None and same_round and integrity == "missing"
     try:
         if restoring or rerendering:
             candidate = CommonsCandidate.from_dict(current["source"]["candidate"])

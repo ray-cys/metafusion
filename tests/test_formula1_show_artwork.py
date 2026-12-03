@@ -55,6 +55,7 @@ from extensions.formula1.show_artwork import (
     EPISODE_RENDERER_VERSION,
     SHOW_RENDERER_VERSION,
     _adaptive_showcase_crop,
+    _asset_integrity,
     _asset_reference,
     _background_candidate_order,
     _background_fallback_retry_due,
@@ -2307,7 +2308,10 @@ def test_race_triggered_rotation_state_restore_manual_and_attribution(
         / "2026/round-01/episodes/episode-01.png"
     ).is_file()
     current = state.show_rotation("show:2026")
-    assert _pair_integrity(current) == "managed"
+    assert _pair_integrity(
+        _asset_integrity(current["poster_destination"], current["poster_checksum"]),
+        _asset_integrity(current["background_destination"], current["background_checksum"]),
+    ) == "managed"
     assert current["source"]["candidate"]["constructor_id"] == "alpine"
     assert "race car" in current["source"]["background_candidate"]["title"]
     assert first.background_vehicle and "race car" in first.background_vehicle
@@ -2380,7 +2384,10 @@ def test_race_triggered_rotation_state_restore_manual_and_attribution(
     assert len(state.show_rotation_history()) == 2
     current = state.show_rotation("show:2026")
     Path(current["poster_destination"]).write_bytes(b"manual")
-    assert _pair_integrity(current) == "manual"
+    assert _pair_integrity(
+        _asset_integrity(current["poster_destination"], current["poster_checksum"]),
+        _asset_integrity(current["background_destination"], current["background_checksum"]),
+    ) == "manual"
     third_race = RaceData(**{**race.__dict__, "round_number": 3, "name": "Japanese Grand Prix"})
     preserved = asyncio.run(
         run_show_artwork_rotation(
@@ -2915,3 +2922,46 @@ def test_show_artwork_configuration_is_strict(tmp_path, core, document, message)
     (private / "formula1.yml").write_text(document, encoding="utf-8")
     with pytest.raises(Formula1ConfigError, match=message):
         load_formula1_config(core, tmp_path / "config", dry_run=True)
+
+
+def test_new_race_rotates_verified_poster_and_preserves_edited_background(config, show, race):
+    state = Formula1State(config["paths"]["database"])
+    session = CommonsSession()
+
+    def rotate(event):
+        return asyncio.run(run_show_artwork_rotation(
+            session, state, config, show, event, "M0 0 L10 10", logging.getLogger("rotation")
+        ))
+
+    original = rotate(race)
+    current = state.show_rotation("show:2026")
+    manual = Path(current["background_destination"])
+    manual.write_bytes(b"edited background")
+    new_race = replace(race, round_number=race.round_number + 1)
+    next_result = rotate(new_race)
+    assert next_result.action == "rotated" and next_result.poster_reference != original.poster_reference
+    assert next_result.background_reference == original.background_reference
+    assert str(manual) in next_result.issue
+    assert manual.read_bytes() == b"edited background"
+    assert rotate(new_race).action == "preserve-manual"
+    newer = state.show_rotation("show:2026")
+
+    def set_current(entry):
+        state.save_show_rotation(
+            entry["logical_key"], show.year, entry["trigger_round"], entry["constructor_id"], entry["source"],
+            entry["poster_destination"], entry["poster_checksum"], entry["background_destination"], entry["background_checksum"],
+        )
+
+    # An existing target with no binding for the new round must also be preserved.
+    set_current(current)
+    assert rotate(new_race).action == "preserve-manual"
+    assert _checksum(Path(newer["poster_destination"])) == newer["poster_checksum"]
+    set_current(newer)
+
+    backup = manual.with_name("edited-background.png")
+    manual.rename(backup)
+    recovered = rotate(new_race)
+    assert recovered.action == "restored" and recovered.poster_reference == next_result.poster_reference
+    assert Path(state.show_rotation("show:2026")["background_destination"]).is_file()
+    assert backup.read_bytes() == b"edited background"
+    state.close()

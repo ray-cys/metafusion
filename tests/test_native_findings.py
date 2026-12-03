@@ -290,3 +290,43 @@ def test_compact_findings_and_cli_action_report(tmp_path, monkeypatch, capsys):
     assert by_reason["partial"]["operator_command"] is None and not by_reason["partial"]["overdue"]
     assert payload["overdue_readback"][0]["plex_rating_key"] == "12"
     assert str(exported.with_suffix(".txt")) in capsys.readouterr().out
+
+
+def test_legacy_movie_collision_recovers_only_after_sole_claim_is_proven(tmp_path):
+    destination = str(tmp_path / "poster.jpg")
+    gap = {
+        "library": "Movies", "library_uuid": "Unknown", "server_id": "plex",
+        "rating_key": "14", "title": "Example IMAX", "tmdb_id": "100",
+        "media_type": "movie", "asset_type": "poster", "category": "ownership_collision",
+        "destination": destination, "conflicting_owner": "movie:plex:12",
+    }
+    assert len(publish(tmp_path, 0, {"_artwork_gaps": [gap]})["open"]) == 1
+    scope = ("plex", "movies")
+    verified = {
+        "_findings_scopes": {"Movies": {"library_uuid": "movies", "server_id": "plex"}},
+        "_findings_inventory": {scope: {"14"}},
+        "_verified_movie_destinations": {scope: {destination: [{"rating_key": "14", "tmdb_id": "100"}]}},
+        "_verified_movie_live": {scope: {"12", "14"}},
+    }
+    assert len(publish(tmp_path, 1, verified)["open"]) == 1
+    verified["_verified_movie_live"][scope].remove("12")
+    assert len(publish(tmp_path, 2, verified, ok=False)["open"]) >= 1
+    result = publish(tmp_path, 3, verified)
+    assert not result["open"]
+    assert any(row["resolution"] == "ownership_conflict_cleared" for row in result["recently_resolved"])
+
+
+def test_native_findings_group_provider_fields_by_title(tmp_path):
+    config = {"_metadata_provenance_records": [
+        {**ITEM, "action": "source_missing", "field_path": "summary"},
+        {**ITEM, "action": "source_missing", "field_path": "tagline"},
+    ]}
+    publish(tmp_path, 0, config)
+    report = publish(tmp_path, 1, {})
+    assert report["provider_field_gaps"] == 2
+    assert report["provider_gaps_by_title"] == {"titles": 1, "examples": [{
+        "library": "Shows", "title": "9-1-1", "plex_rating_key": "12",
+        "fields": 2, "last_checked_at": START.isoformat(),
+    }]}
+    latest = json.loads((tmp_path / "reports" / "findings-latest.json").read_text())
+    assert latest["actionable_count"] == 0 and latest["run"]["changes"]["not_rechecked"] == 2

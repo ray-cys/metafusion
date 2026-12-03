@@ -2,7 +2,7 @@ import asyncio
 import copy
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from typing import Any
 from urllib.parse import urljoin
@@ -15,6 +15,7 @@ from helper.diagnostics import record_kometa_metadata_audit
 from helper.episode_identity import (
     EPISODE_DETAIL_JOB_LIMIT,
     EPISODE_DETAIL_SHOW_LIMIT,
+    TMDB_AIRED,
     anthology_sources,
     episode_detail_gaps,
     episode_evidence,
@@ -865,6 +866,9 @@ def _record_artwork_gap(
     identity = identity or config.get("_item_report_identities", {}).get(
         (str(media_type), str(full_title))
     )
+    scope = config.get("_findings_scope", {})
+    server_id = scope.get("server_id") or (identity.get("server_id") if isinstance(identity, dict) else None)
+    library_uuid = scope.get("library_uuid") or (identity.get("library_uuid") if isinstance(identity, dict) else None)
     asset_parts = str(asset_type).split()
     season_number = (
         int(asset_parts[1])
@@ -884,8 +888,8 @@ def _record_artwork_gap(
     gaps.append(
         item_report_record({
             "library": config.get("_library_name"),
-            "server_id": identity.get("server_id") if isinstance(identity, dict) else None,
-            "library_uuid": identity.get("library_uuid") if isinstance(identity, dict) else None,
+            "server_id": server_id,
+            "library_uuid": library_uuid,
             "category": category,
             "media_type": media_type,
             "title": full_title,
@@ -3003,6 +3007,8 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
             return None
         if row["kind"] == "fields" and str(evidence.get((season, number), {}).get("tmdb_id")) != row["source"][2]:
             return None
+        if row["kind"] == "mapping" and str(meta.get("episode_ordering") or "").casefold() not in TMDB_AIRED:
+            return None
         if kometa:
             seasons = (existing or {}).get("seasons", {})
             season_key = season if season in seasons else str(season)
@@ -3012,7 +3018,7 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
 
     budget = config.setdefault("_tmdb_episode_detail_budget", [EPISODE_DETAIL_JOB_LIMIT])
     routes = {
-        (row["source"][0], row["target"][0], None if row["kind"] == "conflict" else row["target"][1])
+        (row["source"][0], row["target"][0], None if row["kind"] in {"conflict", "mapping"} else row["target"][1])
         for key, row in rows if key not in output_only
     }
     routes.update(
@@ -3025,6 +3031,7 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
     updated = {}
     receipts = {}
     held = {}
+    mapping_held = set()
     fetched_seasons: dict[int, Any] = {}
     for key, row in rows:
         season, number = row["slot"]
@@ -3035,7 +3042,7 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
         season_route = f"tv/{tmdb_id}/season/{season}"
         queue.claim(key, len(routes), EPISODE_DETAIL_SHOW_LIMIT)
         kind = row["kind"]
-        if kind == "conflict":
+        if kind in {"conflict", "mapping"}:
             affected = {season} | {peer[1] for peer in row.get("related_slots", ())}
             for affected_season in affected - fetched_seasons.keys():
                 fetched_seasons[affected_season] = await tmdb_api_request(
@@ -3046,6 +3053,16 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
             indexed, conflicts = numbered_episode_rows(details or {})
             source = normalize_episode(indexed.get(number, {}))
             verified = number in indexed and episode_evidence(evidence.get((season, number), {}), source) in {"id", "title_date"}
+            if verified and kind == "mapping":
+                identifier = str(source.get("id") or "")
+                verified = (
+                    sum(str(episode.get("id") or "") == identifier for episode in indexed.values()) == 1
+                    and all(identifier not in ids for ids in conflicts.values())
+                    and not any(
+                        slot != (season, number) and str(local.get("tmdb_id") or "") == identifier
+                        for slot, local in evidence.items()
+                    )
+                )
             if verified and row.get("related_slots"):
                 for _, peer_season, peer_number in row["related_slots"]:
                     peer_details = fetched_seasons[peer_season]
@@ -3054,8 +3071,11 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
                     if not isinstance((peer_details or {}).get("episodes"), list) or str(source.get("id")) in peer_ids:
                         verified = False
                         break
+            ids = []
             if verified:
                 fields = {"title": source["name"], "summary": source["overview"], "originally_available": source["air_date"]}
+            elif kind == "mapping":
+                mapping_held.add((season, number))
             else:
                 ids = conflicts.get(number, row["conflicting_ids"])
                 held[(season, number)] = ids
@@ -3064,13 +3084,24 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
                 receipts[(season, number)] = queue.receipt(key)
             else:
                 queue.finish(key, recovered=False, confirmed=bool(details))
+            details_for_finding = {
+                "source_tmdb_id": tmdb_id, "source_season_number": season,
+                "source_episode_number": number, "tmdb_episode_ids": ids,
+            }
+            if kind == "mapping":
+                plex_episode = evidence.get((season, number), {})
+                details_for_finding.update(
+                    plex_air_date=plex_episode.get("date"), plex_tmdb_episode_id=plex_episode.get("tmdb_id"),
+                    plex_episode_order=meta.get("episode_ordering"), expected_tmdb_slot=[season, number],
+                    last_tmdb_episode_number=max(indexed.keys() | conflicts.keys(), default=0),
+                )
             config.setdefault("_native_observations", []).append((
                 {"library": config.get("_library_name"), "rating_key": meta.get("ratingKey"),
                  "title": title, "media_type": "tv", "tmdb_id": tmdb_id,
                  "season_number": season, "episode_number": number},
-                "episode_mapping", "mapped" if verified else "tmdb_slot_conflict", verified,
-                {"source_tmdb_id": tmdb_id, "source_season_number": season,
-                 "source_episode_number": number, "tmdb_episode_ids": [] if verified else ids},
+                "episode_mapping", "mapped" if verified else (
+                    "episode_order_unresolved" if kind == "mapping" else "tmdb_slot_conflict"
+                ), verified, details_for_finding,
             ))
             if not verified:
                 continue
@@ -3116,14 +3147,19 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
             plex_fields = {("originallyAvailableAt" if name == "originally_available" else name): value
                            for name, value in fields.items()}
             plex_seasons.setdefault(season, {"episodes": {}})["episodes"][number] = {"fields": plex_fields}
+    reasons = []
+    if held:
+        reasons.append("Conflicting TMDb episode records: " + _episode_pair_labels(held))
+    if mapping_held:
+        reasons.append("Past-airdate Plex episodes need mapping review: " + _episode_pair_labels(mapping_held))
     return {
-        "metadata_action": "partial" if held else "upgraded" if episode_writes else "skipped",
+        "metadata_action": "partial" if reasons else "upgraded" if episode_writes else "skipped",
         "metadata_recovery_only": True,
-        "metadata_episodes_held": len(held),
+        "metadata_episodes_held": len(held) + len(mapping_held),
         "metadata_episodes_updated": episode_writes,
         "_episode_recoveries": {pair: (receipt, updated[pair]) for pair, receipt in receipts.items() if pair in updated},
         "_episode_recovery_title": title,
-        **({"metadata_failure_reason": "Conflicting TMDb episode records: " + _episode_pair_labels(held)} if held else {}),
+        **({"metadata_failure_reason": " | ".join(reasons)} if reasons else {}),
         "poster_action": "not_due", "background_action": "not_due", "season_poster_actions": {},
         "is_complete": False, "percent": None,
         "plex_candidate": {"seasons": plex_seasons, "_count_episode_writes": True, "_episode_scope_only": True} if plex_seasons else None,
@@ -3742,8 +3778,9 @@ async def _build_tv(
             if not gaps and queue is not None and queue_item is not None:
                 key = queue.key(queue_item, slot)
                 row = queue.rows.get(key)
-                if (row and row.get("kind") == "fields" and decision in {"id", "title_date", "reviewed", "reciprocal_id_swap"}
-                        and row.get("source", [None, None, None])[2] == str(episode.get("id"))):
+                if (row and row.get("kind") in {"fields", "mapping"}
+                        and decision in {"id", "title_date", "reviewed", "reciprocal_id_swap"}
+                        and (row["kind"] == "mapping" or row.get("source", [None, None, None])[2] == str(episode.get("id")))):
                     episode_receipts[slot] = queue.receipt(key)
             if not gaps or not show_probes_remaining or not episode_detail_budget[0]:
                 return episode
@@ -3926,6 +3963,7 @@ async def _build_tv(
         missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys()
         pending_pairs = set()
         unresolved_pairs = set()
+        mature_unmapped = {}
         if missing_pairs:
             group_mapping = None if episode_overrides or series_mapping else await resolve_episode_group_mapping(
                 config,
@@ -3986,7 +4024,47 @@ async def _build_tv(
                     if (season_number, episode_number) not in reviews and season_details and (
                         not available or target_episode > max(available)
                     ):
-                        pending_pairs.add((season_number, episode_number))
+                        pair = (season_number, episode_number)
+                        plex_episode = (meta.get("episode_evidence") or {}).get(pair, {})
+                        plex_air_date = plex_episode.get("date")
+                        catalogue_air_date = None
+                        if not plex_air_date and not series_mapping and not episode_overrides and (
+                            str(details.get("status") or "").casefold() in {"ended", "canceled"}
+                            or 0 < target_season < max(season_info_by_number, default=0)
+                        ):
+                            catalogue_air_date = max(
+                                (normalize_episode(row)["air_date"] for row in rows.values()),
+                                default="",
+                            ) or normalize_episode(season_info_by_number.get(target_season, {}))["air_date"]
+                        try:
+                            air_date = date.fromisoformat(plex_air_date or catalogue_air_date or "")
+                        except ValueError:
+                            air_date = None
+                        if air_date and air_date < datetime.now(timezone.utc).date() - timedelta(days=30):
+                            mature_unmapped[pair] = {
+                                "plex_air_date": plex_air_date,
+                                "catalogue_air_date": catalogue_air_date,
+                                "plex_tmdb_episode_id": plex_episode.get("tmdb_id"),
+                                "plex_episode_order": meta.get("episode_ordering"),
+                                "expected_tmdb_slot": [target_season, target_episode],
+                                "last_tmdb_episode_number": max(available, default=0),
+                            }
+                            if (queue is not None and queue_item is not None
+                                    and not series_mapping and not episode_overrides
+                                    and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED):
+                                season_id = season_details.get("id")
+                                episode_id = plex_episode.get("tmdb_id")
+                                key = queue.observe(
+                                    queue_item, pair, value_fingerprint((str(tmdb_id), pair, plex_episode)), (),
+                                    source=(str(tmdb_id), str(season_id) if season_id else None,
+                                            str(episode_id) if episode_id else None),
+                                    target=pair, kind="mapping", evidence=plex_episode, direct=True,
+                                    language=config.get("tmdb", {}).get("language"),
+                                )
+                                queue.finish(key, recovered=False, confirmed=True)
+
+                        else:
+                            pending_pairs.add(pair)
                     else:
                         unresolved_pairs.add((season_number, episode_number))
                 if pending_pairs:
@@ -3994,6 +4072,12 @@ async def _build_tv(
                         "builder_episode_metadata_pending", media_type="TV Show",
                         full_title=full_title, count=len(pending_pairs),
                         episodes=_episode_pair_labels(pending_pairs),
+                    )
+                if mature_unmapped:
+                    log_builder_event(
+                        "builder_episode_order_unresolved", media_type="TV Show",
+                        full_title=full_title, count=len(mature_unmapped),
+                        episodes=_episode_pair_labels(mature_unmapped),
                     )
                 if unresolved_pairs:
                     metadata_fetch_failed = True
@@ -4022,6 +4106,10 @@ async def _build_tv(
                 config.setdefault("_native_observations", []).append(
                     (subject, "episode_mapping", "tmdb_slot_conflict", False, conflicting_pairs[(season, episode)])
                 )
+            elif (season, episode) in mature_unmapped:
+                config.setdefault("_native_observations", []).append((
+                    subject, "episode_mapping", "episode_order_unresolved", False, mature_unmapped[(season, episode)],
+                ))
             elif mapped or (season, episode) in pending_pairs or (season, episode) in unresolved_pairs:
                 reason = "mapped" if mapped else "awaiting_provider_episode" if (season, episode) in pending_pairs else "episode_order_unresolved"
                 config.setdefault("_native_observations", []).append((subject, "episode_mapping", reason, mapped, {}))
@@ -4129,19 +4217,23 @@ async def _build_tv(
             "builder_metadata_diagnostics", media_type="TV Show",
             full_title=full_title, diagnostics=diagnostics,
         )
-        if metadata_fetch_failed or conflicting_pairs:
+        if metadata_fetch_failed or conflicting_pairs or mature_unmapped:
             reasons = []
             if failed_seasons:
                 reasons.append("Season data unavailable: " + ", ".join(map(str, sorted(failed_seasons))))
             if unresolved_pairs:
                 reasons.append("Episode mapping unresolved: " + _episode_pair_labels(unresolved_pairs))
+            if mature_unmapped:
+                reasons.append("Past-airdate Plex episodes need mapping review: " + _episode_pair_labels(mature_unmapped))
             if conflicting_pairs:
                 reasons.append("Conflicting TMDb episode records: " + _episode_pair_labels(conflicting_pairs))
             result["metadata_failure_reason"] = " | ".join(reasons)
             metadata_action = "failed" if metadata_fetch_failed else "partial"
             is_complete = False
+            if mature_unmapped:
+                result["metadata_episodes_held"] = len(mature_unmapped)
             if conflicting_pairs:
-                result["metadata_episodes_held"] = len(conflicting_pairs)
+                result["metadata_episodes_held"] = len(conflicting_pairs) + len(mature_unmapped)
                 previous_seasons = existing_metadata.get("seasons", {})
                 result["metadata_episodes_updated"] = sum(
                     episode != previous_seasons.get(season, {}).get("episodes", {}).get(number)

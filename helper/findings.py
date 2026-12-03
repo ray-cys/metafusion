@@ -208,6 +208,7 @@ def _apply(db, opened, item, code, resolved, evidence, stamp, run_id, changes):
             status="open",
             next_action=(
                 "await_provider_update" if code == "source_missing" else
+                "inspect_episode_mapping" if code == "episode_order_unresolved" else
                 "review_ownership"
                 if code in {"protected_output", "ownership_collision", "locked_skipped"}
                 else "verify_application"
@@ -325,6 +326,22 @@ def _database_events(db, started, stamp):
             )
 
 
+def _provider_gap_summary(records):
+    by_title = {}
+    for row in records:
+        if row["reason_code"] != "source_missing":
+            continue
+        key = (row["server_id"], row["library_uuid"], row["plex_rating_key"] or row["title"])
+        group = by_title.setdefault(key, {
+            "library": row["library"], "title": row["title"], "plex_rating_key": row["plex_rating_key"],
+            "fields": 0, "last_checked_at": "",
+        })
+        group["fields"] += 1
+        group["last_checked_at"] = max(group["last_checked_at"], row.get("last_checked_at") or "")
+    ranked = sorted(by_title.values(), key=lambda group: (-group["fields"], str(group["title"])))
+    return {"titles": len(ranked), "examples": ranked[:12]}
+
+
 def publish_findings(config, success, *, path, base_dir, now=None):
     current = now or datetime.now(timezone.utc)
     stamp = current.isoformat()
@@ -437,9 +454,12 @@ def publish_findings(config, success, *, path, base_dir, now=None):
                 )
             }
             for key, old in list(opened.items()):
-                inventory = config.get("_findings_inventory", {}).get(
-                    (old["server_id"], old["library_uuid"])
-                )
+                scope_key = (old["server_id"], old["library_uuid"])
+                if old["reason_code"] == "ownership_collision" and old["library_uuid"] in {None, "", "Unknown"}:
+                    scope = config.get("_findings_scopes", {}).get(old["library"], {})
+                    if scope.get("server_id") == old["server_id"]:
+                        scope_key = (old["server_id"], scope.get("library_uuid"))
+                inventory = config.get("_findings_inventory", {}).get(scope_key)
                 if (
                     success
                     and old["mode"] == config.get("settings", {}).get("mode", "kometa")
@@ -455,11 +475,10 @@ def publish_findings(config, success, *, path, base_dir, now=None):
                         evidence = old["evidence"]
                         destination = evidence.get("destination")
                         owner = evidence.get("conflicting_owner")
-                        candidates = config.get("_verified_movie_destinations", {}).get(
-                            (old["server_id"], old["library_uuid"]), {}
-                        ).get(str(destination), [])
+                        candidates = config.get("_verified_movie_destinations", {}).get(scope_key, {}).get(str(destination), [])
+                        live = config.get("_verified_movie_live", {}).get(scope_key, inventory)
                         if (destination in collision_paths and owner and owner.startswith("movie:plex:")
-                                and owner.removeprefix("movie:plex:") not in inventory and len(candidates) == 1
+                                and owner.removeprefix("movie:plex:") not in live and len(candidates) == 1
                                 and candidates[0]["rating_key"] == old["plex_rating_key"]
                                 and old["tmdb_id"] and str(candidates[0].get("tmdb_id")) == old["tmdb_id"]
                                 and not db.execute(
@@ -530,6 +549,8 @@ def publish_findings(config, success, *, path, base_dir, now=None):
             group["count"] += 1
             if len(group["examples"]) < 3:
                 group["examples"].append(row["finding_id"])
+        actionable = [row for row in opened.values() if row["reason_code"] not in PASSIVE_FINDINGS]
+        actionable.sort(key=lambda row: (row["first_seen"] != stamp, row["last_run_id"] != run_id, row["first_seen"]))
         payload = {
             "schema_version": 2,
             "kind": "summary",
@@ -539,6 +560,13 @@ def publish_findings(config, success, *, path, base_dir, now=None):
             "open_count": len(opened),
             "issue_groups": groups,
             "provider_field_gaps": sum(row["reason_code"] == "source_missing" for row in opened.values()),
+            "provider_gaps_by_title": _provider_gap_summary(opened.values()),
+            "actionable_count": len(actionable),
+            "new_actionable_count": sum(row["first_seen"] == stamp for row in actionable),
+            "actionable_examples": [
+                {key: row[key] for key in ("finding_id", "reason_code", "title", "library", "last_checked_at")}
+                for row in actionable[:12]
+            ],
             "open_by_reason": dict(Counter(r["reason_code"] for r in opened.values())),
         }
         atomic_write_json(folder / "findings-latest.json", payload)
@@ -579,10 +607,25 @@ def export_findings(kind, base_dir, *, path, retention=10, now=None):
                 "open": records, "open_by_reason": counts, "run": history[0],
                 "run_history": history, "recently_resolved": resolved,
                 "provider_field_gaps": counts.get("source_missing", 0),
+                "provider_gaps_by_title": _provider_gap_summary(records),
                 "generated_at": current.isoformat(), "resolved_retention_days": RETENTION_DAYS,
             }
             lines = [f"MetaFusion findings | Open {len(records)} | Recently resolved {len(resolved)}"]
-            lines.extend(_finding_report_line(row) for row in records)
+            lines.extend(["", "Actionable findings"])
+            actionable = sorted(
+                (row for row in records if row["reason_code"] not in PASSIVE_FINDINGS),
+                key=lambda row: row.get("first_seen") or "", reverse=True,
+            )
+            lines.extend(_finding_report_line(row) for row in actionable)
+            gaps = data["provider_gaps_by_title"]
+            lines.append(f"\nProvider field gaps | Fields {data['provider_field_gaps']} | Titles {gaps['titles']}")
+            lines.extend(
+                f"{group['library'] or 'Global'} | {group['title'] or 'Unknown'} | "
+                f"Missing fields {group['fields']} | Latest check {group['last_checked_at'] or 'Unknown'}"
+                for group in gaps["examples"]
+            )
+            lines.extend(["", "Waiting for provider episodes"])
+            lines.extend(_finding_report_line(row) for row in records if row["reason_code"] == "awaiting_provider_episode")
             lines.extend(["", "Recently resolved", *(_finding_report_line(row) for row in resolved)])
         else:
             active = []
