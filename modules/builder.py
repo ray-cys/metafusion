@@ -17,6 +17,7 @@ from helper.episode_identity import (
     EPISODE_DETAIL_SHOW_LIMIT,
     TMDB_AIRED,
     anthology_sources,
+    displaced_episode_by_guid,
     episode_detail_gaps,
     episode_evidence,
     episode_target,
@@ -68,6 +69,7 @@ from helper.tmdb import (
     tmdb_identity_consistent,
     tmdb_unfiltered_images,
 )
+from helper.tmdb_change_details import verified_season_numbers
 from modules.kometa import (
     EPISODE_BASIC_FIELDS,
     build_episode_metadata,
@@ -3063,6 +3065,19 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
                         for slot, local in evidence.items()
                     )
                 )
+            source_slot = (season, number)
+            if not verified and kind == "mapping":
+                moved = displaced_episode_by_guid(
+                    source_slot, inventory, evidence, {
+                        season_number: numbered_episode_rows(season_details)
+                        for season_number, season_details in fetched_seasons.items()
+                        if isinstance(season_details, dict)
+                    },
+                )
+                if moved:
+                    source_slot, source = moved
+                    source = normalize_episode(source)
+                    verified = True
             if verified and row.get("related_slots"):
                 for _, peer_season, peer_number in row["related_slots"]:
                     peer_details = fetched_seasons[peer_season]
@@ -3085,8 +3100,8 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
             else:
                 queue.finish(key, recovered=False, confirmed=bool(details))
             details_for_finding = {
-                "source_tmdb_id": tmdb_id, "source_season_number": season,
-                "source_episode_number": number, "tmdb_episode_ids": ids,
+                "source_tmdb_id": tmdb_id, "source_season_number": source_slot[0],
+                "source_episode_number": source_slot[1], "tmdb_episode_ids": ids,
             }
             if kind == "mapping":
                 plex_episode = evidence.get((season, number), {})
@@ -3487,11 +3502,21 @@ async def _build_tv(
         imdb_id=imdb_id,
     )
     reviews = reviewed_episode_bindings(config, tmdb_id=tmdb_id, tvdb_id=tvdb_id, imdb_id=imdb_id)
+    provider_seasons = get_meta_field(details, "seasons", [])
     season_info_by_number = {
         int(info["season_number"]): info
-        for info in get_meta_field(details, "seasons", [])
+        for info in provider_seasons
         if info.get("season_number") is not None
     }
+    season_request_config = config
+    changed_season_ids = (config.get("_tmdb_refresh_window") or {}).get("season_ids", {}).get(str(tmdb_id))
+    if (changed_season_ids and not (series_mapping or episode_overrides)
+            and len(season_info_by_number) == len(provider_seasons)):
+        numbers = verified_season_numbers(changed_season_ids, season_info_by_number)
+        if numbers is not None:
+            season_request_config = {**config, "_tmdb_season_refresh": (str(tmdb_id), frozenset(map(str, numbers)))}
+            if tracker := tracker_for(config):
+                tracker.increment("tmdb_shows_with_scoped_season_refresh")
     mapped_inventory_seasons = {
         int(number)
         for number in (seasons_episodes or {})
@@ -3597,7 +3622,7 @@ async def _build_tv(
         ):
             refresh_reason = "artwork"
         season_details = await tmdb_api_request(
-            config,
+            season_request_config,
             f"tv/{source_tmdb_id}/season/{source_season_number}",
             **({"refresh_cache": True, "refresh_reason": refresh_reason} if refresh_reason else {}),
             **_tmdb_detail_options(
@@ -3790,7 +3815,7 @@ async def _build_tv(
             episode_detail_budget[0] -= 1
             endpoint = f"tv/{source_id}/season/{season_number}/episode/{episode_number}"
             detail = await tmdb_api_request(
-                config, endpoint, session=session, retries=1, timeout=3,
+                season_request_config, endpoint, session=session, retries=1, timeout=3,
                 **({"refresh_cache": True, "refresh_reason": "episode_retry"} if queue is not None and queue_key and queue.retrying(queue_key) else {}),
             )
             filled = fill_episode_detail_gaps(episode, detail, season_number, episode_number, gaps)
@@ -3961,6 +3986,28 @@ async def _build_tv(
             for episode in season_data.get("episodes", {})
         }
         missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys()
+        displaced_sources = {}
+        if (missing_pairs and meta.get("child_inventory_complete") and not failed_seasons
+                and not series_mapping and not episode_overrides
+                and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED):
+            direct_seasons = {
+                season_number: rows for (show_id, season_number), rows in source_indexes.items()
+                if show_id == str(tmdb_id)
+            }
+            plex_evidence = meta.get("episode_evidence") or {}
+            for pair in sorted(missing_pairs - reviews.keys()):
+                moved = displaced_episode_by_guid(pair, seasons_episodes, plex_evidence, direct_seasons)
+                if not moved or pair[0] not in seasons_data:
+                    continue
+                source_slot, episode = moved
+                seasons_data[pair[0]]["episodes"][pair[1]] = episode_metadata(episode)
+                plex_seasons[pair[0]] = plex_season_candidate(seasons_data[pair[0]])
+                displaced_sources[pair] = source_slot
+                if queue is not None and queue_item is not None:
+                    key = queue.key(queue_item, pair)
+                    if queue.rows.get(key, {}).get("kind") == "mapping":
+                        episode_receipts[pair] = queue.receipt(key)
+            missing_pairs.difference_update(displaced_sources)
         pending_pairs = set()
         unresolved_pairs = set()
         mature_unmapped = {}
@@ -4106,6 +4153,13 @@ async def _build_tv(
                 config.setdefault("_native_observations", []).append(
                     (subject, "episode_mapping", "tmdb_slot_conflict", False, conflicting_pairs[(season, episode)])
                 )
+            elif (season, episode) in displaced_sources:
+                source_season, source_episode = displaced_sources[(season, episode)]
+                config.setdefault("_native_observations", []).append((
+                    subject, "episode_mapping", "mapped", True,
+                    {"source_season_number": source_season, "source_episode_number": source_episode,
+                     "binding": "unique_plex_tmdb_guid"},
+                ))
             elif (season, episode) in mature_unmapped:
                 config.setdefault("_native_observations", []).append((
                     subject, "episode_mapping", "episode_order_unresolved", False, mature_unmapped[(season, episode)],

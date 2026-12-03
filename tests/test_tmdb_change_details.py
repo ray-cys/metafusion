@@ -223,3 +223,72 @@ def test_complete_dated_proof_prioritizes_gaps_and_large_shows(monkeypatch):
     assert _change_refresh_requested(config, "tv/219")
     assert not _change_refresh_requested(config, "tv/219/season/2")
     assert _change_refresh_requested(config, "tv/218/season/2")
+
+
+def test_verified_child_change_keeps_season_ids_separate_from_top_level_proof(monkeypatch):
+    from helper.tmdb import _change_refresh_requested
+
+    event = {
+        "time": "2026-12-03T02:00:00Z", "action": "updated", "value": {"season_id": 55, "episode_id": 70},
+    }
+
+    def response(groups, **kw):
+        return {"changes": groups, **kw}
+
+    group = {"key": "episode", "items": [event]}
+    invalid = [
+        None, {}, {"changes": [None]}, response([group], total_pages=2),
+        response([{"key": "episode", "items": []}]),
+        response([{"key": "episode", "items": [None]}]),
+        response([{"key": "season", "items": [{**event, "action": "deleted"}]}]),
+        response([{"key": "episode", "items": [{**event, "value": {"episode_id": 70}}]}]),
+        response([{"key": "episode", "items": [{**event, "value": {"season_id": 55}}]}]),
+        response([group, {"key": "overview", "items": [event]}]),
+    ]
+    assert all(not details._scoped_season_ids("tv/22", entry) for entry in invalid)
+    assert not details._scoped_season_ids("movie/22", response([group]))
+    assert details._scoped_season_ids("tv/22", response([group])) == {"55"}
+
+    rows = [{"rating_key": "1", "tmdb_id": "22", "media_type": "tv"}]
+    request = AsyncMock(return_value=response([group]))
+    monkeypatch.setattr(details, "tmdb_api_request", request)
+    plan = {"start_date": "2026-12-03", "end_date": "2026-12-03", "refresh_window": {"evidence": {}}}
+    asyncio.run(details.classify_change_work({}, plan, {"TV": rows}, {"TV": {"1"}}, None))
+    window = plan["refresh_window"]
+    assert window["season_ids"] == {"22": {"55"}}
+    assert not window.get("verified")
+    catalogue = {1: {"id": 44}, 2: {"id": 55}}
+    assert details.verified_season_numbers({"55"}, catalogue) == {2}
+    assert details.verified_season_numbers({"55"}, {**catalogue, 3: {"id": 55}}) is None
+    assert details.verified_season_numbers({"55"}, {**catalogue, 3: {}}) is None
+    assert details.verified_season_numbers({"56"}, catalogue) is None
+    assert details.verified_season_numbers(set(), catalogue) is None
+    config = {"_tmdb_refresh_ids": {"tv": {"22", "23"}}, "_tmdb_season_refresh": ("22", {"2"})}
+    assert _change_refresh_requested(config, "tv/22")
+    assert _change_refresh_requested(config, "tv/22/season/2/episode/1")
+    assert not _change_refresh_requested(config, "tv/22/season/1")
+    assert _change_refresh_requested(config, "tv/23/season/1")
+
+
+def test_displaced_episode_requires_unique_ids_and_distinct_live_binding():
+    from helper.episode_identity import displaced_episode_by_guid
+
+    target = (1, 2)
+    source = (2, 3)
+    episode = {"id": 40}
+    evidence = {target: {"tmdb_id": "40"}}
+    inventory = {1: [2], 2: []}
+    catalogue = {2: ({3: episode}, {})}
+
+    def lookup(plex=inventory, local=evidence, remote=catalogue):
+        return displaced_episode_by_guid(target, plex, local, remote)
+
+    assert lookup() == (source, episode)
+    assert not lookup(plex={1: [2, 2]})
+    assert not lookup(local={})
+    assert not lookup(local={**evidence, (2, 2): {"tmdb_id": "40"}})
+    assert not lookup(remote={2: ({3: episode}, {8: ["40"]})})
+    assert not lookup(remote={2: ({3: episode}, {}), 3: ({1: episode}, {})})
+    assert not lookup(remote={1: ({2: episode}, {})})
+    assert not lookup(plex={**inventory, 2: [3]})
+    assert lookup(plex={**inventory, 2: [3]}, local={**evidence, source: {"tmdb_id": "41"}}) == (source, episode)

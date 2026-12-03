@@ -2615,7 +2615,8 @@ def test_old_episode_outside_catalogue_queues_verified_season_review(monkeypatch
             {"episodes": next_retry.episodes.snapshot()}, now=next_retry.episodes.now + 43201,
         )
         final_retry.episodes.reserve([(*scope, "s1")])
-        season_rows.append({"id": 402, "episode_number": 2, "name": "Old episode",
+        provider_number = 4 if airdate_evidence == "plex" else 2
+        season_rows.append({"id": 402, "episode_number": provider_number, "name": "Old episode",
                             "overview": "Confirmed summary", "air_date": "2021-01-02"})
         calls.clear()
         revised = {"metadata": {}}
@@ -2626,3 +2627,55 @@ def test_old_episode_outside_catalogue_queues_verified_season_review(monkeypatch
         assert revised["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][2]["summary"] == "Confirmed summary"
 
     asyncio.run(test())
+
+
+def test_tv_uses_verified_season_scope_and_recovers_guid_across_provider_seasons(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from helper.performance import PerformanceTracker
+    from helper.provider_retry import ProviderRetryState
+    from helper.tmdb import _change_refresh_requested
+
+    config = build_config(tmp_path)
+    config["_tmdb_refresh_window"] = {"season_ids": {"200": {"52"}}}
+    config["_tmdb_refresh_ids"] = {"tv": {"200"}}
+    config["_performance_tracker"] = tracker = PerformanceTracker()
+    config["_provider_retry_scope"] = ("server", "library")
+    retry = config["_provider_retry_state"] = ProviderRetryState({}, now=1_800_000_000)
+    local = ("server", "library", "s1")
+    key = retry.episodes.observe(
+        local, (1, 2), "gap", (), source=("200", "51", "402"), target=(1, 2), kind="mapping", direct=True
+    )
+    comparison = []
+    archived = {"id": 402, "episode_number": 3, "name": "Displaced", "overview": "Verified GUID",
+                "air_date": "2021-01-02"}
+    meta = {
+        **tv_meta(), "seasons_episodes": {1: [1, 2], 2: [1]},
+        "child_inventory_complete": True, "episode_ordering": "tmdb",
+        "episode_evidence": {(1, 2): {"tmdb_id": "402"}},
+    }
+
+    async def get(config, route, **kw):
+        comparison.append((route, _change_refresh_requested(config, route)))
+        if route == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1, "id": 51}, {"season_number": 2, "id": 52}]}
+        if route.endswith("/1"):
+            return {"id": 51, "episodes": [{"id": 401, "episode_number": 1, "name": "First"}]}
+        return {"id": 52, "episodes": [{"id": 411, "episode_number": 1, "name": "Second"}, archived]}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", get)
+    group_lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(builder, "resolve_episode_group_mapping", group_lookup)
+    output = {"metadata": {}}
+    stats = asyncio.run(builder.build_tv(
+        config, output, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert comparison == [("tv/200", True), ("tv/200/season/1", False), ("tv/200/season/2", True)]
+    assert tracker.snapshot()["counters"]["tmdb_shows_with_scoped_season_refresh"] == 1
+    show = output["metadata"]["Example Show (2021)"]
+    assert show["seasons"][1]["episodes"][2]["summary"] == "Verified GUID"
+    assert set(show["seasons"][2]["episodes"]) == {1}
+    assert stats["_episode_recoveries"][(1, 2)][0][0] == key
+    assert any(event[4].get("binding") == "unique_plex_tmdb_guid" for event in config["_native_observations"])
+    group_lookup.assert_not_awaited()

@@ -77,6 +77,35 @@ def _episode_id_label(episode):
     return value if value.isascii() and value.isdecimal() else "unknown"
 
 
+def displaced_episode_by_guid(pair, inventory, evidence, source_seasons):
+    """Return the sole unclaimed provider slot for an exact, unique Plex TMDb ID."""
+    season, number = pair
+    identifier = _episode_id_label({"id": evidence.get(pair, {}).get("tmdb_id")})
+    if identifier in {"unknown", "0"} or list(inventory.get(season, ())).count(number) != 1:
+        return None
+    if any(slot != pair and str(local.get("tmdb_id")) == identifier for slot, local in evidence.items()):
+        return None
+    matches = []
+    for source_season, (rows, conflicts) in source_seasons.items():
+        if any(identifier in ids for ids in conflicts.values()):
+            return None
+        matches.extend(
+            ((source_season, source_number), episode) for source_number, episode in rows.items()
+            if _episode_id_label(episode) == identifier
+        )
+    if len(matches) != 1:
+        return None
+    source_slot, episode = matches[0]
+    if source_slot == pair:
+        return None
+    occupants = list(inventory.get(source_slot[0], ())).count(source_slot[1])
+    if occupants:
+        other = _episode_id_label({"id": evidence.get(source_slot, {}).get("tmdb_id")})
+        if occupants != 1 or other in {"unknown", "0", identifier}:
+            return None
+    return source_slot, episode
+
+
 def normalize_episode(episode):
     """Keep malformed provider text or dates out of matching and output."""
     changes = {}

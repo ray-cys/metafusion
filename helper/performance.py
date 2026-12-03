@@ -175,6 +175,8 @@ def log_performance_summary(logger, tracker):
     logger.info("[Performance] TMDb HTTP attempts | %s", format_fields(
         *((label, int(counters.get("tmdb_http_" + reason, 0))) for reason, label in http_causes),
     ))
+    logger.info("[Performance] TMDb verified season scope | Shows: %d",
+                int(counters.get("tmdb_shows_with_scoped_season_refresh", 0)))
     logger.info("[Performance] TMDb cache maintenance | %s", format_fields(
         ("Expired rows", int(counters.get("tmdb_cache_expired_rows", 0))),
         ("Evicted rows", int(counters.get("tmdb_cache_evicted_rows", 0))),

@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from stat import S_ISREG
 
 from PIL import (
     Image,
@@ -563,18 +564,45 @@ def _episode_fingerprint(episode, race, path_data, source_identity, config):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _managed_episode_action(state, episode, destination, fingerprint):
-    previous = state.artwork(episode.logical_key)
-    if not destination.exists():
+def _episode_file_signature(path):
+    try:
+        stat = path.lstat()
+    except OSError:
+        return None
+    if not S_ISREG(stat.st_mode):
+        return None
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _episode_checksum_matches(state, logical_key, destination, previous, fingerprint):
+    if not previous:
+        return False
+    signature = _episode_file_signature(destination)
+    if signature is None:
+        return False
+    unchanged_inputs = fingerprint == previous["fingerprint"]
+    proof = [str(destination), fingerprint, previous["checksum"], signature]
+    if unchanged_inputs and state.episode_checksum_proof(logical_key) == proof:
+        return True
+    try:
+        checksum = _checksum(destination)
+    except OSError:
+        return False
+    if checksum != previous["checksum"] or _episode_file_signature(destination) != signature:
+        return False
+    if unchanged_inputs:
+        state.remember_episode_checksum(logical_key, proof)
+    return True
+
+
+def _managed_episode_action(state, episode, destination, fingerprint, *, previous=None):
+    if not destination.exists() and not destination.is_symlink():
         return "create"
-    checksum = _checksum(destination)
     if previous is None:
+        previous = state.artwork(episode.logical_key)
+    if not _episode_checksum_matches(state, episode.logical_key, destination, previous, fingerprint):
         return "preserve-manual"
-    if checksum != previous["checksum"]:
-        return "preserve-manual"
-    if previous["fingerprint"] == fingerprint:
-        return "unchanged"
-    return "update"
+    return "unchanged" if previous["fingerprint"] == fingerprint else "update"
 
 
 def _episode_text_side(profile):
@@ -978,12 +1006,11 @@ def _existing_episode_outputs(state, config, show, race):
         previous = state.artwork(episode.logical_key)
         if not destination.is_file():
             continue
-        if previous and _checksum(destination) != previous["checksum"]:
-            actions[episode.episode_number] = "preserve-manual"
-        else:
-            actions[episode.episode_number] = (
-                "unchanged" if previous else "preserve-manual"
-            )
+        actions[episode.episode_number] = (
+            "unchanged" if previous and _episode_checksum_matches(
+                state, episode.logical_key, destination, previous, previous["fingerprint"]
+            ) else "preserve-manual"
+        )
         references[episode.episode_number] = _episode_reference(config, episode)
     return references, actions
 
@@ -1009,7 +1036,9 @@ def reconcile_episode_posters(
             previous = state.artwork(episode.logical_key)
             actions[episode.episode_number] = (
                 "unchanged"
-                if previous and _checksum(destination) == previous["checksum"]
+                if previous and _episode_checksum_matches(
+                    state, episode.logical_key, destination, previous, previous["fingerprint"]
+                )
                 else "preserve-manual"
             )
             references[episode.episode_number] = _episode_reference(config, episode)
@@ -1020,7 +1049,7 @@ def reconcile_episode_posters(
         previous = state.artwork(episode.logical_key)
         if path_data is None and previous is not None:
             fingerprint = previous["fingerprint"]
-        action = _managed_episode_action(state, episode, destination, fingerprint)
+        action = _managed_episode_action(state, episode, destination, fingerprint, previous=previous)
         actions[episode.episode_number] = action
         if action in {"create", "update"} and not config["dry_run"]:
             checksum = render_episode_poster(

@@ -33,8 +33,12 @@ def _change_refresh_requested(config, endpoint_or_url):
     parts = str(endpoint_or_url).strip("/").split("/")
     if len(parts) < 2 or parts[0] not in {"movie", "tv"}:
         return False
-    if parts[0] == "tv" and len(parts) > 2 and parts[1] in config.get("_tmdb_top_level_change_ids", ()):
-        return False
+    if parts[0] == "tv" and len(parts) > 2:
+        if parts[1] in config.get("_tmdb_top_level_change_ids", ()):
+            return False
+        scope = config.get("_tmdb_season_refresh")
+        if scope and parts[1] == scope[0] and len(parts) >= 4 and parts[2] == "season":
+            return parts[3] in scope[1]
     configured = config.get("_tmdb_refresh_ids", {})
     return parts[1] in configured.get(parts[0], ())
 

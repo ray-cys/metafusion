@@ -1067,7 +1067,12 @@ resource has no newer relevant change. A missing detail probe, a partial
 change response, or a newer event calls for a fresh request. Detail sampling
 prioritizes shows with more seasons or queued gaps within the same request
 budget. A verified top-level TV change leaves unrelated season and episode
-responses eligible for ordinary cache use.
+responses eligible for ordinary cache use. When every dated TV change
+identifies a season ID and the show's catalogue maps all of those IDs
+unambiguously, only the affected seasons and their episode endpoints are
+forced to refresh. Other seasons reuse compatible cached responses when
+available. Independent retries, artwork deadlines, missing cache entries,
+custom mappings and incomplete change evidence can still require a fetch.
 
 Managed artwork comparisons remember a confirmed byte mismatch while the
 destination file, selected source and ownership policy remain the same.

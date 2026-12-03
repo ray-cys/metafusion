@@ -2965,3 +2965,71 @@ def test_new_race_rotates_verified_poster_and_preserves_edited_background(config
     assert Path(state.show_rotation("show:2026")["background_destination"]).is_file()
     assert backup.read_bytes() == b"edited background"
     state.close()
+
+
+def test_episode_checksum_proof_reuses_only_stable_files_and_inputs(config, show, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
+    from extensions.formula1 import state as state_module
+
+    database = config["paths"]["database"]
+    episode = show.episodes[0]
+    destination = database.parent / "episode.png"
+    state = Formula1State(database)
+    destination.write_bytes(b"generated")
+    state.save_artwork(episode.logical_key, destination, "render", _checksum(destination))
+    digest = Mock(wraps=_checksum)
+    monkeypatch.setattr(show_artwork_module, "_checksum", digest)
+    clock = datetime(2026, 12, 3, tzinfo=timezone.utc)
+    monkeypatch.setattr(state_module, "utc_now", lambda: clock)
+
+    def action(fingerprint="render"):
+        return _managed_episode_action(state, episode, destination, fingerprint)
+
+    assert action() == action() == "unchanged"
+    assert digest.call_count == 1
+    state.close()
+    state = Formula1State(database)
+    assert action() == "unchanged"
+    assert digest.call_count == 1
+    assert action("new-render") == "update"
+    assert digest.call_count == 2
+    clock += timedelta(days=7, seconds=1)
+    assert action() == "unchanged"
+    assert digest.call_count == 3
+    destination.write_bytes(b"manually edited")
+    assert action() == "preserve-manual"
+    destination.unlink()
+    assert action() == "create"
+    destination.symlink_to(database.parent / "unavailable.png")
+    assert action() == "preserve-manual"
+    state.remove_artwork(episode.logical_key)
+    assert state.episode_checksum_proof(episode.logical_key) is None
+    state.close()
+
+
+def test_episode_proof_failure_falls_back_to_byte_validation(config, show, monkeypatch, caplog):
+    from extensions.formula1.state import EPISODE_CHECK_PROVIDER
+
+    state = Formula1State(config["paths"]["database"])
+    episode = show.episodes[0]
+    destination = state.path.parent / "episode.png"
+    destination.write_bytes(b"managed")
+    state.save_artwork(episode.logical_key, destination, "render", _checksum(destination))
+    state.cache_put(EPISODE_CHECK_PROVIDER, episode.logical_key, {}, 48)
+    with state.connection:
+        state.connection.execute("UPDATE provider_cache SET payload='malformed' WHERE provider=?", (EPISODE_CHECK_PROVIDER,))
+
+    assert show_artwork_module._episode_file_signature(destination.with_name("removed.png")) is None
+    assert _managed_episode_action(state, episode, destination, "render") == "unchanged"
+    with monkeypatch.context() as patch:
+        def failed_read(path):
+            raise OSError("file disappeared while being read")
+
+        patch.setattr(show_artwork_module, "_checksum", failed_read)
+        assert _managed_episode_action(state, episode, destination, "changed-inputs") == "preserve-manual"
+
+    state.connection.execute("PRAGMA query_only=ON")
+    state.close()
+    assert "Episode artwork checksum cache could not be saved" in caplog.text

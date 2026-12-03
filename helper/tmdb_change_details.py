@@ -100,6 +100,41 @@ def episode_gap_changes(endpoint, response):
     return changes
 
 
+def _scoped_season_ids(endpoint, response):
+    """Return season IDs only when every event is a recognized child change."""
+    if not endpoint.startswith("tv/") or not isinstance(response, dict) or response.get("total_pages", 1) != 1:
+        return set()
+    groups = response.get("changes")
+    if not isinstance(groups, list) or not groups:
+        return set()
+    ids = set()
+    for group in groups:
+        if not isinstance(group, dict) or group.get("key") not in ("season", "episode"):
+            return set()
+        items = group.get("items")
+        if not isinstance(items, list) or not items:
+            return set()
+        for item in items:
+            value = item.get("value") if isinstance(item, dict) else None
+            if not isinstance(value, dict) or item.get("action") not in ("added", "updated"):
+                return set()
+            season_id = _positive_id(value.get("season_id"))
+            if not season_id or (group["key"] == "episode" and not _positive_id(value.get("episode_id"))):
+                return set()
+            ids.add(season_id)
+    return ids
+
+
+def verified_season_numbers(changed_ids, catalogue):
+    """Resolve provider IDs against a complete, unambiguous show season listing."""
+    if not changed_ids or not catalogue:
+        return None
+    ids = {_positive_id(season.get("id")): number for number, season in catalogue.items()}
+    if None in ids or len(ids) != len(catalogue) or not changed_ids <= ids.keys():
+        return None
+    return frozenset(ids[identifier] for identifier in changed_ids)
+
+
 async def classify_change_work(config, plan, inventories, selected, session):
     candidates = {}
     costs = {}
@@ -149,7 +184,8 @@ async def classify_change_work(config, plan, inventories, selected, session):
         lanes = change_work(response)
         if window and isinstance(response, dict) and isinstance(response.get("changes"), list):
             stamps = []
-            complete = bool(lanes)
+            season_ids = _scoped_season_ids(endpoint, response)
+            complete = bool(lanes or season_ids)
             for change in response["changes"]:
                 items = change.get("items") if isinstance(change, dict) else None
                 if not isinstance(items, list) or not items:
@@ -167,7 +203,10 @@ async def classify_change_work(config, plan, inventories, selected, session):
             if stamps:
                 window["evidence"][endpoint] = max(stamps)
                 if complete:
-                    window.setdefault("verified", set()).add(endpoint)
+                    if season_ids:
+                        window.setdefault("season_ids", {})[endpoint.split("/", 1)[1]] = season_ids
+                    else:
+                        window.setdefault("verified", set()).add(endpoint)
         if endpoint.startswith("tv/"):
             plan.setdefault("episode_gap_changes", {}).update(episode_gap_changes(endpoint, response))
         return lanes

@@ -508,7 +508,11 @@ season can establish that the catalogue is historical. The finding includes
 the Plex episode ID, ordering, evidence dates, requested TMDb slot and last
 reported episode number when available. Trusted direct TMDb ordering can
 retry the affected season through the existing queue. MetaFusion preserves
-the Plex or Kometa values until it verifies the episode identity.
+the Plex or Kometa values until it verifies the episode identity. Under
+direct TMDb ordering, a unique exact Plex TMDb episode GUID can recover an
+episode from a different slot in an inspected season. Duplicate IDs and
+occupied slots with unclear Plex evidence stay protected. Output keeps Plex
+numbering and records the actual TMDb source slot.
 
 On a trusted full movie scan MetaFusion can move an artwork ownership claim when Plex recreates an item under a new rating key. The server, library, TMDb identity, unique live destination, and file checksum must agree. The transfer changes SQLite ownership only. Edited files and competing editions remain protected. A verified removal of the competing claim can also close an old collision in `findings-latest.json`. The export counts unavailable provider fields separately under `provider_field_gaps`.
 

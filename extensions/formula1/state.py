@@ -1,6 +1,7 @@
 """Private SQLite state for the Formula 1 extension."""
 
 import json
+import logging
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,14 @@ from helper.migration_snapshot import migration_snapshot
 
 SCHEMA_VERSION = 2
 FILE_MODE = 0o664
+
+EPISODE_CHECK_PROVIDER = "local_episode_artwork"
+EPISODE_CHECK_TTL_HOURS = 168
+_CACHE_UPSERT = """INSERT INTO provider_cache(provider, cache_key, payload, fetched_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(provider, cache_key) DO UPDATE SET
+                     payload=excluded.payload, fetched_at=excluded.fetched_at,
+                     expires_at=excluded.expires_at"""
 
 
 def utc_now():
@@ -26,6 +35,7 @@ class Formula1State:
     def __init__(self, path):
         memory = str(path) == ":memory:"
         self.path = Path(path)
+        self._episode_checks = {}
         if not memory:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         existed = False if memory else self.path.exists()
@@ -211,7 +221,29 @@ class Formula1State:
             self._initialize()
 
     def close(self):
+        if self._episode_checks:
+            try:
+                with self.connection:
+                    self.connection.executemany(_CACHE_UPSERT, (
+                        (EPISODE_CHECK_PROVIDER, key, json.dumps(payload), checked.isoformat(),
+                         (checked + timedelta(hours=EPISODE_CHECK_TTL_HOURS)).isoformat())
+                        for key, (checked, payload) in self._episode_checks.items()
+                    ))
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning("[Formula 1] Episode artwork checksum cache could not be saved")
         self.connection.close()
+
+    def episode_checksum_proof(self, logical_key):
+        in_run = self._episode_checks.get(logical_key)
+        if in_run:
+            return in_run[1]
+        try:
+            return self.cache_get(EPISODE_CHECK_PROVIDER, logical_key)
+        except (sqlite3.Error, ValueError):
+            return None
+
+    def remember_episode_checksum(self, logical_key, proof):
+        self._episode_checks[logical_key] = (utc_now(), proof)
 
     def cache_get(self, provider, key, *, allow_expired=False, now=None):
         row = self.connection.execute(
@@ -231,11 +263,7 @@ class Formula1State:
         expires = current + timedelta(hours=float(ttl_hours))
         with self.connection:
             self.connection.execute(
-                """INSERT INTO provider_cache(provider, cache_key, payload, fetched_at, expires_at)
-                   VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT(provider, cache_key) DO UPDATE SET
-                     payload=excluded.payload, fetched_at=excluded.fetched_at,
-                     expires_at=excluded.expires_at""",
+                _CACHE_UPSERT,
                 (
                     provider,
                     key,
@@ -287,8 +315,11 @@ class Formula1State:
             )
 
     def remove_artwork(self, logical_key):
+        self._episode_checks.pop(logical_key, None)
         with self.connection:
             self.connection.execute("DELETE FROM artwork_state WHERE logical_key=?", (logical_key,))
+            self.connection.execute("DELETE FROM provider_cache WHERE provider=? AND cache_key=?",
+                                    (EPISODE_CHECK_PROVIDER, logical_key))
 
     def show_rotation(self, logical_key):
         row = self.connection.execute(
