@@ -82,6 +82,7 @@ class ShowArtworkResult:
     background_vehicle: str | None = None
     poster_renderer_version: int | None = None
     poster_checksum: str | None = None
+    episode_source_skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,7 @@ class EpisodeRoundArtworkResult:
     references: dict[int, str] = field(default_factory=dict)
     actions: dict[int, str] = field(default_factory=dict)
     issue: str | None = None
+    source_skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -583,6 +585,7 @@ def _episode_checksum_matches(state, logical_key, destination, previous, fingerp
     unchanged_inputs = fingerprint == previous["fingerprint"]
     proof = [str(destination), fingerprint, previous["checksum"], signature]
     if unchanged_inputs and state.episode_checksum_proof(logical_key) == proof:
+        state.episode_checksum_reuses += 1
         return True
     try:
         checksum = _checksum(destination)
@@ -1025,7 +1028,9 @@ def reconcile_episode_posters(
     source_identity,
     *,
     missing_only=False,
+    skip_source_if_current=False,
 ):
+    """Return no result in preflight when any card needs the source to render."""
     references = {}
     actions = {}
     for episode in show.episodes:
@@ -1047,15 +1052,18 @@ def reconcile_episode_posters(
             episode, race, path_data, source_identity, config
         )
         previous = state.artwork(episode.logical_key)
-        if path_data is None and previous is not None:
+        if path_data is None and previous is not None and not skip_source_if_current:
             fingerprint = previous["fingerprint"]
         action = _managed_episode_action(state, episode, destination, fingerprint, previous=previous)
         actions[episode.episode_number] = action
-        if action in {"create", "update"} and not config["dry_run"]:
-            checksum = render_episode_poster(
-                episode, race, path_data, photo_path, config, destination
-            )
-            state.save_artwork(episode.logical_key, destination, fingerprint, checksum)
+        if action in {"create", "update"}:
+            if skip_source_if_current:
+                return None
+            if not config["dry_run"]:
+                checksum = render_episode_poster(
+                    episode, race, path_data, photo_path, config, destination
+                )
+                state.save_artwork(episode.logical_key, destination, fingerprint, checksum)
         if destination.exists() or action in {"create", "update"}:
             references[episode.episode_number] = _episode_reference(config, episode)
     return references, actions
@@ -1107,6 +1115,13 @@ async def reconcile_episode_round_artwork(
         if binding is not None:
             source = binding["source"]
             candidate = CommonsCandidate.from_dict(source["candidate"])
+            source_identity = candidate.source_sha1 or hashlib.sha256(candidate.image_url.encode()).hexdigest()
+            ready = reconcile_episode_posters(
+                state, config, show, race, path_data, None, source_identity, skip_source_if_current=True
+            )
+            if ready is not None:
+                references, actions = ready
+                return EpisodeRoundArtworkResult(candidate.constructor_name, references, actions, source_skipped=True)
             photo_path, image_source = await acquire_candidate_image(
                 session, config, candidate
             )
@@ -2209,15 +2224,25 @@ async def run_show_artwork_rotation(
                 current_source = current.get("source", {})
             if not rerendering:
                 candidate = CommonsCandidate.from_dict(current["source"]["candidate"])
+                source_identity = candidate.source_sha1 or hashlib.sha256(candidate.image_url.encode()).hexdigest()
+                binding = state.episode_round_source(show.year, trigger_round)
+                if binding and binding["source"].get("source_identity") == source_identity:
+                    ready = reconcile_episode_posters(
+                        state, config, show, race, path_data, None, source_identity, skip_source_if_current=True
+                    )
+                    if ready is not None:
+                        episode_references, episode_actions = ready
+                        return ShowArtworkResult(
+                            "unchanged", trigger_round, poster_reference, background_reference, current["constructor_id"],
+                            episode_references=episode_references, episode_actions=episode_actions,
+                            background_vehicle=_current_background_vehicle(current), episode_source_skipped=True,
+                        )
                 available_photo = None
                 available_identity = None
                 try:
                     photo_path, _image_source = await acquire_candidate_image(
                         session, config, candidate
                     )
-                    source_identity = candidate.source_sha1 or hashlib.sha256(
-                        candidate.image_url.encode()
-                    ).hexdigest()
                     available_photo = str(photo_path)
                     available_identity = source_identity
                     _save_round_source(

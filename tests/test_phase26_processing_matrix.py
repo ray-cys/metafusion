@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -116,9 +117,10 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
         index = int(plex_item.ratingKey)
         action = actions[index]
         stats = {
-            "metadata_action": ["downloaded", "upgraded", "skipped", "failed"][
-                index % 4
-            ],
+            "metadata_action": (
+                "deferred" if index == 9 else "not_due" if index == 10
+                else ["downloaded", "upgraded", "skipped", "failed"][index % 4]
+            ),
             "poster_action": action,
             "background_action": actions[-index - 1],
             "season_poster_actions": {index: action},
@@ -161,6 +163,13 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
             stats["season_poster"] = {"size": 30}
         return stats
 
+    build_plan = processing.plan_items
+
+    def plan(*args, **kwargs):
+        entries = build_plan(*args, **kwargs)
+        return [*entries[:-1], replace(entries[-1], reasons=entries[-1].reasons - {"metadata"})]
+
+    monkeypatch.setattr(processing, "plan_items", plan)
     monkeypatch.setattr(processing, "get_plex_metadata", metadata)
     monkeypatch.setattr(processing, "process_item", process_item)
     monkeypatch.setattr(processing, "load_item_exceptions", lambda *_args: [])
@@ -197,7 +206,7 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
     assert len(result) == len(actions)
     assert counts == {"TV Shows": len(actions)}
     summary = summaries["TV Shows"]
-    assert summary["complete"] == 6
+    assert summary["complete"] == 5
     assert summary["incomplete"] == 5
     assert summary["season_count"] == len(actions)
     assert summary["episode_count"] == len(actions)
@@ -215,6 +224,7 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
     assert library["metadata_schedule_destinations"] == len(actions)
     assert library["metadata_schedule_required"] == len(actions)
     assert library["metadata_schedule_not_due"] == 0
+    assert library["meta_deferred"] == library["meta_not_scheduled"] == 1
     assert library["season_poster_schedule_inventory_unknown"] == 0
     assert library["artwork_deferred"] == 3
     assert library["artwork_automatic_relaxed"] >= 1

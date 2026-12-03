@@ -785,12 +785,20 @@ move to `DEBUG`. Final library and overall summaries retain evaluated, threshold
 improvement, regression, and first-incomplete counts, so `INFO` remains concise
 without hiding coverage state.
 
-At INFO the final summary leads with failures and unexplained artwork count differences.
-It shows up to five affected metadata titles per library with the recorded reason,
-then tables for metadata and artwork. Scheduled and evaluated describe processing.
-Checked, present and absent describe checks at the destination. A scheduled
-season with no recorded outcome is not counted as an absent file. The next
-eligible scan time uses the container timezone.
+At INFO the final summary leads with failures and unexplained metadata or
+artwork count differences. It shows up to five affected metadata titles per
+library with the recorded reason, then tables for metadata and artwork.
+In the metadata table, `Selected` counts titles admitted to the run across
+enabled tasks. `Not scheduled` counts selected titles that had no metadata
+work, such as an artwork-only refresh or an item excluded by policy. `Deferred` counts metadata work
+explicitly postponed by processing. `No outcome` flags selected titles
+without an accounted result. The below-threshold percentage uses only
+titles whose field coverage was assessed.
+
+Artwork planned and evaluated totals describe processing. Checked,
+present and absent describe checks at the destination. A planned season
+with no recorded outcome is not counted as an absent file. The next eligible
+scan time uses the container timezone.
 
 TV field coverage is rounded across eligible show fields and the episodes the
 builder could evaluate. A season fetch failure or unresolved episode mapping can

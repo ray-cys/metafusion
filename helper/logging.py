@@ -1988,9 +1988,15 @@ def log_final_summary(
             count = Counter(libsum)
             incomplete = count["metadata_incomplete"]
             assessed = count["metadata_complete"] + incomplete
-            metadata_rows.append((lib, summary["total_items"], count["meta_downloaded"],
-                                  count["meta_upgraded"], count["meta_skipped"], count["meta_partial"], count["meta_failed"],
-                                  incomplete, assessed))
+            selected = summary["total_items"]
+            outcomes = tuple(count[key] for key in (
+                "meta_downloaded", "meta_upgraded", "meta_skipped", "meta_partial",
+                "meta_failed", "meta_deferred", "meta_not_scheduled",
+            ))
+            difference = selected - sum(outcomes)
+            metadata_rows.append((lib, selected, *outcomes, max(0, difference), incomplete, assessed))
+            if difference:
+                attention.append(f"{lib} | Metadata outcome difference: {difference:+d}")
             if count["metadata_episodes_held"]:
                 attention.append(
                     f"{lib} | Episode conflicts | Titles partially processed: {count['meta_partial']} | "
@@ -2343,7 +2349,8 @@ def log_final_summary(
                 for name, *numbers, below, assessed in metadata_rows]
         target = "Plex" if feature_flags.get("plex_metadata") else "Kometa YAML"
         brief.extend([f"Metadata · {target}", *_summary_table(
-            ("Library", "Titles", "Created", "Updated", "Unchanged", "Partial", "Failed", "Below threshold"), rows)])
+            ("Library", "Selected", "Created", "Updated", "Unchanged", "Partial", "Failed",
+             "Deferred", "Not scheduled", "No outcome", "Below threshold"), rows)])
     if artwork_rows:
         if len(artwork_rows) > 1:
             artwork_rows.append(("Total", *map(sum, zip(*(row[1:] for row in artwork_rows), strict=True))))

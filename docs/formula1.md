@@ -571,7 +571,11 @@ Episode artwork can reuse a successful checksum verification for seven days
 while its file signature and render inputs agree. A missing, edited or
 replaced file is evaluated again, and a changed render still verifies
 ownership before any write. Checksums are saved in a batch in the existing
-Formula 1 database.
+Formula 1 database. A round with a known photo binding and no episode cards
+requiring rendering skips loading its source photo. Missing or changed
+managed cards still use the normal source validation and rendering path.
+The Formula 1 summary counts source photo loads avoided per round and
+episode checksum reads avoided per check.
 
 The constructor roster is discovered for the detected year. Show-poster and
 episode bindings are stored in Formula 1 SQLite state and driven by Plex inventory,

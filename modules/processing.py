@@ -861,6 +861,7 @@ async def process_library(
     metadata_coverage_first_incomplete = 0
     season_count = episode_count = 0
     meta_downloaded = meta_upgraded = meta_skipped = meta_failed = meta_partial = 0
+    meta_not_scheduled = meta_deferred = 0
     metadata_episodes_held = metadata_episodes_updated = 0
     plex_metadata_writes = 0
     poster_downloaded = poster_upgraded = poster_adopted = poster_skipped = poster_not_due = poster_preserved = poster_missing = poster_deferred = poster_failed = 0
@@ -1284,6 +1285,7 @@ async def process_library(
             nonlocal consolidated_metadata, output_changed, poster_size, background_size, season_poster_size, total_asset_size
             nonlocal completed, incomplete, season_count, episode_count
             nonlocal meta_downloaded, meta_upgraded, meta_skipped, meta_failed, meta_partial
+            nonlocal meta_not_scheduled, meta_deferred
             nonlocal metadata_episodes_held, metadata_episodes_updated
             nonlocal metadata_coverage_improved, metadata_coverage_regressed
             nonlocal metadata_coverage_first_incomplete
@@ -1455,6 +1457,10 @@ async def process_library(
                 elif action == "failed":
                     meta_failed += 1
                     failure_examples.append((_item_failure_label(item), stats.get("metadata_failure_reason", "See item log")))
+                elif action == "deferred":
+                    meta_deferred += 1
+                elif action == "not_due" or (action is None and "metadata" not in planned.reasons):
+                    meta_not_scheduled += 1
                 metadata_episodes_held += stats.get("metadata_episodes_held", 0)
                 metadata_episodes_updated += stats.get("metadata_episodes_updated", 0)
                 plex_metadata_writes += stats.get("plex_metadata_writes", 0)
@@ -1846,6 +1852,8 @@ async def process_library(
             "meta_downloaded": meta_downloaded, "meta_upgraded": meta_upgraded,
             "meta_skipped": meta_skipped, "meta_failed": meta_failed + len(item_errors),
             "meta_partial": meta_partial,
+            "meta_not_scheduled": meta_not_scheduled,
+            "meta_deferred": meta_deferred,
             "metadata_episodes_held": metadata_episodes_held,
             "metadata_episodes_updated": metadata_episodes_updated,
             "metadata_partial_examples": partial_examples[:5],

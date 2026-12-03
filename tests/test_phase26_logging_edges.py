@@ -508,12 +508,15 @@ def test_partial_metadata_summary_reports_held_and_updated_episodes(monkeypatch)
     }, {}, logger=logger)
     assert logger.records[-1][0] == "warning"
     assert "Episodes held: 1 | Episodes updated: 2 | Scope: Queued episode recovery" in logger.records[-1][1]
-    counts = {"meta_partial": 1, "metadata_episodes_held": 1, "metadata_episodes_updated": 2,
+    counts = {"meta_partial": 1, "meta_not_scheduled": 1, "meta_deferred": 1,
+              "metadata_episodes_held": 1, "metadata_episodes_updated": 2,
               "metadata_partial_examples": [("Example", reason)]}
-    app_logging.log_final_summary(logger, 3, {"TV": {"library_type": "tv", "total_items": 1,
+    app_logging.log_final_summary(logger, 3, {"TV": {"library_type": "tv", "total_items": 4,
         "library_summary": counts}}, {}, None, None, ["TV"], [{"title": "TV"}],
         {"settings": {}}, {"metadata_basic": True})
     info = [message for level, message in logger.records if level == "info"]
     assert any("Titles partially processed: 1 | Episodes held: 1 | Episodes updated: 2" in line for line in info)
-    assert any("Partial" in line and "Below threshold" in line for line in info)
+    assert any("Partial" in line and "Below threshold" in line and "Not scheduled" in line for line in info)
+    assert any("Metadata outcome difference: +1" in line for line in info)
+    assert any(line.split()[1:11] == ["TV", "4", "0", "0", "0", "1", "0", "1", "1", "1"] for line in info)
     assert not any("Metadata failed:" in line for line in info)

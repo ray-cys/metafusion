@@ -36,6 +36,7 @@ class Formula1State:
         memory = str(path) == ":memory:"
         self.path = Path(path)
         self._episode_checks = {}
+        self.episode_checksum_reuses = 0
         if not memory:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         existed = False if memory else self.path.exists()

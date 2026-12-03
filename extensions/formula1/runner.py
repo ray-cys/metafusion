@@ -65,6 +65,8 @@ class Formula1Summary(TypedDict):
     episode_artwork_updated: int
     episode_artwork_preserved: int
     episode_artwork_unchanged: int
+    episode_source_loads_skipped: int
+    episode_checksum_reuses: int
     facts_resolved: int
     facts_missing: int
     facts_stale: int
@@ -333,6 +335,8 @@ async def run_formula1_extension(
         "episode_artwork_updated": 0,
         "episode_artwork_preserved": 0,
         "episode_artwork_unchanged": 0,
+        "episode_source_loads_skipped": 0,
+        "episode_checksum_reuses": 0,
         "facts_resolved": 0,
         "facts_missing": 0,
         "facts_stale": 0,
@@ -509,6 +513,7 @@ async def run_formula1_extension(
                             circuit_paths.get(trigger_round),
                             detail_logger,
                         )
+                        summary["episode_source_loads_skipped"] += int(rotation.episode_source_skipped)
                         if rotation.poster_reference:
                             show_artwork["poster"] = rotation.poster_reference
                         if rotation.background_reference:
@@ -551,6 +556,7 @@ async def run_formula1_extension(
                                 circuit_paths.get(round_number),
                                 detail_logger,
                             )
+                            summary["episode_source_loads_skipped"] += int(round_artwork.source_skipped)
                             if round_artwork.issue:
                                 issues.append(
                                     f"Episode artwork: {show.title} round "
@@ -818,6 +824,7 @@ async def run_formula1_extension(
         summary["issue_report"] = str(report) if report else None
         if ordinary_scan and not dry_run:
             remember_library(state, scope, sections[0].title, core_config.get("_formula1_route", {}), detail_logger)
+        summary["episode_checksum_reuses"] = state.episode_checksum_reuses
         state.finish_run(run_id, "success", summary)
         detail_logger.info("[Summary] %s", json.dumps(summary, sort_keys=True))
         if config["logging"]["console"] != "off":
@@ -826,6 +833,7 @@ async def run_formula1_extension(
                 "Metadata updated: %d | Artwork created/updated: %d/%d | "
                 "Show artwork rotated/rerendered/preserved/missing: %d/%d/%d/%d | "
                 "Episode artwork created/updated/preserved/unchanged: %d/%d/%d/%d | "
+                "Source photo loads avoided: %d | Episode checksum reads avoided: %d | "
                 "Circuit facts resolved/missing: %d/%d | Circuit profiles resolved/missing: "
                 "%d/%d | Event mismatches: %d | Verification applied/partial: %d/%d | "
                 "Pending schedules: %d | Event identities learned: %d | Cleanup files: %d | Issues: %d",
@@ -843,6 +851,8 @@ async def run_formula1_extension(
                 summary["episode_artwork_updated"],
                 summary["episode_artwork_preserved"],
                 summary["episode_artwork_unchanged"],
+                summary["episode_source_loads_skipped"],
+                summary["episode_checksum_reuses"],
                 summary["facts_resolved"],
                 summary["facts_missing"],
                 summary["profiles_resolved"],

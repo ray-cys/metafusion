@@ -2344,11 +2344,18 @@ def test_race_triggered_rotation_state_restore_manual_and_attribution(
             raise RuntimeError("offline")
 
         patch.setattr(show_artwork_module, "acquire_candidate_image", unavailable)
-        unavailable_result = asyncio.run(
+        cached = asyncio.run(
             run_show_artwork_rotation(
-                session, state, config, show, race, None, logging.getLogger("unavailable")
+                session, state, config, show, race, "M0 0 L100 100", logging.getLogger("unchanged")
             )
         )
+        unavailable_result = asyncio.run(
+            run_show_artwork_rotation(
+                session, state, config, show, race, "M0 0 L20 20", logging.getLogger("unavailable")
+            )
+        )
+    assert cached.episode_source_skipped and cached.issue is None
+    assert cached.episode_actions == {1: "unchanged"}
     assert unavailable_result.action == "unchanged"
     assert "source unavailable" in unavailable_result.issue
 
@@ -2464,6 +2471,13 @@ def test_historical_episode_rounds_receive_persistent_distinct_sources(
     )
     assert repeat.constructor == "Ferrari"
     assert repeat.actions == {1: "unchanged"}
+    assert repeat.source_skipped
+    assert asyncio.run(
+        reconcile_episode_round_artwork(
+            session, state, config, show, second_race, "M0 0 L20 20", logging.getLogger("round-two-cached"),
+        )
+    ).source_skipped
+    assert state.episode_checksum_reuses == 1
 
     destination = (
         config["paths"]["assets"]
@@ -2482,7 +2496,17 @@ def test_historical_episode_rounds_receive_persistent_distinct_sources(
         )
     )
     assert manual.actions == {1: "preserve-manual"}
+    assert manual.source_skipped
     assert destination.read_bytes() == b"manual episode card"
+    destination.unlink()
+    recreated = asyncio.run(
+        reconcile_episode_round_artwork(
+            session, state, config, show, second_race, "M0 0 L30 30", logging.getLogger("round-two-missing"),
+        )
+    )
+    assert recreated.actions == {1: "create"}
+    assert not recreated.source_skipped
+    assert destination.is_file()
     state.close()
 
 
