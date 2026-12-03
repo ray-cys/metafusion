@@ -501,6 +501,15 @@ Use `--mapping-diagnose --rating-key KEY` to compare Plex episode slots with the
 
 For an anthology, configured season mappings take precedence. For a new installment exposed by Plex, MetaFusion checks season 1 of each remaining TMDb series. It needs a unique episode ID or two matching episode titles and air dates, with no conflicting episode evidence. An ambiguous or unavailable installment stays unresolved. Under TMDb ordering an alternate group may fill an unmatched slot with corroborating evidence. MetaFusion does not rename media or change Plex preferences.
 
+An older Plex episode beyond the available TMDb season listing is reported
+as a mapping review when its known air date is over 30 days old. Without a
+Plex date, dated TMDb evidence from an ended series or an earlier regular
+season can establish that the catalogue is historical. The finding includes
+the Plex episode ID, ordering, evidence dates, requested TMDb slot and last
+reported episode number when available. Trusted direct TMDb ordering can
+retry the affected season through the existing queue. MetaFusion preserves
+the Plex or Kometa values until it verifies the episode identity.
+
 On a trusted full movie scan MetaFusion can move an artwork ownership claim when Plex recreates an item under a new rating key. The server, library, TMDb identity, unique live destination, and file checksum must agree. The transfer changes SQLite ownership only. Edited files and competing editions remain protected. A verified removal of the competing claim can also close an old collision in `findings-latest.json`. The export counts unavailable provider fields separately under `provider_field_gaps`.
 
 If Kometa reports `audio_language zh Not Found` against a rating key, use `--kometa-application-audit` with that key. The audit correlates language warnings in the most recent 1 MiB of the mounted Kometa `logs/meta.log` with items actually found in Plex. A language warning on a present item does not require rematching the show.
@@ -518,13 +527,3 @@ The Coverage line and findings snapshot show eligible posters, the number sample
 On ordinary Kometa and Plex runs, the adaptive rotating sample queues a missing movie, series, or season poster in SQLite when its destination belongs to that exact Plex library, item, and artwork type. The next eligible run can select that output even when its upgrade interval is weeks away. A repair-only season check targets the affected season and leaves the normal season upgrade schedule intact. No extra setting or command is required.
 
 The queue survives container restarts. Up to eight queued destinations per library are considered per run. If a checked destination is still missing after an attempt, the repair queue waits 24 hours before trying it again. A nonempty regular file at the managed destination clears the finding on verification. A later deletion can start the same cycle again. Manually restored files, changed destinations, excluded outputs, and unreadable or unexpected file types are protected. An empty file is reported for inspection.
-
-
-An older Plex episode beyond the available TMDb season listing is reported
-as a mapping review when its known air date is over 30 days old. Without a
-Plex date, dated TMDb evidence from an ended series or an earlier regular
-season can establish that the catalogue is historical. The finding includes
-the Plex episode ID, ordering, evidence dates, requested TMDb slot and last
-reported episode number when available. Trusted direct TMDb ordering can
-retry the affected season through the existing queue. MetaFusion preserves
-the Plex or Kometa values until it verifies the episode identity.
