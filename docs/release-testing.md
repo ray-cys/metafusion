@@ -60,8 +60,7 @@ report-only mode.
 ## Nightly reliability automation
 
 `Dependency maintenance` runs daily at 16:17 UTC (00:17 Asia/Singapore), before
-nightly reliability, and also starts automatically after a failed nightly run.
-Nightly reliability continues testing both branches. Maintenance writes only to
+nightly reliability, and supports manual dispatch. Maintenance writes only to
 `develop`, where it audits and repairs known runtime advisories
 with stable fixes in the existing major version, regenerates the runtime and
 development hashes together, and refreshes the digest of the supported Python
@@ -69,11 +68,10 @@ development hashes together, and refreshes the digest of the supported Python
 It opens or refreshes one maintenance PR against `develop`, dispatches the complete
 Docker qualification on its exact commit, and merges only after qualification
 passes and normal branch protection permits it. Unchanged repairs reuse their
-existing commit rather than replacing the PR head every night. Run discovery
-requires both the exact commit and the dispatch time, so an older successful
-build cannot accidentally stand in for a new one. It then explicitly dispatches
-publication for that branch and waits for the published-image verification to
-pass. It never promotes features from `develop` to
+existing commit rather than replacing the PR head every night. It tracks the
+run ID returned by each dispatch and verifies the expected branch and commit.
+It explicitly dispatches branch publication after merging and waits for that
+run to verify the published image. It never promotes features from `develop` to
 `main`, changes the Python minor, or creates stable tags or moves `latest`.
 
 ### Promoting tested dependency changes to production
@@ -141,11 +139,10 @@ The `Nightly reliability` scheduler is defined on `main`, which is the
 default branch required by GitHub's scheduled-workflow service. Every day at
 18:17 UTC (02:17 Asia/Singapore), it dispatches and waits for
 `nightly-branch-reliability.yml` separately on `main` and `develop`. Its own jobs
-never check out or execute repository code. Each read-only worker checks out
-its own immutable event revision and uses its own branch's cache/security
-context, so `develop` code never executes in the default branch's context.
-The non-zero minute avoids the busiest top-of-hour
-scheduling window.
+load the dispatch helper from the scheduler's exact workflow revision. Each
+read-only worker checks out its own immutable event revision and uses its own
+branch's cache and security context. The non-zero minute avoids the busiest
+top-of-hour scheduling window.
 
 For both branches it runs Python 3.11/3.13 tests, coverage and targeted floors,
 static analysis, generated configuration checks, provider contracts, Kometa
@@ -154,8 +151,9 @@ Docker builds, CLI smoke tests, and fixable-critical vulnerability scans. It
 uses no live Plex or provider credentials and never publishes a container.
 Worker checkouts do not retain Git credentials, and nightly Python setup does
 not save a shared pip cache. Locked packages are still installed with hash
-verification. The scheduler links to each branch run and propagates its real
-result; a worker failure still triggers the existing maintenance follow-up.
+verification. The scheduler links to the exact run returned by each dispatch
+and checks its outcome. It retries temporary status-read failures and records
+when it cannot verify a result. Dependency maintenance follows its own schedule.
 `workflow_dispatch` remains available for an immediate manual run.
 
 GitHub sends scheduled-run notifications to the account associated with the
