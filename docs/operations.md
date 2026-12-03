@@ -979,7 +979,11 @@ Generated entries adopt this matching rule when their metadata is reprocessed.
 
 ### Interpreting TMDb cache efficiency
 
-The INFO hit rate is cache hits divided by hits plus ordinary misses. A cached 404 counts as a hit. Forced refreshes are counted separately. Once a changed title or season has returned a complete response for an exact query, another edition or library can reuse that result for the rest of the job. Reuse counts as a hit. Different locale or image-language queries are independent. An incomplete or failed refresh remains eligible for another attempt, and each new job starts with fresh tracking.
+The INFO hit rate covers ordinary hits and misses, including cached 404s.
+Forced refreshes and the refresh lookups they avoid have separate counters.
+After a successful refresh, another library or edition can reuse the same
+query. Locale and artwork-language variants have independent cache entries.
+An incomplete or failed refresh remains eligible for another attempt.
 
 Movie, show, and season detail requests include TMDb's image lists when the corresponding artwork is scheduled for evaluation. Metadata-only requests keep the same metadata fields and locale. They can reuse a fresh combined response from the same locale and artwork-language configuration. An artwork lookup always requires the image-bearing variant. For a TMDb change recheck, combined cache reuse also requires valid refresh evidence. Existing combined cache entries age out through normal cache retention.
 

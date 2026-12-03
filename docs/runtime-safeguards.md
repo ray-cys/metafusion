@@ -319,13 +319,12 @@ for this run separately. It reports deferred work and shows with unknown season
 inventories. Missing outcomes trigger attention only when confirmed planning
 counts exceed recorded outcomes.
 
-TMDb change-aware rechecks still read the inclusive change window. They can
-reuse a healthy cached response from a successful refresh within six hours on
-the same UTC feed end date. Newer timestamped evidence from TMDb's change
-details forces a refresh immediately. The six-hour limit still applies where
-the feed supplies IDs without per-change times. Expired or unavailable cache
-entries are fetched again. The performance log shows TMDb change-feed time
-separately from Plex inventory time.
+TMDb change-aware rechecks still read the inclusive change window. A
+successful refresh can be reused for six hours. Reuse across midnight UTC
+requires a complete, dated change record for the same TMDb title. Newer
+evidence, incomplete evidence across midnight, or an expired or unavailable
+cache entry calls for a fresh lookup. The performance log reports TMDb
+change-feed time separately from Plex inventory time.
 
 The performance log reports each Plex inventory pass separately. Discovery
 fetches lightweight records for library scope and cleanup decisions. Processing
@@ -342,7 +341,8 @@ records and fetches full objects in batches for the selected titles. It uses
 the complete inventory path for full scans, targeted diagnostics, broad
 selections, or incomplete planning data. If the selected fetch disagrees with
 discovery, MetaFusion checks a complete Plex inventory and plans again.
-Cleanup requires a complete validated processing inventory.
+Cleanup requires a complete validated processing inventory even when only
+selected titles need TMDb, metadata or artwork processing.
 
 A decline in show coverage during a Kometa update can reflect an added episode
 with incomplete source data. The log distinguishes this from the loss of
