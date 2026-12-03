@@ -31,14 +31,6 @@ jobs:
           ref: develop
           fetch-depth: 0
 
-      - name: Checkout maintenance workflow source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-          path: .automation-source
-
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -120,6 +112,18 @@ jobs:
             echo "sha=${repair_sha}"
           } >>"${GITHUB_OUTPUT}"
 
+      - name: Load trusted workflow helper
+        if: steps.repair.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOMATION_SHA: ${{ github.workflow_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/${GITHUB_REPOSITORY}/contents/.github/scripts/dispatched-run.sh?ref=${AUTOMATION_SHA}" \
+            >"${RUNNER_TEMP}/metafusion-dispatched-run.sh"
+
       - name: Qualify the exact maintenance commit
         if: steps.repair.outputs.changed == 'true'
         id: qualification
@@ -132,7 +136,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          run_id="$(bash .automation-source/.github/scripts/dispatched-run.sh docker-latest.yml "${REPAIR_BRANCH}" 2100 "${REPAIR_SHA}")"
+          run_id="$(bash "${RUNNER_TEMP}/metafusion-dispatched-run.sh" docker-latest.yml "${REPAIR_BRANCH}" 2100 "${REPAIR_SHA}")"
           python tools/maintenance_qualification.py \
             --repository "${GITHUB_REPOSITORY}" --pr "${PR_NUMBER}" \
             --branch "${BASE_BRANCH}" --sha "${REPAIR_SHA}" --run-id "${run_id}" \
@@ -174,7 +178,7 @@ jobs:
           # Token-created merges do not trigger push workflows. Publish explicitly.
           merged_sha="$(gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" \
             --json mergeCommit --jq '.mergeCommit.oid')"
-          bash .automation-source/.github/scripts/dispatched-run.sh docker-latest.yml "${BASE_BRANCH}" 2100 "${merged_sha}"
+          bash "${RUNNER_TEMP}/metafusion-dispatched-run.sh" docker-latest.yml "${BASE_BRANCH}" 2100 "${merged_sha}"
           echo "Qualified repair PR #${PR_NUMBER} merged into ${BASE_BRANCH}; branch-image publication verified." >>"${GITHUB_STEP_SUMMARY}"
 
       - name: Preserve maintenance audit evidence

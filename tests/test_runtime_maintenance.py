@@ -96,6 +96,7 @@ def test_daily_repair_requires_complete_qualification_before_protected_merge():
     assert text.index("dispatched-run.sh") < text.index("gh pr merge")
     assert "--match-head-commit" in text
     assert "workflow_run:" not in text
+    assert "github.workflow_sha" in text
     assert "--admin" not in text and "gh pr review" not in text
     assert '2100 "${REPAIR_SHA}"' in text and '2100 "${merged_sha}"' in text
     assert "--force-with-lease" in text

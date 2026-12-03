@@ -26,17 +26,16 @@ jobs:
       matrix:
         branch: [main, develop]
     steps:
-      # Use only the exact scheduler revision for this privileged job.
-      - name: Checkout scheduler source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          sparse-checkout: .github/scripts
+      # Only the helper from this workflow's exact revision runs here.
       - name: Dispatch and verify branch-scoped reliability
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_BRANCH: ${{ matrix.branch }}
+          AUTOMATION_SHA: ${{ github.workflow_sha }}
         shell: bash
         run: |
-          bash .github/scripts/dispatched-run.sh nightly-branch-reliability.yml "${TARGET_BRANCH}" 2400
+          set -euo pipefail
+          helper="${RUNNER_TEMP}/metafusion-dispatched-run.sh"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/${GITHUB_REPOSITORY}/contents/.github/scripts/dispatched-run.sh?ref=${AUTOMATION_SHA}" >"$helper"
+          bash "$helper" nightly-branch-reliability.yml "${TARGET_BRANCH}" 2400
