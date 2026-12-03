@@ -410,8 +410,8 @@ def test_nightly_reliability_qualifies_main_and_develop_without_publishing():
 
     assert 'cron: "17 18 * * *"' in scheduler
     assert "branch: [main, develop]" in scheduler
-    assert "gh workflow run nightly-branch-reliability.yml" in scheduler
-    assert '--ref "${TARGET_BRANCH}"' in scheduler and "--exit-status" in scheduler
+    assert 'nightly-branch-reliability.yml "${TARGET_BRANCH}" 2400' in scheduler
+    assert "github.workflow_sha" in scheduler and "gh run list" not in scheduler
     assert "actions/checkout" not in scheduler
     assert 'python-version: ["3.11", "3.13"]' in workflow
     assert "matrix.branch" not in workflow and "ref:" not in workflow
