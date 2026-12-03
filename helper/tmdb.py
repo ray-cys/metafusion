@@ -33,6 +33,8 @@ def _change_refresh_requested(config, endpoint_or_url):
     parts = str(endpoint_or_url).strip("/").split("/")
     if len(parts) < 2 or parts[0] not in {"movie", "tv"}:
         return False
+    if parts[0] == "tv" and len(parts) > 2 and parts[1] in config.get("_tmdb_top_level_change_ids", ()):
+        return False
     configured = config.get("_tmdb_refresh_ids", {})
     return parts[1] in configured.get(parts[0], ())
 
@@ -63,6 +65,9 @@ def begin_tmdb_cache(config):
 def flush_tmdb_cache():
     result = tmdb_response_cache.flush()
     stats = tmdb_response_cache.stats()
+    if tracker := tracker_for(None):
+        tracker.increment("tmdb_cache_expired_rows", stats.get("expired", 0))
+        tracker.increment("tmdb_cache_evicted_rows", stats.get("evictions", 0))
     log_tmdb_event("tmdb_cache_stats", **stats)
     log_tmdb_event("tmdb_cache_removals", expired=stats.get("expired", 0), evictions=stats.get("evictions", 0))
     if stats.get("health") == "degraded":
@@ -157,6 +162,7 @@ def _cached_query(cache_hash, endpoint, refresh, refreshed, window):
             isinstance(stamp, (int, float))
             and 0 <= time.time() - stamp < CHANGE_REFRESH_REUSE_SECONDS
             and newer <= stamp
+            and (stamp >= window.get("day_start", 0) or scope in window.get("verified", ()))
         )
     if refresh and not (reuse or recent):
         return _CACHE_MISS, False, False
@@ -341,23 +347,26 @@ async def tmdb_api_request(
         refreshed.discard(cache_hash)  # An expired or evicted refresh needs fresh validation.
     cache_enabled = config.get("tmdb_cache", {}).get("enabled", True)
     forced_reason = (refresh_reason or "explicit") if refresh_cache and cache and cache_enabled else None
-    if performance:
-        if cache and cache_enabled:
+    if cache and cache_enabled:
+        purpose = "forced_refresh" if refresh_cache else "ordinary_miss"
+        if performance:
             performance.increment("tmdb_forced_refreshes" if refresh_cache else "tmdb_cache_misses")
             if forced_reason:
                 performance.increment("tmdb_refresh_reason_" + forced_reason)
+    else:
+        if cache:
+            purpose = "disabled"
+        elif raw:
+            purpose = "artwork"
+        elif section_repair:
+            purpose = "section_repair"
+        elif endpoint_or_url.endswith("/changes"):
+            purpose = "change_feed" if endpoint_or_url in {"movie/changes", "tv/changes"} else "change_details"
         else:
-            if cache:
-                purpose = "disabled"
-            elif raw:
-                purpose = "artwork"
-            elif section_repair:
-                purpose = "section_repair"
-            elif endpoint_or_url.endswith("/changes"):
-                purpose = "changes"
-            else:
-                purpose = "other"
-            performance.increment("tmdb_uncached_" + purpose)
+            purpose = "other"
+        if performance:
+            lookup_kind = "changes" if purpose.startswith("change_") else purpose
+            performance.increment("tmdb_uncached_" + lookup_kind)
 
     detail_kind = next(
         (kind for route, kind in _DETAIL_ROUTES if route.fullmatch(endpoint_or_url)), None
@@ -371,6 +380,8 @@ async def tmdb_api_request(
                 performance.increment("tmdb_requests")
             async with get_tmdb_limiter():
                 async with runtime_slot(config, "tmdb") as concurrency:
+                    if performance:
+                        performance.increment("tmdb_http_" + purpose)
                     with performance.tmdb_detail_attempt(detail_kind, config.get("_episode_gap_only", False), forced_reason) if performance and (detail_kind or forced_reason) else nullcontext():
                         async with session.get(url, params=query, **kwargs) as response:
                             if response.status == 200:

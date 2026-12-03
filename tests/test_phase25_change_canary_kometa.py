@@ -913,7 +913,7 @@ def test_successful_job_commits_canary_and_change_checkpoint_last(monkeypatch, t
     assert [record[0] for record in committed] == ["canary", "tmdb"]
 
 
-def test_change_checkpoint_only_carries_recent_same_day_refresh_evidence(tmp_path, monkeypatch):
+def test_change_checkpoint_only_carries_recent_refresh_evidence(tmp_path, monkeypatch):
     clock = datetime(2026, 12, 2, 2, tzinfo=UTC)
     now = clock.timestamp()
     monkeypatch.setattr(tmdb_changes.time, "time", lambda: now)
@@ -937,3 +937,17 @@ def test_change_checkpoint_only_carries_recent_same_day_refresh_evidence(tmp_pat
         "refresh_queries": [],
     }, path=db)
     assert plan(clock)["refresh_window"]["previous"] == {}
+
+
+def test_requested_full_run_takes_precedence_over_an_available_feed(tmp_path):
+    now = datetime(2026, 12, 3, 2, tzinfo=UTC)
+    db = tmp_path / "db"
+    assert tmdb_changes.commit_tmdb_change_checkpoint(
+        {"status": "baseline_full_scan", "checkpoint_candidate": now.isoformat()}, {}, path=db,
+    )
+    selective = tmdb_changes.prepare_tmdb_change_plan({}, {"Movies": True}, now=now, path=db)
+    assert selective["status"] == "ready"
+    requested = tmdb_changes.prepare_tmdb_change_plan(
+        {}, {"Movies": True}, now=now, path=db, force_provider_baseline=True,
+    )
+    assert requested["status"] == "baseline_full_scan"

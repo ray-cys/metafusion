@@ -481,3 +481,21 @@ def test_canonical_path_change_without_fresh_response_discards_old_observation()
     cache_module._record_canonical_observation(entry, "poster", "/new.jpg", True, "now", None)
     assert entry["poster_canonical_pending_path"] == "/new.jpg"
     assert "poster_canonical_pending_observation" not in entry
+
+
+def test_provider_pending_backoff_is_reset_for_new_episode_slots(tmp_path):
+    configure_cache(tmp_path)
+
+    async def mark(signature, count=1, identity=1):
+        await cache_module.meta_cache_async(
+            "tv:1", identity, "Example", 2020, "tv", update_timestamp=False,
+            metadata_pending_count=count, metadata_pending_signature=signature,
+        )
+        return cache_module.load_cache()["tv:1"]
+
+    assert asyncio.run(mark("s1e1"))["metadata_pending_backoff"] == 1
+    assert asyncio.run(mark("s1e1"))["metadata_pending_backoff"] == 2
+    assert asyncio.run(mark("s1e2"))["metadata_pending_backoff"] == 1
+    assert asyncio.run(mark("s1e2", identity=2))["metadata_pending_backoff"] == 1
+    entry = asyncio.run(mark(None, 0, 2))
+    assert "metadata_pending_backoff" not in entry and "metadata_pending_signature" not in entry

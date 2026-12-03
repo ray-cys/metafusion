@@ -926,3 +926,28 @@ def test_metadata_schedule_summary_reconciles_all_selection_states():
         "forced": 0,
         "not_due": 0,
     }
+
+
+def test_selective_metadata_verification_and_pending_backoff():
+    from helper.incremental import due_selection_causes
+
+    now = datetime(2026, 12, 3, tzinfo=timezone.utc)
+    config = {"_tmdb_selective_planning": True, "incremental": {"metadata_pending_recheck_hours": 24}}
+    flags = {"metadata_basic": True}
+    cached = {
+        "metadata_provider_checked_at": (now - timedelta(days=30)).isoformat(),
+        "metadata_pending_at": (now - timedelta(hours=25)).isoformat(),
+        "metadata_pending_count": 1, "metadata_pending_backoff": 2,
+    }
+
+    def causes():
+        return due_selection_causes(cached, "tv", config, flags, now)
+
+    assert causes() == {"tmdb_periodic_verification"}
+    cached["metadata_provider_checked_at"] = now.isoformat()
+    assert not causes()
+    cached["metadata_pending_backoff"] = "legacy"
+    assert causes() == {"metadata_pending_recheck"}
+    cached["metadata_pending_backoff"] = 8
+    cached["metadata_pending_at"] = (now - timedelta(days=7)).isoformat()
+    assert causes() == {"metadata_pending_recheck"}

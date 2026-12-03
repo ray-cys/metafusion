@@ -227,3 +227,50 @@ def test_large_drop_includes_titles_first_seen_between_full_scans(tmp_path):
     held = inspect_inventory(scope, original, writable=True, path=path)
     assert held["status"] == "held" and len(held["missing"]) == 29
     assert inspect_inventory(scope, grown, writable=True, path=path)["status"] == "trusted"
+
+
+def test_full_inventory_keeps_cleanup_and_selects_provider_work(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("helper.state_db.STATE_DATABASE", tmp_path / "db")
+    section = _Section(items=[_item()])
+    _patch_runtime(
+        monkeypatch, [section], ["Movies"], [{"title": "Movies", "type": "movie"}],
+        inventory={"Movies": [_record()]},
+    )
+    monkeypatch.setattr(
+        metafusion, "library_full_scan_decisions",
+        lambda config, *, scopes, **kwargs: {(s["server_id"], s["library_uuid"]): True for s in scopes},
+    )
+    monkeypatch.setattr(
+        metafusion, "prepare_tmdb_change_plan", lambda *a, **kw: {
+            "status": "ready", "refresh_window": {"verified": {"tv/5"}},
+        },
+    )
+    monkeypatch.setattr(metafusion, "collect_tmdb_change_rechecks", AsyncMock(return_value={}))
+    calls = []
+
+    async def process(**kw):
+        assert kw["full_scan"] and len(kw["all_items"]) == 1
+        assert kw["config"]["_tmdb_top_level_change_ids"] == {"5"}
+        calls.append(kw["config"]["_tmdb_selective_planning"])
+
+    async def cleanup(**kw):
+        assert kw["safe_library_types"] == {"movie"}
+        return metafusion.CleanupResult()
+
+    monkeypatch.setattr(metafusion, "process_library", process)
+    monkeypatch.setattr(metafusion, "cleanup_title_orphans", cleanup)
+    cfg = _config(tmp_path)
+    cfg["settings"]["mode"] = "kometa"
+    metadata = tmp_path / "metadata"
+    metadata.mkdir(exist_ok=True)
+    output = metadata / "movie_metadata.yml"
+    output.write_text("metadata: {}\n")
+    asyncio.run(metafusion.metafusion_main(cfg, logging.getLogger("selective-inventory")))
+    assert cfg["_successful_full_scan_libraries"] == ["Movies"]
+    assert not cfg.get("_successful_full_scan_work")
+    output.unlink()
+    asyncio.run(metafusion.metafusion_main(cfg, logging.getLogger("selective-inventory")))
+    assert calls == [True, False]
+    assert cfg["_successful_full_scan_work"]["Movies"]

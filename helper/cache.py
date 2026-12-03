@@ -218,6 +218,7 @@ async def meta_cache_async(
     season_source_verified=False,
     plex_metadata_checked=False,
     metadata_pending_count=None,
+    metadata_pending_signature=None,
     **kwargs,
 ):
     async with get_cache_lock():
@@ -243,6 +244,9 @@ async def meta_cache_async(
                     "canonical_pending_observation",
                 ):
                     entry.pop(f"{asset_type}_{suffix}", None)
+            entry.pop("metadata_provider_checked_at", None)
+            entry.pop("metadata_pending_signature", None)
+            entry.pop("metadata_pending_backoff", None)
             entry.pop("metadata_coverage_percent", None)
             entry.pop("metadata_incomplete_percent", None)
             season_entries = entry.get("seasons") or {}
@@ -355,6 +359,14 @@ async def meta_cache_async(
             pending_count = max(0, int(metadata_pending_count))
             entry["metadata_pending_count"] = pending_count
             entry["metadata_pending_at"] = now_iso if pending_count else ""
+            if pending_count and metadata_pending_signature:
+                previous = entry.get("metadata_pending_backoff", 1)
+                same = entry.get("metadata_pending_signature") == metadata_pending_signature
+                entry["metadata_pending_backoff"] = min(8, 2 * previous) if same and previous in (1, 2, 4, 8) else 1
+                entry["metadata_pending_signature"] = metadata_pending_signature
+            else:
+                entry.pop("metadata_pending_signature", None)
+                entry.pop("metadata_pending_backoff", None)
         season_number = kwargs.pop("season_number", None)
         if season_number is not None:
             seasons = entry.setdefault("seasons", {})

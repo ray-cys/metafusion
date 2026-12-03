@@ -301,14 +301,20 @@ scan for each Plex server/library, not the current Docker runtime. The default
 `168` is seven days. Restarting the container does not force or postpone this
 deadline.
 
-Cleanup is considered only on a complete reconciliation. Incremental and
-targeted runs explicitly report that cleanup was skipped; they do not print a
-misleading `0 Titles Removed` result.
+Cleanup requires a complete, validated Plex inventory. With a healthy TMDb
+change feed, a scheduled full Plex inventory can select provider work
+independently. Stable titles use their saved state until a change, retry,
+artwork interval, or 30-day metadata verification is due. A missing Kometa
+output document during reconciliation, an explicit full scan, or a required
+TMDb baseline still selects every title. Incremental and targeted inventory
+runs report that cleanup was skipped.
 
 Future episodes whose Plex records arrive before TMDb publishes episode data
 are marked pending in SQLite. They are selected for metadata-only evaluation
 after `METADATA_PENDING_RECHECK_HOURS` even if Plex's update timestamp is
-unchanged; the marker clears automatically once every pending episode resolves.
+unchanged. Repeated checks with the same pending slots back off to at most
+seven days, or to the configured interval if it is longer. A change to the
+pending slots resets the backoff. The marker clears when every slot resolves.
 
 ### One-time upgrade canary
 
@@ -991,7 +997,9 @@ MetaFusion validates primary episode titles, summaries and air dates before
 matching or merging them. Missing or invalid values preserve existing metadata.
 For a verified episode with a gap, MetaFusion can check the individual episode.
 It fills only missing values after the episode ID and source slot agree, with
-up to two lookups per show and 24 per job.
+up to two lookups per show and 24 per job. A verified episode missing only its
+overview can wait for its announced premiere. A newer, dated provider event
+can wake that retry earlier.
 
 If TMDb repeats an identical episode record for the same numbered slot,
 MetaFusion processes it once. Conflicting rows and reused episode IDs leave
@@ -1041,7 +1049,27 @@ attempts for queue-only work. **TMDb forced refresh triggers** separates
 provider changes, artwork confirmation, season premieres, episode retries,
 episode conflicts, and other explicit refreshes. The cost lines also show HTTP
 attempts, cumulative network time and measured decoded response bytes by trigger.
-Cached and coalesced reads do not add network attempts.
+The separate HTTP attempts line breaks out ordinary misses, forced refreshes,
+feed pages, detail probes, image downloads and other uncached work. The cache
+maintenance line reports expired and evicted rows separately from cache hits
+and misses. Expiry and eviction totals count removed rows, which may include
+rows the job never requested. Cached and coalesced reads do not add network
+attempts. Movie metadata gap totals distinguish absent provider fields from
+existing YAML values the merge retained.
+
+Recent change-aware TMDb responses can be reused across midnight UTC within
+the existing six-hour window when a complete, dated record proves the
+resource has no newer relevant change. A missing detail probe, a partial
+change response, or a newer event calls for a fresh request. Detail sampling
+prioritizes shows with more seasons or queued gaps within the same request
+budget. A verified top-level TV change leaves unrelated season and episode
+responses eligible for ordinary cache use.
+
+Managed artwork comparisons remember a confirmed byte mismatch while the
+destination file, selected source and ownership policy remain the same.
+Negative adoption comparisons expire after 24 hours so a provider can replace
+an image at the same URL. A changed or removed destination is evaluated
+again. A saved negative comparison can only preserve artwork.
 
 A confirmed HTTP 404 or 410 puts that artwork URL on a one-hour cooldown.
 An empty destination can try the next eligible candidate, and an existing

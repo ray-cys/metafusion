@@ -285,3 +285,50 @@ def test_artwork_response_observation_survives_cache_and_refresh_records_reason(
         assert "Artwork confirmation: 1" in caplog.text
 
     asyncio.run(run())
+
+
+def test_refresh_after_utc_rollover_requires_complete_resource_evidence(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from helper import tmdb_changes
+
+    cache = Cache()
+    monkeypatch.setattr(tmdb, "tmdb_response_cache", cache)
+    before = datetime(2026, 12, 2, 23, tzinfo=timezone.utc)
+    now = before.timestamp()
+    monkeypatch.setattr(tmdb.time, "time", lambda: now)
+    config = _tmdb_config()
+    config["_tmdb_refresh_ids"] = {"movie": {"9"}}
+    path = tmp_path / "state"
+    payload = {"id": 9}
+    assert tmdb_changes.commit_tmdb_change_checkpoint(
+        {"status": "baseline_full_scan", "checkpoint_candidate": before.isoformat()}, {}, path=path
+    )
+
+    async def lookup(window, *responses):
+        cfg = {**config, "_tmdb_refresh_window": window, "_tmdb_refreshed_queries": set()}
+        return await tmdb.tmdb_api_request(cfg, "movie/9", session=Session(*responses), retries=1)
+
+    first = tmdb_changes.prepare_tmdb_change_plan(config, {"Movies": True}, now=before, path=path)
+    assert first["status"] == "ready"
+    assert asyncio.run(lookup(first["refresh_window"], TMDbResponse(payload=payload))) == payload
+    assert tmdb_changes.commit_tmdb_change_checkpoint(first, {}, path=path)
+
+    later = before + timedelta(hours=4)
+    now = later.timestamp()
+    second = tmdb_changes.prepare_tmdb_change_plan(config, {"Movies": True}, now=later, path=path)
+    window = second["refresh_window"]
+    assert list(window["previous"].values()) == [before.timestamp()]
+    window["evidence"]["movie/9"] = before.timestamp() - 60
+    assert asyncio.run(lookup(window, TMDbResponse(payload=payload))) == payload
+    window["verified"].add("movie/9")
+    assert asyncio.run(lookup(window)) == payload
+    window["evidence"]["movie/9"] = before.timestamp() + 60
+    assert asyncio.run(lookup(window, TMDbResponse(payload={"id": 9, "title": "New"})))["title"] == "New"
+
+    counters = config["_performance_tracker"].snapshot()["counters"]
+    assert counters["tmdb_http_forced_refresh"] == 3
+    assert counters["tmdb_refresh_reused_across_runs"] == 1
+    assert tmdb_changes.prepare_tmdb_change_plan(
+        config, {"Movies": True}, now=later, path=path, force_provider_baseline=True
+    )["status"] == "baseline_full_scan"

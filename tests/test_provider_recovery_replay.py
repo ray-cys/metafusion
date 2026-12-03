@@ -258,3 +258,23 @@ def test_checkpoint_and_acknowledgement_ignore_superseded_claims(tmp_path, monke
     assert not list(processing._confirmed_yaml_recoveries(
         {"metadata": {}}, [("Show", {(1, 1): (first, {"summary": "Unwritten"})})],
     ))
+
+
+def test_missing_overview_waits_for_air_date_unless_provider_has_a_new_event():
+    from datetime import datetime, timezone
+
+    from helper.provider_retry import EpisodeRecoveryQueue, episode_overview_retry_after
+
+    now = datetime(2026, 12, 3, tzinfo=timezone.utc).timestamp()
+    episode = {"air_date": "2026-12-04"}
+    assert episode_overview_retry_after(episode, ("name", "overview")) is None
+    assert episode_overview_retry_after({}, ("overview",)) is None
+    retry_at = episode_overview_retry_after(episode, ("overview",))
+    assert retry_at == now + 86400
+    queue = EpisodeRecoveryQueue({}, now)
+    item = ("server", "library", "show")
+    key = queue.observe(item, (1, 2), "gap", ("overview",), source=("10", "20", "30"), not_before=retry_at)
+    queue.reserve([item])
+    assert not queue.claim(key, 24, 2)
+    assert queue.wake({("10", "20", "30"): now - 10}) == 1
+    assert queue.claim(key, 24, 2)

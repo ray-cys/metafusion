@@ -813,6 +813,8 @@ def test_builders_apply_per_type_upgrade_intervals_and_record_checks(
 def test_movie_builder_unchanged_metadata_preserves_cache_identity(
     monkeypatch, tmp_path
 ):
+    from helper.performance import PerformanceTracker
+
     calls = []
 
     async def cache_write(*args, **kwargs):
@@ -839,6 +841,16 @@ def test_movie_builder_unchanged_metadata_preserves_cache_identity(
     assert result["metadata_action"] == "skipped"
     assert result["metadata_changes"] == []
     assert calls[-1]["update_timestamp"] is False
+
+    config["_performance_tracker"] = tracker = PerformanceTracker()
+    tmdb_response_cache["movie/100"] = {**movie_details(), "overview": ""}
+    output = {"metadata": {}}
+    asyncio.run(
+        builder.build_movie(config, output, feature_flags=flags, existing_yaml_data=first, meta=movie_meta())
+    )
+    counters = tracker.snapshot()["counters"]
+    assert counters["tmdb_movie_provider_missing_fields"] >= 1
+    assert counters["tmdb_movie_existing_fields_preserved"] >= 1
 
 
 def test_tv_partial_tmdb_failure_preserves_existing_season_and_manual_fields(
@@ -2034,7 +2046,7 @@ def test_episode_gap_retry_uses_fresh_source_after_backoff_and_releases_match(mo
     flags = feature_flags(poster=False, background=False, season=False, dry_run=True)
 
     async def build_at(saved, now):
-        retry = config["_provider_retry_state"] = ProviderRetryState(saved, now=now)
+        retry = config["_provider_retry_state"] = ProviderRetryState(saved, now=1_614_556_800 + now)
         retry.episodes.reserve([("server", "library", "s1")])
         config["_tmdb_episode_detail_budget"] = [24]
         document = {"metadata": {}}
@@ -2195,7 +2207,7 @@ def test_queue_only_retry_fetches_just_its_source(monkeypatch, tmp_path, kind, m
         for stamp, step in [(1000, "initial"), (23000, "wrong"), (70000, "fixed")]:
             if step != "initial":
                 checked.append(step)
-            retry = config["_provider_retry_state"] = ProviderRetryState(state, now=stamp)
+            retry = config["_provider_retry_state"] = ProviderRetryState(state, now=1_614_556_800 + stamp)
             retry.episodes.reserve([(*item, "s1")])
             config["_tmdb_episode_detail_budget"] = [24]
             config["_episode_gap_only"] = step != "initial"
@@ -2479,3 +2491,65 @@ def test_policy_held_plex_episode_replays_verified_output_without_individual_tmd
     assert paths == ([] if scoped else ["tv/200", "tv/200/season/1"])
     assert result["_episode_recoveries"][(1, 1)][1]["summary"] == "Verified summary"
     assert result["plex_candidate"]["seasons"][1]["episodes"][1]["fields"]["summary"] == "Verified summary"
+
+
+def test_manual_artwork_memos_avoid_repeat_download_and_checksum(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock, Mock
+
+    from helper.performance import PerformanceTracker
+
+    config = build_config(tmp_path)
+    config["assets"]["update_policy"] = "managed"
+    config["_performance_tracker"] = tracker = PerformanceTracker()
+    destination = tmp_path / "poster.jpg"
+    destination.write_bytes(b"manual artwork")
+    cache = {"entry": {}}
+    monkeypatch.setattr(builder, "load_cache", lambda: cache)
+
+    async def cache_write(key, *args, **kw):
+        cache[key].update({k: v for k, v in kw.items() if k.endswith(("_mismatch", "_destination"))})
+    monkeypatch.setattr(builder, "meta_cache_async", cache_write)
+
+    async def download(cfg, source, target, **kw):
+        target.write_bytes(b"candidate artwork")
+        return True, 200, None
+
+    remote = AsyncMock(side_effect=download)
+    monkeypatch.setattr(builder, "download_poster", remote)
+    owner_check = Mock(wraps=builder.asset_write_allowed)
+    monkeypatch.setattr(builder, "asset_write_allowed", owner_check)
+
+    async def adopt(source):
+        return await builder.adopt_exact_tmdb_asset(
+            config, movie_meta(), "entry", destination, {"file_path": source}, None,
+            protection_status="no_ownership_record", media_type="movie", log_media_type="Movie",
+            full_title="Example Movie (2020)", tmdb_id="100", title="Example Movie", year=2020, asset_type="poster",
+        )
+
+    async def permission():
+        config.pop("_asset_destination_registry", None)
+        return await builder.protected_asset_destination_async(
+            config, "entry", destination, "poster", media_type="movie", source_path="/new.jpg",
+            full_title="Example Movie (2020)", tmdb_id="100",
+        )
+
+    async def check():
+        assert await adopt("/poster.jpg") is False
+        assert await adopt("/poster.jpg") is False
+        assert remote.await_count == 1
+        assert await adopt("/new.jpg") is False
+        assert remote.await_count == 2
+
+        cache["entry"]["poster_checksum"] = "old-checksum"
+        assert await permission() == (False, "modified")
+        assert await permission() == (False, "modified")
+        assert owner_check.call_count == 1
+        destination.write_bytes(b"updated manual artwork")
+        assert await permission() == (False, "modified")
+        assert owner_check.call_count == 2
+        destination.unlink()
+        assert await permission() == (True, "missing")
+
+    asyncio.run(check())
+    assert tracker.snapshot()["counters"]["artwork_adoption_comparisons_avoided"] == 1
+    assert tracker.snapshot()["counters"]["artwork_ownership_comparisons_avoided"] == 1

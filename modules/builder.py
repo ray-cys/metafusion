@@ -54,7 +54,7 @@ from helper.provider_mappings import (
     resolve_split_series_mapping,
     reviewed_episode_bindings,
 )
-from helper.provider_retry import held_episode_output
+from helper.provider_retry import episode_overview_retry_after, held_episode_output
 from helper.report_identity import item_report_record
 from helper.runtime import DiskPressureError
 from helper.state_db import resolve_identity_reviews, save_identity_binding
@@ -1226,6 +1226,7 @@ def protected_asset_destination(
     shared_managed=False,
     automatic_relaxed=False,
     permission=None,
+    known_protection=False,
 ):
     if automatic_relaxed and asset_path.exists():
         log_builder_event(
@@ -1289,7 +1290,7 @@ def protected_asset_destination(
         == "managed"
         and reason in {"no_ownership_record", "missing_checksum"}
     )
-    if not allowed and not adoptable_unmanaged:
+    if not allowed and not adoptable_unmanaged and not known_protection:
         log_builder_event(
             "builder_preserving_existing_asset",
             media_type=media_type,
@@ -1326,23 +1327,37 @@ async def protected_asset_destination_async(
 ):
     """Run destination checksum I/O off the event loop without sharing SQLite."""
     cached_entry = load_cache().get(cache_key, {})
-    permission = await asyncio.to_thread(
-        asset_write_allowed,
-        config,
-        cache_key,
-        asset_path,
-        asset_type,
-        season_number=kwargs.get("season_number"),
-        cached_entry=cached_entry,
+    season = kwargs.get("season_number")
+    entry = cached_entry if season is None else cached_entry.get("seasons", {}).get(str(season), {})
+    policy = str(config.get("assets", {}).get("update_policy", "managed")).strip().lower()
+    def proof():
+        return _quality_rejection_signature(
+            config, {"file_path": kwargs.get("source_path")}, asset_path, asset_type,
+            entry, 0, kwargs.get("tmdb_id"),
+        )
+    signature = proof() if (
+        policy == "managed" and entry.get(f"{asset_type}_checksum") and not asset_path.is_symlink()
+    ) else None
+    memo_key = f"{asset_type}_modified_destination"
+    known = bool(signature and signature == entry.get(memo_key))
+    if known:
+        if tracker := tracker_for(config):
+            tracker.increment("artwork_ownership_comparisons_avoided")
+        permission = (False, "modified")
+    else:
+        permission = await asyncio.to_thread(
+            asset_write_allowed, config, cache_key, asset_path, asset_type,
+            season_number=season, cached_entry=cached_entry,
+        )
+    result = protected_asset_destination(
+        config, cache_key, asset_path, asset_type, permission=permission, known_protection=known, **kwargs,
     )
-    return protected_asset_destination(
-        config,
-        cache_key,
-        asset_path,
-        asset_type,
-        permission=permission,
-        **kwargs,
-    )
+    if signature and not known and result == (False, "modified") and signature == proof():
+        await meta_cache_async(
+            cache_key, None, None, None, None, update_timestamp=False, season_number=season,
+            **{memo_key: signature},
+        )
+    return result
 
 
 def _mark_asset_verified(
@@ -1609,6 +1624,25 @@ async def adopt_exact_tmdb_asset(
             )
         return False
 
+    cached = load_cache().get(cache_key, {})
+    entry = cached if season_number is None else cached.get("seasons", {}).get(str(season_number), {})
+    memo_key = f"{asset_type}_adoption_mismatch"
+    signature = _quality_rejection_signature(config, candidate, asset_path, asset_type, entry, 0, tmdb_id)
+    memo = entry.get(memo_key) or {}
+    now = datetime.now(timezone.utc).timestamp()
+    if (
+        signature and signature == memo.get("signature") and memo.get("policy") == protection_status
+        and isinstance(memo.get("checked"), (int, float)) and 0 <= now - memo["checked"] < _QUALITY_REJECTION_TTL
+    ):
+        tracker = tracker_for(config)
+        if tracker:
+            tracker.increment("artwork_adoption_comparisons_avoided")
+        if asset_type in {"poster", "background"}:
+            await _record_asset_observation(
+                cache_key, tmdb_id, title, year, media_type, asset_type, candidate,
+            )
+        return False
+
     temp_path = _asset_temp_path_or_defer(config, meta)
     if temp_path is None:
         return None
@@ -1673,6 +1707,14 @@ async def adopt_exact_tmdb_asset(
             return False
 
         if existing_checksum != candidate_checksum:
+            if signature and signature == _quality_rejection_signature(
+                config, candidate, asset_path, asset_type, entry, 0, tmdb_id
+            ):
+                await meta_cache_async(
+                    cache_key, tmdb_id, title, year, media_type, update_timestamp=False,
+                    season_number=season_number,
+                    **{memo_key: {"signature": signature, "policy": protection_status, "checked": now}},
+                )
             log_builder_event(
                 "builder_preserving_existing_asset",
                 media_type=log_media_type,
@@ -2260,6 +2302,11 @@ async def _build_movie(
         existing_metadata = (existing_yaml_data or {}).get("metadata", {}).get(
             full_title, {}
         )
+        if tracker := tracker_for(config):
+            missing_fields = [field for field in filtered_fields if not new_metadata.get(field)]
+            preserved = sum(bool(existing_metadata.get(field)) for field in missing_fields)
+            tracker.increment("tmdb_movie_provider_missing_fields", len(missing_fields))
+            tracker.increment("tmdb_movie_existing_fields_preserved", preserved)
         generated_entry = {
             "match": match_for_meta(meta, mapping_id),
             **new_metadata,
@@ -3539,6 +3586,7 @@ async def _build_tv(
         run_metadata = False
         metadata_action = "deferred"
     metadata_pending_count = 0
+    metadata_pending_signature = None
     changes = []
     episode_receipts: dict[tuple[int, int], tuple] = {}
     if run_metadata:
@@ -3676,16 +3724,18 @@ async def _build_tv(
                         names = {"title": "name", "summary": "overview", "originally_available": "air_date"}
                         return {**episode, **{names[field]: value for field, value in proof.items() if not episode.get(names[field])}}
             if queue is not None and queue_item is not None and gaps:
+                premiere = episode_overview_retry_after(episode, gaps)
                 signature = value_fingerprint((
                     source_id, season_number, episode_number, episode.get("id"), gaps,
-                    meta.get("episode_evidence", {}).get(slot),
+                    local_evidence or meta.get("episode_evidence", {}).get(slot),
                     config.get("tmdb", {}).get("language"),
+                    *((premiere,) if premiere and premiere > queue.now else ()),
                 ))
                 queue_key = queue.observe(
                     queue_item, slot, signature, gaps,
                     source=(str(source_id), str(season_id) if season_id else None, str(episode.get("id"))),
                     target=(season_number, episode_number), language=config.get("tmdb", {}).get("language"),
-                    evidence=local_evidence,
+                    evidence=local_evidence, not_before=premiere,
                     direct=(decision == "id" and not series_mapping and not episode_overrides
                             and str(source_id) == str(tmdb_id) and slot == (season_number, episode_number)),
                 )
@@ -3976,6 +4026,8 @@ async def _build_tv(
                 reason = "mapped" if mapped else "awaiting_provider_episode" if (season, episode) in pending_pairs else "episode_order_unresolved"
                 config.setdefault("_native_observations", []).append((subject, "episode_mapping", reason, mapped, {}))
         metadata_pending_count = len(pending_pairs)
+        if pending_pairs:
+            metadata_pending_signature = value_fingerprint((tmdb_id, sorted(pending_pairs)))
         if failed_seasons:
             metadata_fetch_failed = True
 
@@ -4984,6 +5036,7 @@ async def _build_tv(
         "seasons": seasons_data,
         "season_poster_actions": season_poster_actions,
         "metadata_pending_count": metadata_pending_count,
+        "metadata_pending_signature": metadata_pending_signature,
         "_episode_recoveries": recoveries,
         "_episode_recovery_title": full_title,
         "plex_candidate": (

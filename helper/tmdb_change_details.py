@@ -102,6 +102,11 @@ def episode_gap_changes(endpoint, response):
 
 async def classify_change_work(config, plan, inventories, selected, session):
     candidates = {}
+    costs = {}
+    retry_state = config.get("_provider_retry_state")
+    gap_ids = {
+        str(row["source"][0]) for row in retry_state.episodes.rows.values() if row.get("source")
+    } if retry_state is not None else set()
     for library, keys in selected.items():
         for row in inventories[library]:
             rating = str(row.get("rating_key"))
@@ -109,10 +114,18 @@ async def classify_change_work(config, plan, inventories, selected, session):
                 kind = "movie" if row["media_type"] == "movie" else "tv"
                 endpoint = f"{kind}/{row['tmdb_id']}"
                 candidates.setdefault(endpoint, []).append((library, rating))
+                counts = row.get("planning") or {}
+                seasons = counts.get("seasonCount") or counts.get("childCount")
+                cost = int(seasons) if isinstance(seasons, int) and seasons > 0 else 0
+                if kind == "tv" and str(row["tmdb_id"]) in gap_ids:
+                    cost += DETAIL_BUDGET
+                costs[endpoint] = max(costs.get(endpoint, 0), cost)
 
     # TV commonly has multiple season requests to avoid. Leave some capacity
     # for movies when both libraries have eligible changes.
-    ranked = sorted(candidates, key=lambda key: hashlib.sha256((plan["end_date"] + key).encode()).digest())
+    ranked = sorted(candidates, key=lambda key: (
+        -costs[key], -len(candidates[key]), hashlib.sha256((plan["end_date"] + key).encode()).digest(),
+    ))
     shows = [endpoint for endpoint in ranked if endpoint.startswith("tv/")]
     movies = [endpoint for endpoint in ranked if endpoint.startswith("movie/")]
     movie_slots = min(4, len(movies))
@@ -133,23 +146,31 @@ async def classify_change_work(config, plan, inventories, selected, session):
             timeout=4,
         )
         window = plan.get("refresh_window")
+        lanes = change_work(response)
         if window and isinstance(response, dict) and isinstance(response.get("changes"), list):
             stamps = []
-            for change in response.get("changes") or []:
+            complete = bool(lanes)
+            for change in response["changes"]:
                 items = change.get("items") if isinstance(change, dict) else None
-                if not isinstance(items, list):
+                if not isinstance(items, list) or not items:
+                    complete = False
                     continue
                 for item in items:
                     try:
                         timestamp = datetime.fromisoformat(item["time"].replace("Z", "+00:00"))
+                        valid_date = timestamp.astimezone(timezone.utc).date().isoformat() if timestamp.tzinfo else ""
+                        if not plan["start_date"] <= valid_date <= plan["end_date"]:
+                            complete = False
                         stamps.append(timestamp.replace(tzinfo=timestamp.tzinfo or timezone.utc).timestamp())
-                    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
-                        continue
+                    except (KeyError, AttributeError, TypeError, ValueError, OverflowError, OSError):
+                        complete = False
             if stamps:
                 window["evidence"][endpoint] = max(stamps)
+                if complete:
+                    window.setdefault("verified", set()).add(endpoint)
         if endpoint.startswith("tv/"):
             plan.setdefault("episode_gap_changes", {}).update(episode_gap_changes(endpoint, response))
-        return change_work(response)
+        return lanes
 
     results = await asyncio.gather(*(lookup(e) for e in endpoints), return_exceptions=True)
     work = {}

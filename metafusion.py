@@ -1267,6 +1267,7 @@ async def metafusion_main(config, logger):
                 config,
                 scan_decisions,
                 targeted=targeted,
+                force_provider_baseline=execution.get("full_scan", False),
             )
             config["_tmdb_change_plan"] = tmdb_change_plan
             config["_tmdb_change_summary"] = {
@@ -1653,6 +1654,11 @@ async def metafusion_main(config, logger):
                         library_config["_tmdb_change_work"] = config.get("_tmdb_change_summary", {}).get("change_work", {}).get(section.title, {})
                         library_config["_tmdb_refresh_window"] = tmdb_change_plan.get("refresh_window") if tmdb_change_plan.get("status") == "ready" else None
                         library_config["_tmdb_refresh_ids"] = changed_tmdb_ids
+                        library_config["_tmdb_top_level_change_ids"] = {
+                            endpoint.split("/", 1)[1]
+                            for endpoint in (library_config["_tmdb_refresh_window"] or {}).get("verified", ())
+                            if endpoint.startswith("tv/")
+                        }
                         library_config["_asset_destination_registry"] = (
                             asset_destination_registry
                         )
@@ -1734,13 +1740,23 @@ async def metafusion_main(config, logger):
                         else:
                             inventory = await timed_plex_inventory(config, section, runtime_config)
                             validate_inventory_snapshot(section.title, inventory, discovery)
+                        # Cleanup still gets the full validated Plex inventory. Only provider work is selective.
+                        library_flags = dict(get_feature_flags(library_config))
+                        selective = adaptive and tmdb_change_plan.get("status") == "ready"
+                        if (selective and section_full_scan and mode_check(library_config, "kometa")
+                                and (library_flags["metadata_basic"] or library_flags["metadata_enhanced"])):
+                            output = Path(library_config.get("settings", {}).get("path", ".")) / "metadata"
+                            output /= f"{normalize_library_type(section.type)}_metadata.yml"
+                            selective = output.is_file()
+                        library_config["_tmdb_selective_planning"] = selective
+                        if selective and section_full_scan:
+                            logger.info("[Inventory] %s | Full Plex reconciliation with selective provider work", section.title)
                         selected_inventory, _matched = target_items_by_tmdb(inventory, execution.get("tmdb_ids"))
                         if execution.get("library_audit") and normalize_library_type(section.type) == "tv":
                             audit_record = next(r for r in config["_library_audit_records"] if r["library"] == section.title)
                             audit_record["episode_order"] = await audit_episode_order(
                                 section, selected_inventory, section_inventory_records[section.title], library_config, session
                             )
-                        library_flags = dict(get_feature_flags(library_config))
                         if not section_full_scan:
                             library_flags["cleanup"] = False
                         if not targeted and not explain_selection:
@@ -1809,9 +1825,10 @@ async def metafusion_main(config, logger):
                                 for name in ("poster", "background", "season")
                                 if library_flags.get(name, False)
                             )
-                            config.setdefault(
-                                "_successful_full_scan_work", {}
-                            )[section.title] = sorted(evaluated_work)
+                            if not selective:
+                                config.setdefault(
+                                    "_successful_full_scan_work", {}
+                                )[section.title] = sorted(evaluated_work)
                         summary = metadata_summaries.get(section.title, {})
                         library_summary = summary.get("library_summary", {})
                         failed_items = int(library_summary.get("item_failures", 0))

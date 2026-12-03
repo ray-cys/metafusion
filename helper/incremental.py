@@ -403,7 +403,7 @@ def image_upgrade_reasons(cached, media_type, config, feature_flags=None, now=No
 
 def _work_for_due_causes(causes):
     reasons = set()
-    if causes & {"metadata_pending_recheck", "plex_metadata_recheck"}:
+    if causes & {"metadata_pending_recheck", "tmdb_periodic_verification", "plex_metadata_recheck"}:
         reasons.add("metadata")
     if "poster_refresh_due" in causes:
         reasons.add("poster")
@@ -491,12 +491,18 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
                 )
             ),
         )
+        backoff = cached.get("metadata_pending_backoff", 1)
+        delay = min(max(168, recheck_hours), recheck_hours * backoff) if backoff in (1, 2, 4, 8) else recheck_hours
         if _timestamp_is_due(
             cached.get("metadata_pending_at"),
-            timedelta(hours=recheck_hours),
+            timedelta(hours=delay),
             check_time,
         ):
             causes.add("metadata_pending_recheck")
+    if metadata_enabled and config.get("_tmdb_selective_planning") and _timestamp_is_due(
+        cached.get("metadata_provider_checked_at") or cached.get("last_updated"), timedelta(days=30), check_time,
+    ):
+        causes.add("tmdb_periodic_verification")
     if flags.get("plex_metadata", False) and timestamp_due(
         cached.get("plex_metadata_last_checked"),
         config.get("plex_metadata", {}).get("recheck_days", 30),
@@ -774,6 +780,7 @@ def metadata_schedule_summary(
     }
     metadata_due_causes = {
         "metadata_pending_recheck",
+        "tmdb_periodic_verification",
         "plex_metadata_recheck",
         "tmdb_change_detected",
         "deferred_retry_due",
@@ -940,7 +947,7 @@ def plan_items(
         season_causes = selection_causes - {"tmdb_change_detected", "tmdb_scoped_change"} if refine_change else selection_causes
         if "season_premiere_due" in season_causes and season_causes <= {
             "season_premiere_due", "poster_refresh_due", "background_refresh_due",
-            "metadata_pending_recheck", "plex_metadata_recheck",
+            "metadata_pending_recheck", "tmdb_periodic_verification", "plex_metadata_recheck",
         }:
             premiere_seasons = frozenset(
                 int(n) for n in premiere_due_seasons(cached, now or utc_now()) if str(n).isdigit()

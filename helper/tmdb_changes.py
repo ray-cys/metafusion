@@ -40,6 +40,7 @@ def prepare_tmdb_change_plan(
     scan_decisions,
     *,
     targeted=False,
+    force_provider_baseline=False,
     now=None,
     path=None,
 ):
@@ -64,7 +65,7 @@ def prepare_tmdb_change_plan(
         return plan
 
     plan["checkpoint_candidate"] = current.isoformat()
-    if scan_decisions and all(bool(value) for value in scan_decisions.values()):
+    if force_provider_baseline:
         plan["status"] = "baseline_full_scan"
         return plan
 
@@ -78,7 +79,10 @@ def prepare_tmdb_change_plan(
     except (TypeError, ValueError):
         completed = None
     if completed is None or completed > current:
-        plan.update(status="baseline_required", force_full_scan=True)
+        if scan_decisions and all(scan_decisions.values()):
+            plan["status"] = "baseline_full_scan"
+        else:
+            plan.update(status="baseline_required", force_full_scan=True)
         return plan
 
     # TMDb accepts at most a 14-day change window. Date parameters are inclusive,
@@ -94,7 +98,12 @@ def prepare_tmdb_change_plan(
         previous_checkpoint=completed.isoformat(),
         refresh_window={
             "end_date": current.date().isoformat(),
-            "previous": saved["refresh_queries"] if saved.get("refresh_end_date") == current.date().isoformat() and isinstance(saved.get("refresh_queries"), dict) else {},
+            "previous": {
+                key: stamp for key, stamp in saved["refresh_queries"].items()
+                if isinstance(stamp, (int, float)) and 0 <= current.timestamp() - stamp < CHANGE_REFRESH_REUSE_SECONDS
+            } if isinstance(saved.get("refresh_queries"), dict) else {},
+            "day_start": current.replace(hour=0, minute=0, second=0, microsecond=0).timestamp(),
+            "verified": set(),
             "refreshed": {},
             "evidence": {},
         },
@@ -225,6 +234,5 @@ def commit_tmdb_change_checkpoint(plan, summary, *, path=None):
             key: stamp for key, stamp in {**window["previous"], **window["refreshed"]}.items()
             if isinstance(stamp, (int, float)) and stamp >= cutoff
         }
-        record["refresh_end_date"] = window["end_date"]
         record["refresh_queries"] = dict(sorted(fresh_queries.items(), key=lambda pair: pair[1], reverse=True)[:4096])
     return save_application_record(CHANGE_STATE_KEY, record, path=path or STATE_DATABASE)

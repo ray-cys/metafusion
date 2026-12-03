@@ -166,6 +166,20 @@ def log_performance_summary(logger, tracker):
             ("Combined cache hits", int(counters.get("tmdb_combined_cache_hits", 0))),
         ),
     )
+    http_causes = (
+        ("ordinary_miss", "Ordinary cache miss"), ("forced_refresh", "Forced refresh"),
+        ("change_feed", "Change-feed pages"), ("change_details", "Change-detail probes"),
+        ("artwork", "Artwork"), ("section_repair", "Section repair"),
+        ("disabled", "Cache disabled"), ("other", "Other"),
+    )
+    logger.info("[Performance] TMDb HTTP attempts | %s", format_fields(
+        *((label, int(counters.get("tmdb_http_" + reason, 0))) for reason, label in http_causes),
+    ))
+    logger.info("[Performance] TMDb cache maintenance | %s", format_fields(
+        ("Expired rows", int(counters.get("tmdb_cache_expired_rows", 0))),
+        ("Evicted rows", int(counters.get("tmdb_cache_evicted_rows", 0))),
+        ("Ordinary lookups", data["tmdb_regular_cache_hits"] + int(counters.get("tmdb_cache_misses", 0))),
+    ))
     logger.info(
         "[Performance] TMDb uncached lookups | %s",
         format_fields(*[(label, int(counters.get("tmdb_uncached_" + key, 0)))
@@ -173,6 +187,10 @@ def log_performance_summary(logger, tracker):
                                            ("section_repair", "Section repairs"), ("disabled", "Cache disabled"),
                                            ("other", "Other"))]),
     )
+    logger.info("[Performance] TMDb movie metadata gaps | %s", format_fields(
+        ("Fields absent in verified provider payloads", int(counters.get("tmdb_movie_provider_missing_fields", 0))),
+        ("Existing YAML values retained", int(counters.get("tmdb_movie_existing_fields_preserved", 0))),
+    ))
     logger.info(
         "[Performance] TMDb episode recovery | %s",
         format_fields(
@@ -216,6 +234,8 @@ def log_performance_summary(logger, tracker):
             ("Quality rejections", int(counters.get("artwork_quality_rejections", 0))),
             ("Repeat downloads avoided", int(counters.get("artwork_quality_rejections_reused", 0))),
             ("Canonical downloads avoided", int(counters.get("artwork_canonical_downloads_avoided", 0))),
+            ("Repeat adoption comparisons avoided", int(counters.get("artwork_adoption_comparisons_avoided", 0))),
+            ("Repeat ownership checks avoided", int(counters.get("artwork_ownership_comparisons_avoided", 0))),
             ("Missing URL cooldown hits", int(counters.get("artwork_missing_url_cooldown_hits", 0))),
         ),
     )

@@ -931,7 +931,7 @@ async def process_library(
                 inventory,
                 incremental_cache,
                 incremental_fingerprint,
-                full_scan=full_scan,
+                full_scan=full_scan and not config.get("_tmdb_selective_planning"),
                 rating_keys=rating_keys,
                 config=config,
                 feature_flags=feature_flags,
@@ -1427,16 +1427,17 @@ async def process_library(
                     incremental_success
                     and not feature_flags.get("dry_run", False)
                 ):
-                    pending_count = (
-                        stats.get("metadata_pending_count", 0)
-                        if "metadata" in planned.reasons and not stats.get("metadata_recovery_only")
-                        else None
-                    )
+                    metadata_planned = "metadata" in planned.reasons and not stats.get("metadata_recovery_only")
+                    metadata_action = stats.get("metadata_action")
+                    metadata_evaluated = metadata_planned and metadata_action in {None, "downloaded", "upgraded", "skipped", "partial"}
+                    pending_count = stats.get("metadata_pending_count", 0) if metadata_planned else None
                     item_identity = meta_by_rating_key.get(str(getattr(item, "ratingKey", "")))
                     pending_incremental.append(
                         (
                             item_identity,
                             pending_count,
+                            stats.get("metadata_pending_signature"),
+                            metadata_evaluated,
                             child_inventory_fingerprint(item, config, item_identity),
                         )
                     )
@@ -1782,7 +1783,7 @@ async def process_library(
         if unchanged_documents is not None and output_snapshot and output_snapshot[0] and not output_changed:
             unchanged_documents[output_path] = (output_snapshot, existing_yaml_data)
 
-        for meta, metadata_pending_count, plex_child_fingerprint in pending_incremental:
+        for meta, metadata_pending_count, pending_signature, metadata_evaluated, plex_child_fingerprint in pending_incremental:
             if not meta:
                 continue
             media_type = (meta.get("library_type") or "unknown").lower()
@@ -1804,6 +1805,8 @@ async def process_library(
                 plex_child_fingerprint=plex_child_fingerprint,
                 config_fingerprint=incremental_fingerprint,
                 metadata_pending_count=metadata_pending_count,
+                metadata_pending_signature=pending_signature,
+                **({"metadata_provider_checked_at": schedule_now.isoformat()} if metadata_evaluated else {}),
             )
 
         if (

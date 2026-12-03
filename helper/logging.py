@@ -161,6 +161,7 @@ _LOG_CODE_LABELS = {
     "missing_plex_update_marker": "Plex update time unavailable",
     "plex_updated_at_changed": "Plex item changed",
     "tmdb_change_detected": "TMDb change detected",
+    "tmdb_periodic_verification": "Periodic TMDb metadata verification",
     "episode_gap_retry_due": "Verified episode gap due for retry",
     "tmdb_scoped_change": "TMDb change type confirmed",
     "tv_child_inventory_baseline": "First season and episode inventory",

@@ -191,3 +191,35 @@ def test_show_change_aggregation_keeps_specific_wake_evidence_and_broad_processi
     shows = [{"rating_key": "1", "media_type": "tv", "tmdb_id": "22"}]
     assert asyncio.run(details.classify_change_work({}, plan, {"Shows": shows}, {"Shows": {"1"}}, None)) == ({}, 1)
     assert ("22", "501", None) in plan["episode_gap_changes"]
+
+
+def test_complete_dated_proof_prioritizes_gaps_and_large_shows(monkeypatch):
+    rows = [
+        {"rating_key": str(i), "tmdb_id": str(200 + i), "media_type": "tv", "planning": {"childCount": i}}
+        for i in range(20)
+    ]
+    retry = SimpleNamespace(episodes=SimpleNamespace(rows={"gap": {"source": ["200", "1", "2"]}}))
+    plan = {"start_date": "2026-12-02", "end_date": "2026-12-03", "refresh_window": {"evidence": {}}}
+
+    async def answer(config, route, **kw):
+        items = [{"time": "2026-12-02T23:20:00Z", "action": "updated"}]
+        if route == "tv/218/changes":
+            items.append({"time": "2026-12-01T23:20:00Z"})
+        return {"changes": [{"key": "overview", "items": items}]}
+
+    request = AsyncMock(side_effect=answer)
+    monkeypatch.setattr(details, "tmdb_api_request", request)
+    work, count = asyncio.run(details.classify_change_work(
+        {"_provider_retry_state": retry}, plan, {"TV": rows}, {"TV": {r["rating_key"] for r in rows}}, None
+    ))
+    assert count == 12
+    assert request.await_args_list[0].args[1] == "tv/219/changes"
+    assert "0" in work["TV"] and "1" not in work["TV"]
+    assert "tv/219" in plan["refresh_window"]["verified"]
+    assert "tv/218" not in plan["refresh_window"]["verified"]
+
+    from helper.tmdb import _change_refresh_requested
+    config = {"_tmdb_refresh_ids": {"tv": {"219", "218"}}, "_tmdb_top_level_change_ids": {"219"}}
+    assert _change_refresh_requested(config, "tv/219")
+    assert not _change_refresh_requested(config, "tv/219/season/2")
+    assert _change_refresh_requested(config, "tv/218/season/2")

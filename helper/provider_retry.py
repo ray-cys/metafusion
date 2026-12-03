@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from datetime import datetime, timezone
 
 from helper.episode_identity import EPISODE_DETAIL_JOB_LIMIT, EPISODE_DETAIL_SHOW_LIMIT
 from helper.incremental import normalize_plex_updated_at
@@ -36,6 +37,16 @@ def held_episode_output(row, evidence):
     if hold and hold["binding"] == episode_binding(evidence):
         return hold["proof"]
     return None
+
+
+def episode_overview_retry_after(episode, gaps):
+    """Wait for the announced premiere when the only missing field is its overview."""
+    if gaps != ("overview",):
+        return None
+    try:
+        return datetime.fromisoformat(episode["air_date"]).replace(tzinfo=timezone.utc).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class EpisodeRecoveryQueue:
@@ -172,13 +183,13 @@ class EpisodeRecoveryQueue:
         row = self.rows.get(key)
         return key if row and row.get("kind") == "conflict" and not row.get("policy_hold") else None
 
-    def observe(self, item, slot, signature, gaps, *, source=None, target=None, direct=False, kind="fields", language=None, evidence=None):
+    def observe(self, item, slot, signature, gaps, *, source=None, target=None, direct=False, kind="fields", language=None, evidence=None, not_before=None):
         key = self.key(item, slot)
         row = self.rows.get(key)
         if not row or row["signature"] != signature:
             self.rows[key] = {
                 "item": list(item), "signature": signature, "queued": self.now,
-                "attempted": row["attempted"] if row else 0, "due": 0, "empty_checks": 0,
+                "attempted": row["attempted"] if row else 0, "due": not_before or 0, "empty_checks": 0,
                 "provider_revision": row.get("provider_revision", 0) if row and row.get("source") == list(source or ()) else 0,
             }
         row = self.rows[key]
