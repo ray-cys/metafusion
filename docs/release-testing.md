@@ -15,12 +15,11 @@ not publish container images.
 | Release-candidate tag | Yes | Exact RC tag and `sha-<commit>`; never `latest` |
 | Stable `vX.Y.Z` tag | Yes | Semantic-version tags, `latest`, and `sha-<commit>` from one manifest |
 
-Routine Python, Docker and GitHub Actions proposals target `develop`. Maintenance
-can automatically merge one direct runtime patch per run once its release files
-are at least seven days old, the other locked package versions stay fixed, and
-the exact repair commit passes Docker qualification. Security fixes and base
-digest refreshes take priority. Minor and major routine runtime upgrades use
-reviewed PRs. CI-tool patch and minor proposals are grouped separately.
+Routine dependency updates are reviewed on `develop`. Scheduled maintenance
+checks for eligible runtime patches, security fixes and base image refreshes.
+A maintainer can run **Dependency maintenance** with `publish_pr` enabled to
+qualify a candidate. Routine Dependabot version PRs are disabled. GitHub
+security alerts and security-fix PRs remain enabled.
 Python 3.11 and 3.13 are the supported
 test matrix. Python 3.10 is end-of-life and cannot install Pillow 13's security
 fixes; local source installations now require Python 3.11 or newer. Docker
@@ -59,20 +58,19 @@ report-only mode.
 
 ## Nightly reliability automation
 
-`Dependency maintenance` runs daily at 16:17 UTC (00:17 Asia/Singapore), before
-nightly reliability, and supports manual dispatch. Maintenance writes only to
-`develop`, where it audits and repairs known runtime advisories
-with stable fixes in the existing major version, regenerates the runtime and
-development hashes together, and refreshes the digest of the supported Python
-3.13 Bookworm base. This covers indirect packages as well as direct pins.
-It opens or refreshes one maintenance PR against `develop`, dispatches the complete
-Docker qualification on its exact commit, and merges only after qualification
-passes and normal branch protection permits it. Unchanged repairs reuse their
-existing commit rather than replacing the PR head every night. It tracks the
-run ID returned by each dispatch and verifies the expected branch and commit.
-It explicitly dispatches branch publication after merging and waits for that
-run to verify the published image. It never promotes features from `develop` to
-`main`, changes the Python minor, or creates stable tags or moves `latest`.
+`Dependency maintenance` runs daily at 16:17 UTC (00:17 Asia/Singapore).
+The scheduled run reports eligible changes for `develop` and keeps audit
+evidence for review. Manual runs also report by default. Enabling
+`publish_pr` on a manual run opens or refreshes one temporary PR against
+`develop`. The workflow regenerates both hash locks, qualifies the exact
+candidate, follows the normal protected merge and verifies image publication
+for the merged commit. It tracks the run returned by each dispatch and
+verifies its branch and commit.
+
+Keep feature work on local branches. Push a temporary branch when a protected
+branch requires a PR. GitHub deletes merged temporary branches automatically.
+`main` and `develop` are the long-lived branches. Security-fix PRs can show a
+temporary head branch while they are open.
 
 ### Promoting tested dependency changes to production
 
@@ -96,7 +94,7 @@ test results during development.
 GitHub does not evaluate `workflow_dispatch` job checks as required PR checks
 ([GitHub's required-check rules](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#checks-from-some-workflow-jobs-are-not-evaluated)).
 Bot-created PR workflows can also wait for a human's approval. To avoid a repair
-passing all tests but failing at merge every night, maintenance explicitly
+passing all tests but failing at merge, maintenance explicitly
 reports the successful Docker jobs as commit statuses on the repair PR. Each
 status links to its actual test or build job; no test result is invented or
 marked successful merely because a workflow was dispatched.
@@ -176,16 +174,18 @@ For a new Kometa release, the workflow resolves the release-specific image
 digest, verifies and compares the old and candidate JSON schemas, regenerates
 the movie/edition/show/Specials/season/episode corpus, runs the candidate's own
 `--validate-file` command for every document with a separate temporary writable
-log directory while keeping the corpus read-only, and opens a draft PR against
-`develop`. It never auto-merges. The PR keeps MetaFusion's existing output
+log directory while keeping the corpus read-only, and puts the results in the
+workflow summary. A manual run with `publish_pr` enabled opens or refreshes a
+draft PR against `develop`. It never auto-merges. The PR keeps MetaFusion's existing output
 profile unless a reviewed code change deliberately adopts new schema features.
 A failed candidate remains visible for diagnosis instead of silently changing
 production output. The bot explicitly dispatches the normal qualification
 workflow because GitHub suppresses recursive workflow events created with its
 built-in token.
 
-PlexAPI patches use the same qualified `develop` maintenance path. Dependabot
-proposes other PlexAPI version changes on `develop`. Every such PR must pass the named `plex-contract` job, which
+PlexAPI patches use the same qualified `develop` maintenance path. Maintainers
+can propose other PlexAPI version changes on `develop`. Every such PR must
+pass the named `plex-contract` job, which
 runs the sanitized provider replays, Plex metadata writer and locking policies,
 path discovery, identity inspection, provider mappings, pagination, and
 temporary-disconnect tests. The scheduled workflow also runs that replay suite

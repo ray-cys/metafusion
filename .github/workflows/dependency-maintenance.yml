@@ -5,6 +5,11 @@ on:
     # 00:17 Singapore time; allow time for qualification before nightly checks.
     - cron: "17 16 * * *"
   workflow_dispatch:
+    inputs:
+      publish_pr:
+        description: Create or update a temporary pull request on develop
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -60,10 +65,11 @@ jobs:
             echo 'No eligible runtime patches, security fixes or base-image updates.' >>"${GITHUB_STEP_SUMMARY}"
           else
             echo 'changed=true' >>"${GITHUB_OUTPUT}"
+            echo 'An eligible maintenance candidate is available. Use a manual run with publish_pr to qualify and publish it.' >>"${GITHUB_STEP_SUMMARY}"
           fi
 
       - name: Create or update maintenance PR
-        if: steps.repair.outputs.changed == 'true'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_pr && steps.repair.outputs.changed == 'true'
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
@@ -113,7 +119,7 @@ jobs:
           } >>"${GITHUB_OUTPUT}"
 
       - name: Load trusted workflow helper
-        if: steps.repair.outputs.changed == 'true'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_pr && steps.repair.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           AUTOMATION_SHA: ${{ github.workflow_sha }}
@@ -125,7 +131,7 @@ jobs:
             >"${RUNNER_TEMP}/metafusion-dispatched-run.sh"
 
       - name: Qualify the exact maintenance commit
-        if: steps.repair.outputs.changed == 'true'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_pr && steps.repair.outputs.changed == 'true'
         id: qualification
         env:
           GH_TOKEN: ${{ github.token }}
@@ -145,7 +151,7 @@ jobs:
           echo "run_id=${run_id}" >>"${GITHUB_OUTPUT}"
 
       - name: Merge qualified repair and publish branch image
-        if: steps.repair.outputs.changed == 'true'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_pr && steps.repair.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
