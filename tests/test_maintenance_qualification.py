@@ -332,14 +332,14 @@ def test_workflow_reports_verified_statuses_before_normal_protected_merge():
     root = Path(__file__).resolve().parents[1]
     workflow = (root / ".github/workflows/dependency-maintenance.yml").read_text()
     assert "statuses: write" in workflow
-    assert workflow.index("gh run watch") < workflow.index("python tools/maintenance_qualification.py")
+    assert workflow.index('2100 "${REPAIR_SHA}"') < workflow.index("python tools/maintenance_qualification.py")
     assert workflow.index("--verify-only") < workflow.index("gh pr merge")
     assert '--match-head-commit "${REPAIR_SHA}"' in workflow
     assert "--admin" not in workflow and "gh pr review" not in workflow
     assert 'git merge-base --is-ancestor "${base_sha}" "${remote}"' in workflow
     assert "Reusing unchanged repair commit" in workflow
-    assert workflow.count('--created ">=${requested_at}"') == 2
-    assert 'timeout 35m gh run watch "${publish_id}"' in workflow
+    assert "gh run list" not in workflow
+    assert '2100 "${merged_sha}"' in workflow
     assert "--required --watch --interval 5 --fail-fast" in workflow
     assert "--json mergeStateStatus" not in workflow
     assert "maintenance-qualification.json" in workflow
@@ -357,8 +357,8 @@ def test_workflow_reports_verified_statuses_before_normal_protected_merge():
         assert "${{ github.ref_name }}" not in step.get("run", "")
     scheduler = (root / ".github/workflows/nightly-reliability.yml").read_text()
     assert "actions/checkout" not in scheduler
-    assert "gh workflow run nightly-branch-reliability.yml" in scheduler
-    assert "--exit-status" in scheduler and '--created ">=${requested_at}"' in scheduler
+    assert 'nightly-branch-reliability.yml "${TARGET_BRANCH}" 2400' in scheduler
+    assert "github.workflow_sha" in scheduler and "gh run list" not in scheduler
 
 
 @pytest.mark.parametrize("existing,base_moved,content_changed", [
@@ -443,22 +443,29 @@ def test_real_merge_shell_uses_required_checks_and_propagates_publication_failur
       printf '%s\n' "$*" >>"${FLOW_CALLS}"
       case "$1 $2" in
         'pr checks') test "${REQUIRED_PASSES}" = true ;;
-        'pr merge'|'workflow run') return 0 ;;
+        'pr merge') return 0 ;;
+        'api -X') printf '999\n' ;;
+        'api -H')
+          outcome=failure
+          [[ "${PUBLISH_PASSES}" != true ]] || outcome=success
+          printf '999\tdevelop\t%040d\tworkflow_dispatch\tcompleted\t%s\n' 1 "$outcome"
+          ;;
         'pr view')
           if [[ "$*" == *mergeStateStatus* ]]; then
             printf 'UNSTABLE\n'
           else
             printf '%040d\n' 1
           fi ;;
-        'run list') printf '999\n' ;;
-        'run watch') test "${PUBLISH_PASSES}" = true ;;
         *) return 1 ;;
       esac
     }
     python() { return 0; }
     timeout() { shift; "$@"; }
     sleep() { return 0; }
+    export -f gh timeout sleep
     '''
+    helper = root / ".github/scripts/dispatched-run.sh"
+    (tmp_path / "metafusion-dispatched-run.sh").write_bytes(helper.read_bytes())
     calls = tmp_path / "calls.log"
     summary = tmp_path / "summary.md"
     environment = os.environ.copy()
@@ -476,12 +483,15 @@ def test_real_merge_shell_uses_required_checks_and_propagates_publication_failur
     actions = calls.read_text()
     assert "--required --watch" in actions and "mergeStateStatus" not in actions
     if required_passes:
-        assert "pr merge 120" in actions and "run watch 999" in actions
+        assert "pr merge 120" in actions and "/actions/runs/999" in actions
         assert "--match-head-commit " + SHA in actions
     else:
         assert actions.count("pr checks") == 3
-        assert "pr merge" not in actions and "workflow run" not in actions
+        assert "pr merge" not in actions and "/dispatches" not in actions
     if required_passes and publish_passes:
-        assert "publication verified in run 999" in summary.read_text()
+        assert "branch-image publication verified." in summary.read_text()
+    elif required_passes:
+        assert "completed with failure" in summary.read_text()
+        assert "publication verified" not in summary.read_text()
     else:
         assert not summary.exists()
