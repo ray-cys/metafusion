@@ -216,6 +216,28 @@ def test_published_architectures_run_operational_acceptance():
     assert 'test ! -e "${config_dir}/config.yml"' in section
 
 
+def test_maintenance_pr_creation_requires_explicit_manual_dispatch():
+    import yaml
+
+    workflows = {
+        "dependency-maintenance.yml": "repair",
+        "provider-compatibility.yml": "provider-compatibility",
+    }
+    guard = "github.event_name == 'workflow_dispatch' && inputs.publish_pr"
+    for filename, job in workflows.items():
+        workflow = yaml.safe_load((WORKFLOWS / filename).read_text(encoding="utf-8"))
+        events = workflow[True]  # PyYAML parses the unquoted Actions 'on' key as a boolean.
+        assert events["schedule"]
+        publish = events["workflow_dispatch"]["inputs"]["publish_pr"]
+        assert publish["type"] == "boolean" and publish["default"] is False
+        steps = workflow["jobs"][job]["steps"]
+        branch_steps = [step for step in steps if "git push " in step.get("run", "")]
+        assert branch_steps
+        for step in branch_steps:
+            assert step["if"].startswith(guard + " && ")
+            assert "gh pr create " in step["run"]
+
+
 def test_release_documentation_explains_operational_automation():
     docs = (REPO_ROOT / "docs" / "release-testing.md").read_text(encoding="utf-8")
     for phrase in (

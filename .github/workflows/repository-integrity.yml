@@ -15,11 +15,13 @@ on:
       - "config_schema.yml"
       - "docker-compose.yml"
       - "unraid/**"
+      - "tests/test_dispatched_workflow.py"
       - "tests/test_docker_config.py"
+      - "tests/test_github_automation.py"
       - "tests/test_issue_templates.py"
       - "tools/generate_config_surfaces.py"
   push:
-    branches: ["develop"]
+    branches: ["main", "develop"]
     paths:
       - ".github/**"
       - ".markdownlint-cli2.yaml"
@@ -32,7 +34,9 @@ on:
       - "config_schema.yml"
       - "docker-compose.yml"
       - "unraid/**"
+      - "tests/test_dispatched_workflow.py"
       - "tests/test_docker_config.py"
+      - "tests/test_github_automation.py"
       - "tests/test_issue_templates.py"
       - "tools/generate_config_surfaces.py"
   schedule:
@@ -124,7 +128,8 @@ jobs:
       - name: Validate generated configuration and public forms
         run: |
           python tools/generate_config_surfaces.py --check
-          pytest -q tests/test_docker_config.py tests/test_issue_templates.py
+          pytest -q tests/test_docker_config.py tests/test_issue_templates.py \
+            tests/test_dispatched_workflow.py tests/test_github_automation.py
 
       - name: Lint Markdown
         uses: DavidAnson/markdownlint-cli2-action@21c1be1b93ad9ed58fa840aacc3f279cde2a72ff # v24.2.0

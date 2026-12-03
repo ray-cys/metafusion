@@ -5,7 +5,7 @@ updates:
     target-branch: develop
     schedule:
       interval: daily
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     cooldown:
       default-days: 7
     groups:
@@ -17,7 +17,7 @@ updates:
     target-branch: develop
     schedule:
       interval: weekly
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0
     cooldown:
       default-days: 7
   - package-ecosystem: github-actions
@@ -25,6 +25,6 @@ updates:
     target-branch: develop
     schedule:
       interval: weekly
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0
     cooldown:
       default-days: 7

@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:
+    inputs:
+      publish_pr:
+        description: Create or update a temporary pull request on develop
+        type: boolean
+        default: false
 
 concurrency:
   group: provider-compatibility-updates
@@ -55,7 +60,7 @@ jobs:
             echo "- Pinned version: \`${CURRENT}\`"
             echo "- Latest stable version: \`${LATEST}\`"
             if [[ "${CHANGED}" == "true" ]]; then
-              echo "- Update status: Runtime patch maintenance and Dependabot version proposals target develop."
+              echo "- Update status: Runtime maintenance and manually requested upgrades target develop."
             else
               echo "- Update status: current"
             fi
@@ -140,8 +145,20 @@ jobs:
           read -r -a test_paths <<<"${replay_tests}"
           pytest -q "${test_paths[@]}"
 
-      - name: Open or refresh the blocked-by-default Kometa update PR
+      - name: Report Kometa candidate
         if: steps.upstream.outputs.kometa_changed == 'true'
+        env:
+          CANDIDATE_RELEASE: ${{ steps.upstream.outputs.kometa_latest }}
+          CANDIDATE_OUTCOME: ${{ steps.kometa-candidate.outcome }}
+        run: |
+          {
+            printf '## Kometa candidate %s\n\n' "${CANDIDATE_RELEASE}"
+            printf 'Candidate validation result: **%s**\n\n' "${CANDIDATE_OUTCOME}"
+            cat /tmp/kometa-schema-report.md
+          } >>"${GITHUB_STEP_SUMMARY}"
+
+      - name: Open or refresh the blocked-by-default Kometa update PR
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_pr && steps.upstream.outputs.kometa_changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_RELEASE: ${{ steps.upstream.outputs.kometa_latest }}
