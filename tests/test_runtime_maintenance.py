@@ -167,6 +167,7 @@ def test_dependency_automation_only_targets_develop():
     root = Path(__file__).resolve().parents[1]
     config = yaml.safe_load((root / ".github/dependabot.yml").read_text())
     assert all(update.get("target-branch") == "develop" for update in config["updates"])
+    assert all(update["open-pull-requests-limit"] == 0 for update in config["updates"])
     workflow = yaml.safe_load((root / ".github/workflows/dependency-maintenance.yml").read_text())
     steps = workflow["jobs"]["repair"]["steps"]
     assert steps[0]["with"]["ref"] == "develop"
