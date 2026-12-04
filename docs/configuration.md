@@ -61,7 +61,10 @@ secret file. Environment-only operation remains fully supported: omit every
 active YAML and provide any desired values through the container environment.
 
 `CONFIG_PATH` is the Compose host directory mounted at `/config`; it is not the
-name or path of an active YAML file.
+name or path of an active YAML file. The generated variable reference identifies
+which settings the bundled Compose service forwards. For other settings,
+use active YAML or add an entry in a local Compose override. See
+[environment-only and YAML setup](docker-compose.md#choose-environment-only-or-yaml).
 
 Run `metafusion --doctor` inside the container to validate the
 effective configuration without contacting Plex or TMDb. Normal jobs also log

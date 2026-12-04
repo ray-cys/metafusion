@@ -834,6 +834,8 @@ An eligible run removes the verified `formula1_2025.yml`, checksum-matching trac
 
 Use the ordinary `--dry_run` option to preview the next observation from a copy of the existing state. Normal runs write the year, first missing time and observation count to the Formula 1 log. Dry runs show the cleanup file count in the console summary by default. Set the extension’s `logging.console` to `full` for the detailed preview. A preview does not advance the live confirmation count.
 
+### Verify Kometa application in Plex
+
 With `verification.enabled: true`, output-changing runs place an expectation in
 the private SQLite database. After `verification.delay_hours` (default one
 hour), a later run reads Plex without changing it and compares generated show,
@@ -846,7 +848,9 @@ artwork. Perceptually equivalent Plex transcodes are accepted within
 `/config/formula1/reports/formula1-application-verification-<run-id>.json` and
 retained according to `verification.retention`. A pending result still has
 checks queued. A partial result means at least one output differed or could
-not be verified. Checks do not trigger Plex edits or refreshes.
+not be verified. Completed verification reports record the result at the time
+of the check. A fresh queued check is needed to record a new result. Checks do
+not trigger Plex edits or refreshes.
 
 `logging.console` accepts `off`, `summary`, or `full`. The default prints one
 Formula 1 summary through the main logger while retaining item details in the

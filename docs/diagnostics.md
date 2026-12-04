@@ -128,7 +128,8 @@ metafusion --doctor
 
 `--doctor` and `--check-config` are aliases. They validate the effective
 configuration and identify whether each value came from a built-in default,
-`config.yml`, a secret file, or an environment variable. They do not contact
+the active YAML file (`config.yml`, `kometa.yml`, or `plex.yml`), a secret file,
+an environment variable, or a CLI override. They do not contact
 Plex, TMDb, or Fanart.tv and do not create a report.
 
 ### Runtime status

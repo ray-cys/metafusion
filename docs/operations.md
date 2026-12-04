@@ -249,8 +249,9 @@ absent on the next successful observation, that library gets a full scan.
 Reappearance cancels the early scan. An episode removal changes the parent
 show's child inventory rather than removing a top-level key. The existing
 large-disappearance guard, confirmation count and cleanup grace period apply.
-The final summary lists each library's scan reason, last verified full scan,
-routine due time, next eligible scheduled slot and cleanup scope.
+The INFO summary shows each library's scan reason and next eligible scheduled
+slot. At DEBUG, the scan line also shows the last verified full scan, routine
+due time, and cleanup scope.
 
 Plex show ordering overrides and configured show mappings are checked per
 show. Changing the library default selects shows that inherit it. A recreated
@@ -263,9 +264,11 @@ baseline.
 With `TMDB_CHANGE_RECHECKS=True`, an incremental job also reads TMDb's bounded
 movie and TV change feeds from the last successfully committed checkpoint. A
 locally known TMDb ID returned by that feed selects its Plex item even when
-Plex's update marker is unchanged. Its TMDb detail and season requests refresh
-the corresponding cached responses before normal metadata and artwork policy
-checks run. IDs that are not present in the selected Plex inventory are ignored.
+Plex's update marker is unchanged. Verified change details can narrow provider
+work to affected operations or seasons, and eligible requests can reuse a
+recent verified refresh. Normal metadata and artwork policies still apply.
+IDs outside the selected Plex inventory are ignored. See
+[TMDb change rechecks](runtime-safeguards.md#tmdb-change-aware-rechecks).
 
 The first eligible job establishes an authoritative full-scan baseline. A
 missing, corrupt, future, or older-than-13-days checkpoint also forces a safe

@@ -12,8 +12,8 @@ Kometa path mappings. All guides are listed in the
 
 ## Install the template
 
-Until MetaFusion is available through Community Applications, place the
-template in Unraid's user-template directory from the Unraid terminal:
+For manual installation, place the template in Unraid's user-template
+directory from the Unraid terminal:
 
 ```bash
 mkdir -p /boot/config/plugins/dockerMan/templates-user
@@ -84,8 +84,9 @@ the read-only root filesystem, writable `/tmp`, init process, stop timeout, and
 
 Startup prepares only MetaFusion-managed state below `/config`. It does not
 recursively `chown` or `chmod` Kometa assets, metadata YAML, or Plex media.
-Existing output files keep their ownership and permissions unless an artwork
-or metadata operation legitimately replaces that individual file.
+Atomic replacement preserves the existing output file's owner, group, and
+permissions. If MetaFusion cannot preserve ownership, it reports a
+permission error and leaves the destination in place.
 
 If the app reports that `/config` is not writable, correct the host appdata
 directory once from the Unraid terminal:
