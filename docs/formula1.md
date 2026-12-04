@@ -837,13 +837,16 @@ Use the ordinary `--dry_run` option to preview the next observation from a copy 
 With `verification.enabled: true`, output-changing runs place an expectation in
 the private SQLite database. After `verification.delay_hours` (default one
 hour), a later run reads Plex without changing it and compares generated show,
-season, and episode fields plus selected show, season, and episode artwork. Perceptually
-equivalent Plex transcodes are accepted within
+season, and episode fields. Artwork checks prioritize new and changed outputs,
+including landscape episode cards. A run starts at most 12 artwork checks
+within an eight-second artwork budget. Remaining checks are stored in SQLite
+and continue on later runs. A new show binding starts with all referenced
+artwork. Perceptually equivalent Plex transcodes are accepted within
 `verification.perceptual_distance`. Results are written to
 `/config/formula1/reports/formula1-application-verification-<run-id>.json` and
-retained according to `verification.retention`. A partial result means Kometa
-has not applied every expected value or Plex currently selects different
-artwork; it does not trigger a Plex edit or refresh.
+retained according to `verification.retention`. A pending result still has
+checks queued. A partial result means at least one output differed or could
+not be verified. Checks do not trigger Plex edits or refreshes.
 
 `logging.console` accepts `off`, `summary`, or `full`. The default prints one
 Formula 1 summary through the main logger while retaining item details in the

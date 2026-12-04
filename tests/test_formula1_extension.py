@@ -2587,10 +2587,121 @@ def test_cleanup_configuration_requires_an_explicit_boolean(tmp_path, core):
 
 def test_championship_application_findings_use_plex_identity(monkeypatch, tmp_path, core):
     async def verified(*args):
-        return [{"season_year": 2026, "plex_rating_key":"10","status":"partial"}],None
+        return [
+            {"season_year": 2025, "plex_rating_key": "9", "status": "pending", "artwork_remaining": 2},
+            {"season_year": 2026, "plex_rating_key": "10", "status": "partial"},
+        ], None
     monkeypatch.setattr("extensions.formula1.runner.verify_due_applications", verified)
-    asyncio.run(run_formula1_extension([Section("Formula 1",[])], core, Session({},""),
-                                       logging.getLogger("findings"), base_config_dir=tmp_path))
-    subject, operation, status, recovered, evidence = core["_native_observations"][0]
+    summary = asyncio.run(run_formula1_extension([Section("Formula 1",[])], core, Session({},""),
+                                                 logging.getLogger("findings"), base_config_dir=tmp_path))
+    assert summary["verification_partial"] == 1
+    assert summary["verification_artwork_pending"] == 2
+    [(subject, operation, status, recovered, evidence)] = [
+        observation for observation in core["_native_observations"]
+        if observation[1] == "application/championship"
+    ]
     assert (operation,status,recovered,evidence["year"]) == ("application/championship","partial",False,2026)
     assert subject["rating_key"]=="10"
+
+
+def test_landscape_episode_card_is_verified_from_plex_thumb(tmp_path, core, monkeypatch):
+    config = load_formula1_config(core, tmp_path / "config")
+    card = tmp_path / "episode.png"
+    Image.linear_gradient("L").resize((1920, 1080)).save(card)
+    plex_item = SimpleNamespace(episodes=lambda: [SimpleNamespace(index=1, thumb="/episode-thumb")], index=1)
+    show = SimpleNamespace(seasons=lambda: [plex_item])
+
+    async def download(_config, selected, _session):
+        assert selected == "/episode-thumb"
+        return card.read_bytes(), None
+
+    monkeypatch.setattr(formula1_verification_module, "_download_plex_image", download)
+    result = asyncio.run(_verify_artwork(show, {
+        "child_key": "episode:1:1", "asset_type": "poster", "destination": str(card),
+    }, core, config, None))
+    assert result["status"] == "selected" and result["exact_match"]
+
+
+def test_artwork_verification_resumes_and_checks_new_outputs_first(tmp_path, core, monkeypatch):
+    from extensions.formula1.inventory import Formula1Show
+
+    config = load_formula1_config(core, tmp_path / "config")
+    clock = datetime(2026, 12, 4, 10, tzinfo=timezone.utc)
+    plex_show = Show("F1 2026", [])
+    show = Formula1Show(2026, "F1 2026", plex_show.ratingKey, [], plex_item=plex_show)
+    monkeypatch.setattr(formula1_verification_module, "ARTWORK_CHECK_LIMIT", 1)
+    monkeypatch.setattr(formula1_verification_module, "utc_now", lambda: clock)
+    monkeypatch.setattr(formula1_state_module, "utc_now", lambda: clock)
+    checks = []
+
+    def expected(number):
+        return {"child_key": f"episode:1:{number}", "asset_type": "poster", "destination": str(number)}
+
+    async def verify(_show, item, *_args, **_kwargs):
+        checks.append(item["destination"])
+        if item["destination"] == "2":
+            raise RuntimeError("failed verification")
+        return {**item, "status": "selected"}
+
+    monkeypatch.setattr(formula1_verification_module, "_verify_artwork", verify)
+    monkeypatch.setattr(formula1_verification_module, "compare_kometa_entry", lambda *_: {"status": "applied"})
+    path = config["paths"]["database"]
+    state = Formula1State(path)
+
+    def run(run_id):
+        return asyncio.run(verify_due_applications(
+            state, [show], config, core, None, run_id, logging.getLogger("verification"),
+        ))[0][0]
+
+    try:
+        state.queue_application_verification(
+            show.year, show.plex_rating_key, {"metadata": {}, "artwork": [expected(1), expected(2), expected(3)]}, 0,
+        )
+        assert run("first")["artwork_remaining"] == 2
+        state.close()
+        state = Formula1State(path)
+        state.queue_application_verification(
+            show.year, show.plex_rating_key, {"metadata": {}, "artwork": [expected(4)]}, 1,
+        )
+        assert run("before-delay")["metadata"]["status"] == "pending"
+        clock += timedelta(hours=1)
+        assert run("new-first")["artwork_remaining"] == 1
+        final = run("last")
+        assert checks == ["1", "2", "4", "3"]
+        assert final["status"] == "partial" and final["artwork_unmatched"] == 1
+        assert state.due_application_verifications() == []
+    finally:
+        state.close()
+
+
+def test_artwork_timeout_retries_without_blocking_other_images(tmp_path, core, monkeypatch):
+    from extensions.formula1.inventory import Formula1Show
+
+    config = load_formula1_config(core, tmp_path / "config")
+    plex_show = Show("F1 2026", [])
+    show = Formula1Show(2026, "F1 2026", plex_show.ratingKey, [], plex_item=plex_show)
+    monkeypatch.setattr(formula1_verification_module, "ARTWORK_CHECK_SECONDS", 0.1)
+    monkeypatch.setattr(formula1_verification_module, "compare_kometa_entry", lambda *_: {"status": "applied"})
+
+    async def verify(_show, item, *_args, **_kwargs):
+        if item["asset_type"] == "poster":
+            raise TimeoutError
+        return {**item, "status": "selected"}
+
+    monkeypatch.setattr(formula1_verification_module, "_verify_artwork", verify)
+    state = Formula1State(config["paths"]["database"])
+    try:
+        state.queue_application_verification(
+            show.year, show.plex_rating_key, {"metadata": {}, "artwork": [
+                {"asset_type": "poster", "destination": "poster.png"},
+                {"asset_type": "background", "destination": "background.png"},
+            ]}, 0,
+        )
+        for index in range(2):
+            records, _ = asyncio.run(verify_due_applications(
+                state, [show], config, core, None, f"timeout-{index}", logging.getLogger("verification"),
+            ))
+            assert records[0]["status"] == ("pending" if not index else "partial")
+        assert [item["status"] for item in records[0]["artwork"]] == ["selected", "unverifiable"]
+    finally:
+        state.close()

@@ -21,6 +21,10 @@ _CACHE_UPSERT = """INSERT INTO provider_cache(provider, cache_key, payload, fetc
                      expires_at=excluded.expires_at"""
 
 
+def verification_artwork_key(item):
+    return f"{item.get('child_key') or ''}/{item['asset_type']}"
+
+
 def utc_now():
     return datetime.now(timezone.utc)
 
@@ -601,6 +605,22 @@ class Formula1State:
     ):
         current = now or utc_now()
         due_at = current + timedelta(hours=float(delay_hours))
+        previous = self.connection.execute(
+            "SELECT plex_rating_key, payload, due_at FROM application_verification_queue WHERE season_year=?",
+            (int(season_year),),
+        ).fetchone()
+        fresh = [dict(item, due_at=due_at.isoformat()) for item in payload.get("artwork", [])]
+        payload = {**payload, "artwork": fresh, "metadata_due": due_at.isoformat()}
+        if previous and previous["plex_rating_key"] == str(rating_key):
+            pending = json.loads(previous["payload"])
+            identities = {verification_artwork_key(item) for item in fresh}
+            payload["artwork"] = fresh + [
+                {**item, "due_at": item.get("due_at", previous["due_at"])}
+                for item in pending.get("artwork", [])
+                if verification_artwork_key(item) not in identities
+            ]
+            payload["unmatched_keys"] = sorted(set(pending.get("unmatched_keys", [])) - identities)
+            due_at = min(due_at, datetime.fromisoformat(previous["due_at"]))
         with self.connection:
             self.connection.execute(
                 """INSERT INTO application_verification_queue(
@@ -632,6 +652,13 @@ class Formula1State:
             value["payload"] = json.loads(value["payload"])
             values.append(value)
         return values
+
+    def save_application_verification_progress(self, season_year, payload, due_at):
+        with self.connection:
+            self.connection.execute(
+                "UPDATE application_verification_queue SET payload=?, due_at=? WHERE season_year=?",
+                (json.dumps(payload, sort_keys=True), due_at, int(season_year)),
+            )
 
     def complete_application_verification(self, season_year):
         with self.connection:

@@ -81,6 +81,7 @@ class Formula1Summary(TypedDict):
     branding_warnings: int
     verification_applied: int
     verification_partial: int
+    verification_artwork_pending: int
     verification_report: str | None
     artwork_upgraded: int
     artwork_upgrade_skipped: int
@@ -351,6 +352,7 @@ async def run_formula1_extension(
         "branding_warnings": 0,
         "verification_applied": 0,
         "verification_partial": 0,
+        "verification_artwork_pending": 0,
         "verification_report": None,
         "artwork_upgraded": 0,
         "artwork_upgrade_skipped": 0,
@@ -381,6 +383,8 @@ async def run_formula1_extension(
             state, discovered_shows, config, core_config, session, run_id, detail_logger
         )
         for row in verification_records:
+            if row["status"] == "pending":
+                continue
             config["_native_observations"].append((
                 {"component": "formula1", "library_uuid": section_identity(sections),
                  "title": f"Formula 1 ({row.get('season_year')})", "rating_key": row.get("plex_rating_key")},
@@ -389,8 +393,11 @@ async def run_formula1_extension(
         summary["verification_applied"] = sum(
             record.get("status") == "applied" for record in verification_records
         )
-        summary["verification_partial"] = (
-            len(verification_records) - summary["verification_applied"]
+        summary["verification_partial"] = sum(
+            record.get("status") in {"partial", "unverifiable"} for record in verification_records
+        )
+        summary["verification_artwork_pending"] = sum(
+            record.get("artwork_remaining", 0) for record in verification_records
         )
         summary["verification_report"] = (
             str(verification_report) if verification_report else None
@@ -426,6 +433,7 @@ async def run_formula1_extension(
                 poster_references = {}
                 circuit_paths = {}
                 artwork_changed = False
+                changed_artwork = set()
                 for round_number in sorted({item.round_number for item in show.episodes}):
                     race = race_by_round[round_number]
                     destination = (
@@ -450,6 +458,7 @@ async def run_formula1_extension(
                         else:
                             summary["artwork_updated"] += 1
                         artwork_changed = True
+                        changed_artwork.add((f"season:{round_number}", "poster"))
                     elif action == "adopt":
                         if not dry_run:
                             state.save_artwork(
@@ -504,6 +513,16 @@ async def run_formula1_extension(
                                 for record in upgrade.records
                             )
                             artwork_changed |= upgrade.changed
+                            changed_artwork.update(
+                                (f"episode:{round_number}:{episode_number}", "poster")
+                                for (round_number, episode_number), action in upgrade.episode_actions.items()
+                                if action in {"create", "update"}
+                            )
+                            changed_artwork.update(
+                                ("", record["lane"].removeprefix("show_"))
+                                for record in upgrade.records
+                                if record["status"] == "upgraded" and record["lane"] in {"show_poster", "show_background"}
+                            )
                         rotation = await run_show_artwork_rotation(
                             session,
                             state,
@@ -580,6 +599,8 @@ async def run_formula1_extension(
                                     for episode_number, value in actions.items()
                                 )
                         for (round_number, episode_number), action in episode_actions.items():
+                            if action in {"create", "update"}:
+                                changed_artwork.add((f"episode:{round_number}:{episode_number}", "poster"))
                             if action == "create":
                                 summary["episode_artwork_created"] += 1
                             elif action == "update":
@@ -625,7 +646,7 @@ async def run_formula1_extension(
                         if rotation.issue:
                             issues.append(f"Show artwork: {show.title}: {rotation.issue}")
                         write_attribution_reports(state, config)
-                        artwork_changed |= rotation.action in {
+                        rotation_changed = rotation.action in {
                             "rotated",
                             "restored",
                             "rerendered",
@@ -633,6 +654,9 @@ async def run_formula1_extension(
                             "restore-planned",
                             "rerender-planned",
                         }
+                        if rotation_changed:
+                            artwork_changed = True
+                            changed_artwork.update({("", "poster"), ("", "background")})
                         rotation_state = state.show_rotation(f"show:{show.year}")
                         rotation_source = (
                             rotation_state.get("source", {}) if rotation_state else {}
@@ -761,9 +785,12 @@ async def run_formula1_extension(
                                     },
                                 ]
                             )
-                        queue_application_verification(
-                            state, show, expected_entry, expected_artwork, config
-                        )
+                        if previous_title is not None:
+                            expected_artwork = [
+                                item for item in expected_artwork
+                                if (item["child_key"], item["asset_type"]) in changed_artwork
+                            ]
+                        queue_application_verification(state, show, expected_entry, expected_artwork, config)
                     if not dry_run:
                         state.bind_show(show.year, show.plex_rating_key, show.title)
                 if ordinary_scan and not dry_run:
@@ -836,6 +863,7 @@ async def run_formula1_extension(
                 "Source photo loads avoided: %d | Episode checksum reads avoided: %d | "
                 "Circuit facts resolved/missing: %d/%d | Circuit profiles resolved/missing: "
                 "%d/%d | Event mismatches: %d | Verification applied/partial: %d/%d | "
+                "Verification artwork pending: %d | "
                 "Pending schedules: %d | Event identities learned: %d | Cleanup files: %d | Issues: %d",
                 summary["libraries"],
                 summary["shows"],
@@ -860,6 +888,7 @@ async def run_formula1_extension(
                 summary["event_mismatches"],
                 summary["verification_applied"],
                 summary["verification_partial"],
+                summary["verification_artwork_pending"],
                 summary["schedules_pending"],
                 summary["event_identities_learned"],
                 summary["cleanup_removed"],
