@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from helper.config import BASE_CONFIG_DIR, mode_check
+from helper.config import BASE_CONFIG_DIR, DEFAULT_CONFIG, mode_check
 from helper.io import sha256_file
 from helper.reporting import retain_diagnostic_reports, write_diagnostic_report
 from helper.state_db import (
@@ -95,7 +95,9 @@ def quarantine_managed_asset(
             quarantine_path=destination,
             checksum=checksum,
             size_bytes=size_bytes,
-            retention_days=config.get("cleanup", {}).get("quarantine_days", 14),
+            retention_days=config.get("cleanup", {}).get(
+                "quarantine_days", DEFAULT_CONFIG["cleanup"]["quarantine_days"]
+            ),
         )
     except Exception:
         if not source.exists() and destination.exists():

@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import quote
 
 from helper.asset_registry import normalize_destination
-from helper.config import CACHE_DIR
+from helper.config import CACHE_DIR, DEFAULT_CONFIG
 from helper.logging import format_fields
 from helper.migration_snapshot import migration_snapshot
 from helper.report_identity import report_identity
@@ -3582,7 +3582,7 @@ def record_cleanup_quarantine(
     quarantine_path,
     checksum,
     size_bytes,
-    retention_days=14,
+    retention_days=DEFAULT_CONFIG["cleanup"]["quarantine_days"],
     season_number=None,
     reason="confirmed absent from Plex",
     path=None,

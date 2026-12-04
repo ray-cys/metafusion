@@ -61,7 +61,7 @@ cleanup:
   run_cleanup: false
   confirmation_scans: 2
   grace_hours: 48.0
-  quarantine_days: 14
+  quarantine_days: 7
   plex_remove_managed_artwork: false
 runtime:
   max_concurrency: 0

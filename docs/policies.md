@@ -398,7 +398,7 @@ cancelled. Both cancellation and completed changes are retained in SQLite
 cleanup history with Plex/TMDb/IMDb/TVDB identities where available.
 Cleanup moves checksum-proven managed artwork into recoverable quarantine
 and verifies the copy before removing the active file. The recorded recovery
-window defaults to 14 days and is configurable for newly quarantined files.
+window defaults to 7 days and is configurable for newly quarantined files.
 
 ### Kometa mode
 

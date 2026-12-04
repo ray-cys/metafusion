@@ -55,7 +55,7 @@ eligible sooner, and removal still waits for a qualifying full scan.
 ```text
 CLEANUP_CONFIRMATION_SCANS=2
 CLEANUP_GRACE_HOURS=48
-CLEANUP_QUARANTINE_DAYS=14
+CLEANUP_QUARANTINE_DAYS=7
 PLEX_CLEANUP_MANAGED_ARTWORK=False
 ```
 
@@ -92,10 +92,10 @@ folder mapped to `/config`. Files have generated names. The quarantine
 report lists their history IDs, and its JSON output includes the original
 and stored file paths.
 
-The recovery window defaults to 14 days. Set `cleanup.quarantine_days` in
+The recovery window defaults to seven days. Set `cleanup.quarantine_days` in
 the active YAML file, or pass `CLEANUP_QUARANTINE_DAYS` as a container
 environment variable. Use a whole number from 1 to 3650. For example,
-this setting gives newly quarantined artwork a seven-day recovery window:
+this setting makes the seven-day recovery window explicit:
 
 ```yaml
 cleanup:

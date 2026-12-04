@@ -195,6 +195,7 @@ def test_state_persists_metrics_provider_health_and_quarantine(tmp_path):
     rows = state_db.load_cleanup_quarantine(path=database)
     assert rows[0]["history_id"] == history_id
     assert rows[0]["status"] == "active"
+    assert datetime.fromisoformat(rows[0]["expires_at"]) == now + timedelta(days=7)
     assert state_db.load_cleanup_quarantine(
         statuses=["active", ""],
         history_id=history_id,
@@ -307,6 +308,7 @@ def test_quarantine_moves_and_restores_checksum_proven_artwork(
         base_dir=tmp_path / "config",
     )
     assert history_id == 42 and not source.exists()
+    assert recorded[0][1]["retention_days"] == 14
     stored = next((tmp_path / "config" / "quarantine" / "cleanup").iterdir())
     assert sha256_file(stored) == checksum
 

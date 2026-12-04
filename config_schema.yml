@@ -70,7 +70,7 @@ defaults:
     run_cleanup: false
     confirmation_scans: 2
     grace_hours: 48.0
-    quarantine_days: 14
+    quarantine_days: 7
     plex_remove_managed_artwork: false
   runtime:
     max_concurrency: 0
@@ -1084,7 +1084,7 @@ settings:
   - cleanup
   - quarantine_days
   converter: safe_int
-  env_example: '14'
+  env_example: '7'
   env_order: 105
 - name: PLEX_CLEANUP_MANAGED_ARTWORK
   section: Scheduling and processing
