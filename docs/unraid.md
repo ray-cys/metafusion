@@ -224,8 +224,8 @@ container.
 
 Quarantined artwork lives in `quarantine/cleanup` under the host appdata folder
 mapped to `/config`. Use the container console command
-`metafusion --cleanup-quarantine-report` to match an original artwork path to
-its stored file and history ID. Set `cleanup.quarantine_days` in the active YAML
+`metafusion --cleanup-quarantine-report` to get each history ID and expiry.
+Use the JSON output to match an original artwork path to its stored file. Set `cleanup.quarantine_days` in the active YAML
 file to adjust the recovery window for newly quarantined artwork. The
 [lifecycle guide](lifecycle-management.md#cleanup-quarantine-and-restoration)
 covers expiry, restoration, and the environment variable for environment-only

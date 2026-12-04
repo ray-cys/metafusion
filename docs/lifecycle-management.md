@@ -89,7 +89,8 @@ cleanup does not intentionally leave an untracked quarantined file.
 
 On Unraid, the host location is `quarantine/cleanup` under the appdata
 folder mapped to `/config`. Files have generated names. The quarantine
-report shows their original destinations and history IDs.
+report lists their history IDs, and its JSON output includes the original
+and stored file paths.
 
 The recovery window defaults to 14 days. Set `cleanup.quarantine_days` in
 the active YAML file, or pass `CLEANUP_QUARANTINE_DAYS` as a container
@@ -106,7 +107,8 @@ when it enters quarantine. Existing files keep their recorded expiry if
 you change the setting. The separate grace period controls when a missing
 Plex item first becomes eligible for cleanup.
 
-Generate the paired text/JSON inventory without contacting Plex:
+Generate the inventory without contacting Plex. The configured report format
+controls whether MetaFusion writes text, JSON, or both:
 
 ```bash
 metafusion --cleanup-quarantine-report

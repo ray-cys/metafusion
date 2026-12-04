@@ -397,7 +397,7 @@ TMDb/IMDb/TVDb/Plex identity fields. Choose either or both with `REPORT_FORMAT`.
 | `/config/reports/upgrade-canary-*.txt` | `--upgrade-canary-report`; the automatic check stores details in SQLite without creating files |
 | `/config/reports/run-history-*.txt` | `--run-history` |
 | `/config/reports/schedule-advice-*.txt` | `--schedule-advice` |
-| `/config/reports/cleanup-quarantine-*.txt` | `--cleanup-quarantine-report`, restore, or purge. Shows the history ID, original and quarantine paths, status, and recorded expiry. |
+| `/config/reports/cleanup-quarantine-*.txt` | `--cleanup-quarantine-report`, restore, or purge. Shows the history ID, status, and recorded expiry. The JSON output includes the original and quarantine paths. |
 
 `REPORT_FORMAT` controls conventional diagnostic output: `text`, `json`, or
 `both` (the default). `REPORT_RETENTION` keeps the newest logical reports
