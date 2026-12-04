@@ -125,7 +125,7 @@ creating the two required user credentials.
 | `RUN_CLEANUP` | `False` | Enable guarded full-scan cleanup. Always test with dry-run. |
 | `CLEANUP_CONFIRMATION_SCANS` | `2` | Require this many separate authoritative full scans to confirm an absence before cleanup becomes eligible. |
 | `CLEANUP_GRACE_HOURS` | `48` | Keep a cleanup candidate pending for at least this many hours after first detection. |
-| `CLEANUP_QUARANTINE_DAYS` | `14` | Retain checksum-proven artwork removed by automated cleanup before automatic purge. |
+| `CLEANUP_QUARANTINE_DAYS` | `14` | Recovery window for newly quarantined artwork, from 1 to 3650 whole days. The YAML key is `cleanup.quarantine_days`. Existing expiry dates are preserved. |
 | `PLEX_CLEANUP_MANAGED_ARTWORK` | `False` | Plex mode only. Opt in to quarantining exact checksum-proven MetaFusion-owned local artwork for confirmed stale items; state-only cleanup remains the default. |
 
 ## Policy controls

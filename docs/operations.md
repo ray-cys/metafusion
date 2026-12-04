@@ -526,8 +526,10 @@ verified inventory still contains those titles.
 
 Real cleanup moves eligible checksum-proven managed artwork to
 `/config/quarantine/cleanup` instead of deleting it immediately. The default
-14-day retention is controlled by `CLEANUP_QUARANTINE_DAYS`; expired matching
-files are purged during later cleanup runs or with `--cleanup-purge`. See
+14-day retention for new entries is controlled by `CLEANUP_QUARANTINE_DAYS`.
+The settings in effect when a file is quarantined determine its stored expiry.
+Expired matching files are purged during eligible cleanup runs or with
+`--cleanup-purge`. See
 [cleanup quarantine and restoration](lifecycle-management.md#cleanup-quarantine-and-restoration).
 
 Cleanup uses the same outcome-oriented logging style as metadata and artwork.

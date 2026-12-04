@@ -397,7 +397,7 @@ TMDb/IMDb/TVDb/Plex identity fields. Choose either or both with `REPORT_FORMAT`.
 | `/config/reports/upgrade-canary-*.txt` | `--upgrade-canary-report`; the automatic check stores details in SQLite without creating files |
 | `/config/reports/run-history-*.txt` | `--run-history` |
 | `/config/reports/schedule-advice-*.txt` | `--schedule-advice` |
-| `/config/reports/cleanup-quarantine-*.txt` | `--cleanup-quarantine-report`, restore, or purge |
+| `/config/reports/cleanup-quarantine-*.txt` | `--cleanup-quarantine-report`, restore, or purge. Shows the history ID, original and quarantine paths, status, and recorded expiry. |
 
 `REPORT_FORMAT` controls conventional diagnostic output: `text`, `json`, or
 `both` (the default). `REPORT_RETENTION` keeps the newest logical reports
@@ -513,8 +513,7 @@ direct TMDb ordering, a unique exact Plex TMDb episode GUID can recover an
 episode from a different slot in an inspected season. When the provider's
 catalogue contains a neighboring season that the run has yet to inspect, the
 existing per-run and per-show request limits can be used to check that season.
-Duplicate IDs and
-occupied slots with unclear Plex evidence stay protected. Output keeps Plex
+Duplicate IDs and occupied slots with unclear Plex evidence stay protected. Output keeps Plex
 numbering and records the actual TMDb source slot.
 
 On a trusted full movie scan MetaFusion can move an artwork ownership claim when Plex recreates an item under a new rating key. The server, library, TMDb identity, unique live destination, and file checksum must agree. The transfer changes SQLite ownership only. Edited files and competing editions remain protected. A verified removal of the competing claim can also close an old collision in `findings-latest.json`. The export counts unavailable provider fields separately under `provider_field_gaps`.
@@ -534,8 +533,3 @@ The Coverage line and findings snapshot show eligible posters, the number sample
 On ordinary Kometa and Plex runs, the adaptive rotating sample queues a missing movie, series, or season poster in SQLite when its destination belongs to that exact Plex library, item, and artwork type. The next eligible run can select that output even when its upgrade interval is weeks away. A repair-only season check targets the affected season and leaves the normal season upgrade schedule intact. No extra setting or command is required.
 
 The queue survives container restarts. Up to eight queued destinations per library are considered per run. If a checked destination is still missing after an attempt, the repair queue waits 24 hours before trying it again. A nonempty regular file at the managed destination clears the finding on verification. A later deletion can start the same cycle again. Manually restored files, changed destinations, excluded outputs, and unreadable or unexpected file types are protected. An empty file is reported for inspection.
-
-Plex readback reports outputs awaiting their first check separately from
-outputs with consecutive differences. For repeated differences, the run log
-names the field or artwork output, Plex rating key and age. A failed or
-unverifiable provider check breaks the consecutive-difference count.

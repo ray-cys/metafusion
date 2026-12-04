@@ -40,10 +40,17 @@ with relevant Plex/provider IDs, destination, checksum, action, and reason.
 
 ## Cleanup confirmation, grace, and history
 
-Cleanup requires a verified full inventory for the affected library. A sibling library may run incrementally. Shared outputs require complete inventory or unique ownership with the sibling inventory protected. Global quarantine expiry waits for a complete cleanup scope. A missing
-item is recorded as pending, not immediately deleted. Defaults require two
-separate full scans and 48 hours from first detection. A returning item cancels
-the candidate:
+Cleanup requires a verified full inventory for the affected library. A sibling
+library may run incrementally. Shared outputs require complete inventory or
+unique ownership with the sibling inventory protected. The full Plex title
+list protects live items even when provider processing selects a subset.
+Season and episode removal requires verified child inventory for that show.
+Global quarantine expiry waits for a complete cleanup scope.
+
+Cleanup records an absence as a pending candidate. The default requires two
+separate full scans and 48 hours from the first recorded absence. A returning
+item cancels the candidate. A shorter grace period can make a candidate
+eligible sooner, and removal still waits for a qualifying full scan.
 
 ```text
 CLEANUP_CONFIRMATION_SCANS=2
@@ -80,7 +87,25 @@ still matches MetaFusion ownership. The quarantine copy is verified before the
 original is removed. A database failure triggers restoration of the source, so
 cleanup does not intentionally leave an untracked quarantined file.
 
-Active files are retained for `CLEANUP_QUARANTINE_DAYS` (14 by default).
+On Unraid, the host location is `quarantine/cleanup` under the appdata
+folder mapped to `/config`. Files have generated names. The quarantine
+report shows their original destinations and history IDs.
+
+The recovery window defaults to 14 days. Set `cleanup.quarantine_days` in
+the active YAML file, or pass `CLEANUP_QUARANTINE_DAYS` as a container
+environment variable. Use a whole number from 1 to 3650. For example,
+this setting gives newly quarantined artwork a seven-day recovery window:
+
+```yaml
+cleanup:
+  quarantine_days: 7
+```
+
+Add the key to the existing `cleanup` section. Each file's expiry is recorded
+when it enters quarantine. Existing files keep their recorded expiry if
+you change the setting. The separate grace period controls when a missing
+Plex item first becomes eligible for cleanup.
+
 Generate the paired text/JSON inventory without contacting Plex:
 
 ```bash
@@ -101,8 +126,9 @@ Restoration returns the artwork file only; it does not recreate deleted Plex
 media or stale MetaFusion state. If the item exists in Plex, its next eligible
 scan rebuilds current state and applies the configured artwork policy.
 
-Expired records are purged automatically during a later real cleanup. They can
-also be purged explicitly:
+Expired records are purged during a later eligible full cleanup. A held
+or partial inventory defers the automatic purge. To check all expired
+quarantine records explicitly, run:
 
 ```bash
 metafusion --cleanup-purge

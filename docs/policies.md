@@ -382,9 +382,13 @@ Restore normal incremental settings after the test.
 A verified full Movies scan can authorize movie cleanup while TV runs incrementally, and vice versa. When another library of the same type is incremental or excluded,
 MetaFusion protects its Plex inventory and limits cleanup to verified owners
 in the scanned libraries. If that inventory is unavailable, the affected type
-is deferred. See [cleanup scope and ownership](lifecycle-management.md#when-another-library-of-the-same-type-is-excluded). Cleanup is skipped when there is a missing library,
-incomplete season/episode inventory, item failure, invalid YAML, write failure,
-incremental-only run, or targeted run.
+is deferred. See [cleanup scope and ownership](lifecycle-management.md#when-another-library-of-the-same-type-is-excluded).
+Cleanup uses the verified full title list even when only a subset needs
+provider processing. If a show's child inventory is incomplete, cleanup
+holds its season and episode removals until it has verified evidence.
+Incremental-only and targeted runs skip cleanup. Missing libraries,
+failed inventories, and invalid or unwritable output can prevent cleanup
+for the affected scope.
 
 An absence first becomes a durable pending candidate. By default, deletion
 requires two distinct authoritative full scans and a 48-hour grace period
@@ -392,9 +396,9 @@ requires two distinct authoritative full scans and a 48-hour grace period
 one job count once. If the item returns before eligibility, the candidate is
 cancelled. Both cancellation and completed changes are retained in SQLite
 cleanup history with Plex/TMDb/IMDb/TVDB identities where available.
-Checksum-proven managed artwork is moved to a 14-day recoverable quarantine,
-not permanently deleted at cleanup time. The copy is verified before the
-active destination is removed.
+Cleanup moves checksum-proven managed artwork into recoverable quarantine
+and verifies the copy before removing the active file. The recorded recovery
+window defaults to 14 days and is configurable for newly quarantined files.
 
 ### Kometa mode
 

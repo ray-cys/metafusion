@@ -131,9 +131,9 @@ MetaFusion queues changed, verifiable metadata and downloaded or upgraded artwor
 
 MetaFusion verifies each changed field against the generated YAML at the correct movie, show, season or episode. A manually managed studio or genre can differ while a changed summary still confirms. Each field and artwork destination has its own first-check time and retry schedule. Older queue records retain their deadlines; a legacy record without field names expands to the verifiable fields in that YAML entry.
 
-The budget is shared across libraries: up to four groups of due work in a five-second observation window per job. Due fields on the same Plex node share one group and one response. Episode checks within one observation window also reuse successful show and season listings. Each episode still gets its own verification. Artwork destinations are budgeted separately. No due work means no readback requests. Mismatches and unavailable results retry after 2, 4, 8, 16, then 24 hours. A Plex outage leaves work pending. Updating a poster does not postpone a summary check.
+The budget is shared across libraries: up to four groups of due work in a five-second observation window per job. Due fields on the same Plex node share one group and one response. Episode checks within one observation window also reuse successful show and season listings. Each episode still gets its own verification. Each artwork destination uses its own group in the same budget. No due work means no readback requests. Mismatches and unavailable results retry after 2, 4, 8, 16, then 24 hours. A Plex outage leaves work pending. Updating a poster does not postpone a summary check.
 
-The final summary shows **Confirmed**, **Different in Plex** and **Unverifiable** for outputs observed during this run. **Due remaining** counts pending outputs whose deadline has passed, including work held by inventory safeguards. **Pending outputs** also includes outputs waiting for their grace period or retry time. **Oldest pending age** measures minutes since the oldest outstanding output was written, across the libraries included in the readback summary. Confirmation counters count fields and artwork destinations, so a single Plex response can confirm multiple fields. A pending result does not establish whether Kometa ran.
+The final summary shows **Confirmed**, **Different in Plex** and **Unverifiable** for outputs observed during this run. **Due remaining** counts pending outputs whose deadline has passed, including work held by inventory safeguards. **Pending outputs** also includes outputs waiting for their grace period or retry time. **Awaiting first check** counts recently queued outputs still waiting for their first deadline. **Repeated differences** counts outputs with at least two consecutive differences. The log lists up to five oldest repeated differences with the Plex rating key, field or artwork output, and age. An unverifiable check resets the consecutive-difference count. **Oldest pending age** measures minutes since the oldest outstanding output was written, across the libraries included in the readback summary. Confirmation counters count fields and artwork destinations, so a single Plex response can confirm multiple fields. A pending result does not establish whether Kometa ran.
 
 Run an immediate, broader read-only audit when needed:
 
@@ -323,8 +323,12 @@ TMDb change-aware rechecks still read the inclusive change window. A
 successful refresh can be reused for six hours. Reuse across midnight UTC
 requires a complete, dated change record for the same TMDb title. Newer
 evidence, incomplete evidence across midnight, or an expired or unavailable
-cache entry calls for a fresh lookup. The performance log reports TMDb
-change-feed time separately from Plex inventory time.
+cache entry calls for a fresh lookup. For a window crossing adjacent UTC
+dates, the active date is fetched live. A complete snapshot of the closed
+date can be reused for up to eight hours if it was fetched at least two hours
+after UTC midnight. The change-aware recheck log
+reports closed pages reused, and the performance log separates change-feed
+time from Plex inventory time.
 
 The performance log reports each Plex inventory pass separately. Discovery
 fetches lightweight records for library scope and cleanup decisions. Processing

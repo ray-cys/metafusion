@@ -220,6 +220,17 @@ and schedule active. Changes to Unraid template variables, mappings, timezone,
 `PUID`, or `PGID` still require applying the template and recreating the
 container.
 
+### Artwork quarantine
+
+Quarantined artwork lives in `quarantine/cleanup` under the host appdata folder
+mapped to `/config`. Use the container console command
+`metafusion --cleanup-quarantine-report` to match an original artwork path to
+its stored file and history ID. Set `cleanup.quarantine_days` in the active YAML
+file to adjust the recovery window for newly quarantined artwork. The
+[lifecycle guide](lifecycle-management.md#cleanup-quarantine-and-restoration)
+covers expiry, restoration, and the environment variable for environment-only
+setups.
+
 ### Environment-only setup
 
 No YAML file is required. MetaFusion does not create one automatically. Keep
