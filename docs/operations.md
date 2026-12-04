@@ -489,6 +489,12 @@ new work is preserved or skipped during the cooldown, then a single half-open
 probe decides whether the circuit closes. Identical concurrent TMDb requests
 share one in-flight request, response, and cache write.
 
+INFO shows starting and final lane limits, slowdowns, and circuit recovery.
+Routine healthy increases and lane timing details are at DEBUG. A circuit
+opening remains a warning. The INFO performance line names the slowest
+measured stage, TMDb cache hit rate, and key provider totals. Detailed endpoint
+timings, cache statistics, and measured response sizes are at DEBUG.
+
 TMDb, Fanart.tv, and Plex circuit failure counts and unexpired cooldowns are
 retained across scheduled jobs. Connector identities are one-way hashes; URLs,
 tokens, API keys, response bodies, and metadata values are not stored. An
@@ -541,7 +547,9 @@ At the normal INFO level, each affected title receives one consolidated
 separates stale title/season/episode scope, cache and Kometa YAML entries,
 managed artwork quarantined, protected artwork preserved, unchanged valid artwork,
 and failures. On full runs, the scope lines identify excluded libraries and
-show the pending record count for each media type. A retained ownership record
+show the pending record count for each media type. The total also shows how
+many candidates still need another authoritative scan or remain in the grace
+period. A candidate can be waiting for both. A retained ownership record
 allows checksum verification after disabled artwork is enabled again. Use
 `metafusion --cleanup-history-report` to inspect the pending reason. Dry-run state/YAML removals are listed as `Would remove`, while
 managed artwork is listed as `Would quarantine`.
@@ -734,17 +742,23 @@ uses `Source: TMDb` with `Target: Kometa YAML` or `Target: Plex`; artwork names
 TMDb, Fanart.tv, or Plex and targets Kometa assets or Plex local media.
 `Field coverage` describes populated expected fields; it does not decide the
 update outcome. A 100% record that genuinely changed remains `INFO` and names
-the changed field categories. An unchanged 100% record remains `DEBUG`; every
-unchanged record below 100% is promoted to `INFO` with its missing percentage
-so incomplete movie and TV records are not hidden during a normal run.
+the changed field categories. Stable unchanged metadata stays at `DEBUG`.
+The first observed gap or a later improvement can be logged at INFO. A
+coverage regression is a warning.
 
 Routine accepted identities, successful mappings, unchanged/preserved checks,
 provider requests, cache details, and internal API batches remain at `DEBUG`.
+Each evaluated item has a searchable DEBUG record with its Plex rating key
+and planned work. Items skipped before evaluation contribute to library totals.
 Missing or deferred outcomes are warnings and failed outcomes are errors.
 Season-poster warnings name the missing Plex season and summarize the provider
-attempts. One final summary combines only the libraries processed by that run.
-Metadata and every enabled artwork lane have separate schedule and result
-lines. Schedule states are mutually exclusive and always reconcile with the
+attempts. A mapping issue that leads to partial metadata is visible in the
+item's metadata outcome. The underlying mapping evidence is at DEBUG.
+INFO shows library sections, periodic progress on long jobs, and an
+outcome-first summary. Metadata and artwork totals are shown by library.
+The detailed artwork scheduling table is at DEBUG, and INFO flags missing
+outcomes or checks that found unreadable files. Metadata and artwork have
+separate scheduling states. Schedule states are mutually exclusive and always reconcile with the
 reported destination count:
 
 | State | Metadata meaning | Artwork meaning |

@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import hashlib
+import logging
 import math
 import stat
 import time
@@ -39,6 +40,7 @@ from helper.logging import (
     log_code_label,
     log_item_outcomes,
     log_processing_event,
+    log_section,
 )
 from helper.managed_poster_repair import repair_paths
 from helper.performance import tracker_for
@@ -824,6 +826,10 @@ async def process_item(
             absent=artwork_file_counts.get("absent", 0),
             unreadable=artwork_file_counts["unreadable"],
         )
+    log_processing_event(
+        "processing_item_evaluated", library_name=library_name, full_title=full_title,
+        rating_key=meta.get("ratingKey"), work=", ".join(log_code_label(reason) for reason in sorted(work_reasons or ())) or "Configured work",
+    )
     log_item_outcomes(
         library_name,
         full_title,
@@ -995,6 +1001,7 @@ async def process_library(
                 library_uuid,
                 started_items,
             )
+        log_section(logging.getLogger(), "Processing", library_name)
         log_processing_event(
             "processing_library_items",
             library_name=library_name,
@@ -1634,20 +1641,15 @@ async def process_library(
         for planned in planned_items:
             queue.put_nowait(planned)
         processed_items = len(metadata_errors)
-        plex_progress = None
+        library_progress = None
         progress_task = None
-        if (
-            total_items
-            and mode_check(config, "plex")
-            and feature_flags.get("plex_metadata", False)
-        ):
-            plex_progress = PlexMetadataProgress(library_name, total_items)
-            plex_progress.start()
+        direct_plex_progress = mode_check(config, "plex") and feature_flags.get("plex_metadata", False)
+        if total_items:
+            library_progress = PlexMetadataProgress(library_name, total_items, direct_plex=direct_plex_progress)
+            library_progress.start()
 
-        def update_plex_progress(*, force=False):
-            if plex_progress is None:
-                return False
-            return plex_progress.update(
+        def update_library_progress(*, force=False):
+            library_progress.update(
                 processed_items,
                 changed=meta_upgraded,
                 api_batches=plex_metadata_writes,
@@ -1660,15 +1662,15 @@ async def process_library(
             check_seconds = max(
                 1.0,
                 min(
-                    plex_progress.minimum_seconds,
-                    plex_progress.heartbeat_seconds,
+                    library_progress.minimum_seconds,
+                    library_progress.heartbeat_seconds,
                 ),
             )
             while processed_items < total_items:
                 await asyncio.sleep(check_seconds)
                 if processed_items >= total_items:
                     return
-                update_plex_progress()
+                update_library_progress()
 
         async def worker():
             nonlocal processed_items
@@ -1683,14 +1685,15 @@ async def process_library(
                     item_errors.append((_item_failure_label(planned.item), error))
                 finally:
                     processed_items += 1
-                    update_plex_progress(force=processed_items >= total_items)
+                    if processed_items < total_items or direct_plex_progress:
+                        update_library_progress(force=processed_items >= total_items)
                     queue.task_done()
 
         workers = [
             asyncio.create_task(worker())
             for _ in range(min(max_concurrency, total_items))
         ]
-        if plex_progress is not None:
+        if library_progress is not None:
             progress_task = asyncio.create_task(progress_heartbeat())
         worker_cancelled = False
         try:
@@ -1912,6 +1915,11 @@ async def process_library(
                 "status": "failed" if item_errors else "success",
             }
 
+        log_processing_event(
+            "processing_library_finished", library_name=library_name, checked=processed_items,
+            created=meta_downloaded, updated=meta_upgraded, partial=meta_partial,
+            failed=meta_failed + len(item_errors),
+        )
         if item_errors:
             raise LibraryProcessingError(
                 f"{len(item_errors)} of {total_items} items failed in {library_name}; "

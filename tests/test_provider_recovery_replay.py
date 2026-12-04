@@ -184,7 +184,7 @@ def test_rate_limited_partial_season_does_not_erase_prior_provider_evidence(monk
     assert counters["tmdb_rate_limits"] == 1
     assert counters["tmdb_refresh_attempts_episode_conflict"] == 3
     assert counters["tmdb_refresh_bytes_episode_conflict"] >= 101
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         log_performance_summary(logging.getLogger(__name__), tracker)
     assert "TMDb forced refresh cost | Trigger: Episode conflicts | Attempts: 3" in caplog.text
 

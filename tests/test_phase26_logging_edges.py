@@ -471,7 +471,11 @@ def test_storage_helpers_tolerate_os_errors_and_missing_mounts(monkeypatch, tmp_
     assert app_logging._storage_mounts({"settings": {"mode": "kometa"}}) == []
 
 
-def test_attention_summary_keeps_metadata_failures_and_missing_files_separate(monkeypatch):
+@pytest.mark.parametrize(("run_failed", "outcome"), [
+    (False, "Completed with items to review"),
+    (True, "Failed"),
+])
+def test_attention_summary_keeps_metadata_failures_and_missing_files_separate(monkeypatch, run_failed, outcome):
     monkeypatch.setattr(app_logging, "_storage_mounts", lambda config: [])
     logger = CaptureLogger()
     reason = "Episode mapping unresolved: S01E04, S01E05"
@@ -488,13 +492,17 @@ def test_attention_summary_keeps_metadata_failures_and_missing_files_separate(mo
               "file_counts_by_type": {"season_checked": 806, "season_present": 805, "season_unreadable": 1}}
     app_logging.log_final_summary(logger, 3, {"TV": {"library_type": "tv", "total_items": 1,
         "library_summary": counts}}, {}, None, None, ["TV"], [{"title": "TV"}],
-        {"settings": {}, "_scan_summary": [("TV", "incremental", "none", "none", "2026-12-02T11:35:00+00:00", "")]},
+        {"settings": {}, "_summary_run_failed": run_failed, "_scan_summary": [("TV", "incremental", "none", "none", "2026-12-02T11:35:00+00:00", "")]},
         {"metadata_basic": True, "season": True})
     info = [message for level, message in logger.records if level == "info"]
+    assert any(f"[Summary] Run | {outcome} |" in line for line in info)
     assert info.index("[Summary] Needs attention") < info.index("[Summary] Metadata · Kometa YAML")
     assert any("Example | " + reason in line for line in info)
     assert any("Planned outcomes missing: 1" in line for line in info)
-    assert any(line.split()[-10:] == ["816", "807", "9", "806", "0", "806", "805", "0", "1", "0"] for line in info)
+    debug = [message for level, message in logger.records if level == "debug"]
+    assert any(line.split()[-10:] == ["816", "807", "9", "806", "0", "806", "805", "0", "1", "0"] for line in debug)
+    assert any("Artwork | TV | Written: 0 | Checked: 806 | Present: 805 | Absent: 0 | Failed: 0" in line for line in info)
+    assert not any("In inventory" in line for line in info)
     assert not any("Metadata schedule |" in line for line in info)
 
 

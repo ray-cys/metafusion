@@ -223,8 +223,11 @@ def test_regular_tv_cleanup_reserves_sports_library(monkeypatch, tmp_path):
     monkeypatch.setattr(metafusion, "process_library", process)
     monkeypatch.setattr(metafusion, "cleanup_scopes", protect)
     monkeypatch.setattr(metafusion, "cleanup_title_orphans", cleanup)
+    tracker = metafusion.PerformanceTracker()
+    monkeypatch.setattr(metafusion, "tracker_for", lambda _config: tracker)
     asyncio.run(metafusion.metafusion_main(_config(tmp_path, full_scan=True), LOG))
     assert sampled == [tv]
+    assert "formula1_processing" in tracker.snapshot()["durations"]
 
 
 def test_core_quarantine_skips_sports_owner(monkeypatch, tmp_path):

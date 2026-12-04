@@ -437,7 +437,8 @@ def test_cleanup_requires_distinct_scans_and_plex_artwork_opt_in(monkeypatch, tm
             safe_library_types={"movie"},
         )
     )
-    assert first.candidates_pending == 1
+    assert first.candidates_pending == first.pending_confirmations == 1
+    assert first.pending_grace == 0
     assert poster.exists() and "movie:plex:10" in cache
 
     second = asyncio.run(

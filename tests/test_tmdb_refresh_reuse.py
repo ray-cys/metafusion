@@ -215,7 +215,8 @@ def test_detail_timing_counts_network_attempts_by_resource(monkeypatch, caplog):
 
     asyncio.run(run())
     tracker.record_episode_gap_item(True, 1.2)
-    with caplog.at_level(logging.INFO):
+    tracker.add_duration("library_processing", 2.0)
+    with caplog.at_level(logging.DEBUG):
         log_performance_summary(logging.getLogger("test"), tracker)
     assert (
         "Movies: 0.50s across 1 attempts | TV shows: 0.50s across 1 attempts | "
@@ -223,6 +224,9 @@ def test_detail_timing_counts_network_attempts_by_resource(monkeypatch, caplog):
     ) in caplog.text
     assert "Shows: 1 | Show processing time: 1.20s | TV season fetches: 1 | TV season fetch time: 0.50s" in caplog.text
     assert "Episode fetches: 1 | Episode fetch time: 0.50s" in caplog.text
+    info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert any("Slowest measured stage: Library processing (2.0s)" in message for message in info_messages)
+    assert not any("Movies: 0.50s across 1 attempts" in message for message in info_messages)
 
 
 def test_shrunk_season_variants_reuse_only_compatible_responses(monkeypatch):
@@ -279,7 +283,7 @@ def test_artwork_response_observation_survives_cache_and_refresh_records_reason(
         )
         assert observed["_metafusion_observation"] != cached["_metafusion_observation"]
         assert config["_performance_tracker"].snapshot()["counters"]["tmdb_refresh_reason_artwork"] == 1
-        with caplog.at_level(logging.INFO):
+        with caplog.at_level(logging.DEBUG):
             log_performance_summary(logging.getLogger(), config["_performance_tracker"])
         assert "TMDb forced refresh triggers" in caplog.text
         assert "Artwork confirmation: 1" in caplog.text

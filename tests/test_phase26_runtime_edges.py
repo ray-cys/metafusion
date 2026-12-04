@@ -166,12 +166,15 @@ def test_lane_half_open_collision_and_adjustment_messages(caplog):
         controller._record_adjustment("tmdb", 2, 2, "circuit_closed")
         controller._record_adjustment("tmdb", 2, 3, "healthy_window")
 
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         asyncio.run(run())
     assert "circuit opened" in caplog.text
     assert "circuit closed" in caplog.text
     assert "Lane: TMDb" in caplog.text
-    assert "Previous limit: 2 | Current limit: 3 | Reason: Recent requests were healthy" in caplog.text
+    [adjustment] = [r for r in caplog.records if "Recent requests were healthy" in r.message]
+    assert "Previous limit: 2 | Current limit: 3" in adjustment.message
+    assert adjustment.levelno == logging.DEBUG
+    assert next(r for r in caplog.records if "circuit opened" in r.message).levelno == logging.WARNING
 
 
 def _incremental_config():

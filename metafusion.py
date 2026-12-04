@@ -1215,6 +1215,7 @@ async def metafusion_main(config, logger):
                     for library in all_libraries
                     if library.get("title") not in formula1_names
                 ]
+                formula1_started = time.monotonic()
                 try:
                     config["_formula1_summary"] = await run_formula1_extension(
                         formula1_sections,
@@ -1227,6 +1228,9 @@ async def metafusion_main(config, logger):
                     raise
                 except Exception as error:
                     failures.append(f"Formula 1: {error}")
+                finally:
+                    if formula1_tracker := tracker_for(config):
+                        formula1_tracker.add_duration("formula1_processing", time.monotonic() - formula1_started)
             targeted = bool(execution.get("targeted"))
             explain_selection = bool(execution.get("explain_selection"))
             config["_verified_movie_destinations"] = {}
@@ -2019,6 +2023,7 @@ async def metafusion_main(config, logger):
             await verify_changed(config, successful_sections, section_inventory_records, session, logger)
             config.pop("_readback_documents", None)
             elapsed_time = (datetime.now().astimezone() - start_time).total_seconds()
+            config["_summary_run_failed"] = bool(failures)
             log_final_summary(
                 logger,
                 elapsed_time,

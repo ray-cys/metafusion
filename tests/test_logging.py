@@ -545,6 +545,22 @@ def test_plex_progress_rate_limits_items_and_emits_heartbeat_and_final():
     )
 
 
+def test_library_progress_reports_one_info_heartbeat_without_plex_counters(caplog):
+    import logging
+
+    now = [0.0]
+    logger = logging.getLogger("library-progress-test")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        progress = PlexMetadataProgress("TV Shows", 400, logger=logger, clock=lambda: now[0], direct_plex=False)
+        assert progress.start()
+        assert caplog.records == []
+        now[0] = 60
+        assert progress.update(10, changed=0, api_batches=0, unchanged=0, failed=0)
+    assert [record.message for record in caplog.records] == [
+        "[Processing] TV Shows | Progress | Checked: 10/400 (2.5%)"
+    ]
+
+
 def test_banner_supports_logger_and_console_and_malformed_events_are_safe(capsys):
     class CaptureLogger:
         def __init__(self):

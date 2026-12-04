@@ -2108,6 +2108,7 @@ def test_malformed_primary_episode_values_preserve_yaml_and_recover_verified_tex
 
 @pytest.mark.parametrize("mode", ["kometa", "plex"])
 def test_conflicting_tmdb_slots_preserve_metadata_and_other_episodes_update(monkeypatch, tmp_path, caplog, mode):
+    caplog.set_level("DEBUG")
     unique = {"id": 402, "episode_number": 2, "name": "Verified episode",
               "air_date": "2021-02-01", "overview": "Verified summary"}
 
@@ -2149,7 +2150,8 @@ def test_conflicting_tmdb_slots_preserve_metadata_and_other_episodes_update(monk
     assert episodes[3]["title"] == "Mapped independently"
     assert result["metadata_pending_count"] == 0
     assert result["metadata_failure_reason"] == "Conflicting TMDb episode records: S01E01"
-    assert "TMDb episode IDs: 401, 405" in caplog.text
+    [mapping] = [record for record in caplog.records if "TMDb episode IDs: 401, 405" in record.message]
+    assert mapping.levelname == "DEBUG"
     conflicts = [event for event in config["_native_observations"] if event[2] == "tmdb_slot_conflict"]
     assert len(conflicts) == 1
     subject, _, _, resolved, details = conflicts[0]

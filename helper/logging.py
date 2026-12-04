@@ -643,6 +643,8 @@ def log_processing_event(event, logger=None, **kwargs):
         "processing_no_item": "[Processing] No item found. Skipping...",
         "processing_unsupported_type": "[Processing] Unsupported library type for {full_title}. Skipping...",
         "processing_failed_item": "[Processing] Item | {full_title} | Failed | Error: {error}",
+        "processing_item_evaluated": "[Processing] {library_name} | {full_title} | Plex rating key: {rating_key} | Work: {work}",
+        "processing_library_finished": "[Processing] {library_name} | Finished item processing | Checked: {checked} | Metadata created: {created} | Updated: {updated} | Partial: {partial} | Metadata failures: {failed}",
         "processing_library_items": "[Inventory] {library_name} | Available: {library_items} | Selected: {total_items} | Scan: {scan_mode}",
         "processing_failed_metadata": "[Metadata] {media_type} | {title} ({year}) | Failed to read Plex metadata | Error: {error}",
         "processing_failed_parse_yaml": "[Metadata] Kometa YAML | Failed to parse | Destination: {output_path} | Error: {error}",
@@ -662,6 +664,8 @@ def log_processing_event(event, logger=None, **kwargs):
         "processing_no_item": "warning",
         "processing_unsupported_type": "warning",
         "processing_failed_item": "error",
+        "processing_item_evaluated": "debug",
+        "processing_library_finished": "info",
         "processing_library_items": "info",
         "processing_failed_metadata": "error",
         "processing_failed_parse_yaml": "error",
@@ -762,8 +766,8 @@ def log_builder_event(event, logger=None, **kwargs):
         "builder_split_series_show_preserved": "debug",
         "builder_episode_overrides": "debug",
         "builder_episode_metadata_pending": "debug",
-        "builder_episode_rows_conflicting": "warning",
-        "builder_episode_order_unresolved": "warning",
+        "builder_episode_rows_conflicting": "debug",
+        "builder_episode_order_unresolved": "debug",
         "builder_metadata_diagnostics": "debug",
         "builder_no_metadata_changes": "debug",
         "builder_no_existing_metadata": "debug",
@@ -1569,7 +1573,7 @@ def plex_progress_item_interval(total_items):
 
 
 class PlexMetadataProgress:
-    """Rate-limited INFO progress for direct Plex metadata processing."""
+    """Rate-limited INFO progress for a library's selected items."""
 
     def __init__(
         self,
@@ -1580,7 +1584,9 @@ class PlexMetadataProgress:
         clock=None,
         minimum_seconds=30,
         heartbeat_seconds=60,
+        direct_plex=True,
     ):
+        self.direct_plex = direct_plex
         self.library_name = str(library_name)
         self.total_items = max(0, int(total_items))
         self.logger = logger or logging.getLogger()
@@ -1599,25 +1605,28 @@ class PlexMetadataProgress:
             if self.total_items
             else 100.0
         )
-        self.logger.info(
-            "[Metadata] Plex progress | %s | Checked: %d/%d (%.1f%%) | "
-            "Changed: %d | API batches: %d | Unchanged: %d | Failed: %d",
-            self.library_name,
-            completed,
-            self.total_items,
-            percent,
-            changed,
-            api_batches,
-            unchanged,
-            failed,
-        )
+        if self.direct_plex:
+            self.logger.info(
+                "[Metadata] Plex progress | %s | Checked: %d/%d (%.1f%%) | "
+                "Changed: %d | API batches: %d | Unchanged: %d | Failed: %d",
+                self.library_name, completed, self.total_items, percent,
+                changed, api_batches, unchanged, failed,
+            )
+        else:
+            self.logger.info(
+                "[Processing] %s | Progress | Checked: %d/%d (%.1f%%)",
+                self.library_name, completed, self.total_items, percent,
+            )
         self.last_logged_at = now
         self.last_logged_completed = completed
 
     def start(self):
         if not self.total_items or self.last_logged_at is not None:
             return False
-        self._emit(0, 0, 0, 0, 0, self.clock())
+        if self.direct_plex:
+            self._emit(0, 0, 0, 0, 0, self.clock())
+        else:
+            self.last_logged_at = self.clock()
         return True
 
     def update(
@@ -1770,6 +1779,7 @@ def log_final_summary(
     attention = []
     metadata_rows: list[tuple] = []
     artwork_rows: list[tuple] = []
+    library_artwork: dict[str, Counter] = {}
     storage_rows = []
     storage_warnings = []
     reconciliation_warnings: list[str] = []
@@ -2026,6 +2036,10 @@ def log_final_summary(
             deferred = libsum.get(prefix + "_deferred", 0)
             unknown = libsum.get(prefix + "_schedule_inventory_unknown", 0)
             artwork_rows.append((lane, scheduled_count, planned, max(0, scheduled_count - planned), evaluated, deferred, checked, present, absent, unreadable, unknown))
+            library_artwork.setdefault(lib, Counter()).update({
+                "written": libsum.get(prefix + "_downloaded", 0) + libsum.get(prefix + "_upgraded", 0),
+                "checked": checked, "present": present, "absent": absent, "failed": libsum.get(prefix + "_failed", 0),
+            })
             if checked > present or libsum.get(prefix + "_failed"):
                 attention.append(f"{lane} | Absent: {absent:,} | Unreadable: {unreadable:,} | Failed: {libsum.get(prefix + '_failed', 0):,}")
             if planned - estimated > evaluated:
@@ -2308,7 +2322,10 @@ def log_final_summary(
                     f"Cleanup stale inventory | Titles: {cleanup_result.titles} | "
                     f"Seasons: {cleanup_result.seasons} | "
                     f"Episodes: {cleanup_result.episodes} | "
-                    f"Pending confirmation: {getattr(cleanup_result, 'candidates_pending', 0)}",
+                    f"Pending: {getattr(cleanup_result, 'candidates_pending', 0)} | "
+                    f"Awaiting another scan: {getattr(cleanup_result, 'pending_confirmations', 0)} | "
+                    f"Within grace period: {getattr(cleanup_result, 'pending_grace', 0)} | "
+                    f"Live candidates cancelled: {getattr(cleanup_result, 'live_candidates_cancelled', 0)}",
                     box_width,
                 )
             )
@@ -2340,7 +2357,15 @@ def log_final_summary(
             )
     if config["settings"].get("dry_run", False):
         lines.extend(box_line("Dry run | Completed | Files written: 0", box_width))
-    brief = [lines[0].removeprefix("[Summary] "), f"{scope} | Libraries: {', '.join(processed_libraries) or 'None'}"]
+    cleanup_failed = bool(getattr(cleanup_result, "failures", 0))
+    needs_review = bool(attention or storage_warnings or reconciliation_warnings) or cleanup_failed
+    outcome = "Completed with items to review" if needs_review else "Completed"
+    if config.get("_summary_run_failed"):
+        outcome = "Failed"
+    brief = [
+        f"Run | {outcome} | Duration: {minutes}m {seconds}s | Mode: {str(config.get('settings', {}).get('mode', 'kometa')).title()}",
+        f"{scope} | Libraries: {', '.join(processed_libraries) or 'None'}",
+    ]
     if attention:
         brief.extend(["Needs attention", *attention])
     if metadata_rows:
@@ -2355,10 +2380,22 @@ def log_final_summary(
     if artwork_rows:
         if len(artwork_rows) > 1:
             artwork_rows.append(("Total", *map(sum, zip(*(row[1:] for row in artwork_rows), strict=True))))
-        brief.extend(["Artwork · This run", *_summary_table(
-            ("Library / artwork", "In inventory", "Planned", "Not planned", "Evaluated", "Deferred", "Checked", "Present", "Absent", "Unreadable", "Unknown shows"),
-            [(name, *(f"{n:,}" for n in numbers)) for name, *numbers in artwork_rows])])
-        changes = [f"Written: {artwork_written:,}", f"Unchanged: {artwork_unchanged:,}", f"Failed: {artwork_failed:,}"]
+        lines.extend(box_line("Artwork planning"))
+        lines.extend(
+            f"[Summary] {row}" for row in _summary_table(
+                ("Library / artwork", "In inventory", "Planned", "Not planned", "Evaluated", "Deferred", "Checked", "Present", "Absent", "Unreadable", "Unknown shows"),
+                [(name, *(f"{n:,}" for n in numbers)) for name, *numbers in artwork_rows],
+            )
+        )
+        brief.append("Artwork · This run")
+        written_label = "Would write" if config["settings"].get("dry_run", False) else "Written"
+        for name, counts in library_artwork.items():
+            brief.append(f"Artwork | {name} | " + format_fields(
+                (written_label, f"{counts['written']:,}"), ("Checked", f"{counts['checked']:,}"),
+                ("Present", f"{counts['present']:,}"),
+                ("Absent", f"{counts['absent']:,}"), ("Failed", f"{counts['failed']:,}"),
+            ))
+        changes = [f"{written_label}: {artwork_written:,}", f"Unchanged: {artwork_unchanged:,}", f"Failed: {artwork_failed:,}"]
         changes.extend(f"{label}: {value:,}" for label, value in (
             ("Adopted", artwork_adopted), ("Preserved", artwork_preserved), ("Policy preserved", artwork_policy_preserved),
             ("Missing", artwork_missing), ("Policy missing", artwork_policy_missing), ("Deferred", artwork_deferred),

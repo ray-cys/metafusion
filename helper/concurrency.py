@@ -457,7 +457,7 @@ class AdaptiveConcurrencyController:
                 ),
             )
         else:
-            logger.info(
+            (logger.debug if reason == "healthy_window" else logger.info)(
                 "[Concurrency] Adjustment | %s",
                 format_fields(
                     ("Lane", log_code_label(kind)),
@@ -595,6 +595,19 @@ def finish_adaptive_concurrency(controller, token=None):
             ),
         ),
     )
+    for name, lane in lanes.items():
+        logging.getLogger(__name__).debug(
+            "[Concurrency] Lane statistics | %s",
+            format_fields(
+                ("Lane", log_code_label(name)),
+                ("Limit", f"{lane['final_limit']}/{lane['ceiling']}"),
+                ("Successful operations", lane["successes"]),
+                ("Failed operations", lane["failures"]),
+                ("Average operation", f"{lane['average_seconds']:.2f}s"),
+                ("Slow responses", lane["slow_responses"]),
+                ("Circuit rejections", lane["circuit_rejections"]),
+            ),
+        )
     if token is not None:
         _current_controller.reset(token)
     if controller.persist_provider_health and not controller.config.get("settings", {}).get(

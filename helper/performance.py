@@ -105,7 +105,27 @@ def log_performance_summary(logger, tracker):
     data = tracker.snapshot()
     counters = data["counters"]
     durations = data["durations"]
+    stages = {
+        "Formula 1": durations.get("formula1_processing", 0),
+        "Library processing": durations.get("library_processing", 0),
+        "TMDb change feed": durations.get("tmdb_change_feed", 0),
+        "Plex inventory": durations.get("plex_discovery_inventory", 0) + durations.get("plex_processing_inventory", 0),
+        "Metadata provenance": durations.get("metadata_provenance", 0),
+    }
+    slowest = max(stages, key=stages.__getitem__)
     logger.info(
+        "[Performance] Run | %s",
+        format_fields(
+            ("Duration", f"{data['elapsed_seconds']:.1f}s"),
+            ("Slowest measured stage", f"{slowest} ({stages[slowest]:.1f}s)" if stages[slowest] else "None measured"),
+            ("TMDb requests", int(counters.get("tmdb_requests", 0))),
+            ("TMDb cache hit rate", f"{data['tmdb_cache_hit_percent']:.1f}%"),
+            ("Refresh lookups avoided", int(counters.get("tmdb_refresh_reused", 0))),
+            ("TMDb retries", int(counters.get("tmdb_retries", 0))),
+            ("TMDb rate limits", int(counters.get("tmdb_rate_limits", 0))),
+        ),
+    )
+    logger.debug(
         "[Performance] Run | %s",
         format_fields(
             ("Total duration", f"{data['elapsed_seconds']:.1f}s"),
@@ -120,7 +140,7 @@ def log_performance_summary(logger, tracker):
             ("Items/minute", f"{data['items_per_minute']:.1f}"),
         ),
     )
-    logger.info(
+    logger.debug(
         "[Performance] Provider: TMDb | %s",
         format_fields(
             ("Requests", int(counters.get("tmdb_requests", 0))),
@@ -143,7 +163,7 @@ def log_performance_summary(logger, tracker):
             ),
         ),
     )
-    logger.info(
+    logger.debug(
         "[Performance] TMDb detail fetches | %s",
         format_fields(*[
             (
@@ -157,7 +177,7 @@ def log_performance_summary(logger, tracker):
             )
         ]),
     )
-    logger.info(
+    logger.debug(
         "[Performance] TMDb response bodies | %s",
         format_fields(
             ("Decoded JSON bytes", f"{int(counters.get('tmdb_response_json_bytes', 0)):,}"),
@@ -172,28 +192,28 @@ def log_performance_summary(logger, tracker):
         ("artwork", "Artwork"), ("section_repair", "Section repair"),
         ("disabled", "Cache disabled"), ("other", "Other"),
     )
-    logger.info("[Performance] TMDb HTTP attempts | %s", format_fields(
+    logger.debug("[Performance] TMDb HTTP attempts | %s", format_fields(
         *((label, int(counters.get("tmdb_http_" + reason, 0))) for reason, label in http_causes),
     ))
-    logger.info("[Performance] TMDb verified season scope | Shows: %d",
+    logger.debug("[Performance] TMDb verified season scope | Shows: %d",
                 int(counters.get("tmdb_shows_with_scoped_season_refresh", 0)))
-    logger.info("[Performance] TMDb cache maintenance | %s", format_fields(
+    logger.debug("[Performance] TMDb cache maintenance | %s", format_fields(
         ("Expired rows", int(counters.get("tmdb_cache_expired_rows", 0))),
         ("Evicted rows", int(counters.get("tmdb_cache_evicted_rows", 0))),
         ("Ordinary lookups", data["tmdb_regular_cache_hits"] + int(counters.get("tmdb_cache_misses", 0))),
     ))
-    logger.info(
+    logger.debug(
         "[Performance] TMDb uncached lookups | %s",
         format_fields(*[(label, int(counters.get("tmdb_uncached_" + key, 0)))
                         for key, label in (("artwork", "Artwork"), ("changes", "Change tracking"),
                                            ("section_repair", "Section repairs"), ("disabled", "Cache disabled"),
                                            ("other", "Other"))]),
     )
-    logger.info("[Performance] TMDb movie metadata gaps | %s", format_fields(
+    logger.debug("[Performance] TMDb movie metadata gaps | %s", format_fields(
         ("Fields absent in verified provider payloads", int(counters.get("tmdb_movie_provider_missing_fields", 0))),
         ("Existing YAML values retained", int(counters.get("tmdb_movie_existing_fields_preserved", 0))),
     ))
-    logger.info(
+    logger.debug(
         "[Performance] TMDb episode recovery | %s",
         format_fields(
             ("Lookups", int(counters.get("tmdb_episode_gap_lookups", 0))),
@@ -206,18 +226,18 @@ def log_performance_summary(logger, tracker):
         ("episode_conflict", "Episode conflicts"), ("explicit", "Other explicit refreshes"),
     )
     if counters.get("tmdb_forced_refreshes"):
-        logger.info("[Performance] TMDb forced refresh triggers | %s", format_fields(
+        logger.debug("[Performance] TMDb forced refresh triggers | %s", format_fields(
             *((label, int(counters.get("tmdb_refresh_reason_" + name, 0))) for name, label in refresh_causes)
         ))
         for name, label in refresh_causes:
             if attempts := counters.get("tmdb_refresh_attempts_" + name):
-                logger.info("[Performance] TMDb forced refresh cost | %s", format_fields(
+                logger.debug("[Performance] TMDb forced refresh cost | %s", format_fields(
                     ("Trigger", label), ("Attempts", attempts),
                     ("Network time", f"{durations.get('tmdb_refresh_reason_' + name, 0):.2f}s"),
                     ("Decoded bytes measured", int(counters.get("tmdb_refresh_bytes_" + name, 0))),
                     ("Bodies measured", int(counters.get("tmdb_refresh_bodies_" + name, 0))),
                 ))
-    logger.info(
+    logger.debug(
         "[Performance] Queued episode recovery cost | %s",
         format_fields(
             ("Shows", int(counters.get("episode_gap_only_shows", 0))),
@@ -229,7 +249,7 @@ def log_performance_summary(logger, tracker):
             ("Gaps woken by TMDb changes", int(counters.get("episode_gaps_woken", 0))),
         ),
     )
-    logger.info(
+    logger.debug(
         "[Performance] Artwork comparisons | %s",
         format_fields(
             ("Compared", int(counters.get("artwork_quality_comparisons", 0))),
@@ -254,6 +274,14 @@ def log_performance_summary(logger, tracker):
     )
     if fanart_activity:
         logger.info(
+            "[Performance] Fanart.tv | %s",
+            format_fields(
+                ("Requests", int(counters.get("fanart_requests", 0))),
+                ("Rate limits", int(counters.get("fanart_rate_limits", 0))),
+                ("Circuit rejections", int(counters.get("fanart_circuit_rejections", 0))),
+            ),
+        )
+        logger.debug(
             "[Performance] Provider: Fanart.tv | %s",
             format_fields(
                 ("Requests", int(counters.get("fanart_requests", 0))),

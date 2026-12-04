@@ -44,6 +44,8 @@ class CleanupResult:
     candidates_pending: int = 0
     live_candidates_cancelled: int = 0
     pending_by_type: dict = field(default_factory=dict)
+    pending_confirmations: int = 0
+    pending_grace: int = 0
     ownership_deferred: int = 0
     failures: int = 0
     dry_run: bool = False
@@ -348,10 +350,13 @@ async def cleanup_title_orphans(
             confirmations_required=confirmations_required,
             grace_hours=grace_hours,
             observation_id=observation_id,
+            now=observation_id,
             writable=not dry_run,
         )
         if not decision.get("eligible"):
             result.candidates_pending += 1
+            result.pending_confirmations += decision.get("confirmations", 0) < confirmations_required
+            result.pending_grace += decision.get("eligible_after", observation_id) > observation_id
             kind = record.get("media_type")
             result.pending_by_type[kind] = result.pending_by_type.get(kind, 0) + 1
         return decision
