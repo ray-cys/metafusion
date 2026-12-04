@@ -2245,7 +2245,8 @@ def log_final_summary(
                 f"Titles: {cleanup_result.titles} | "
                 f"Seasons: {cleanup_result.seasons} | "
                 f"Episodes: {cleanup_result.episodes} | "
-                f"Pending confirmation: {getattr(cleanup_result, 'candidates_pending', 0)}",
+                f"Pending confirmation: {getattr(cleanup_result, 'candidates_pending', 0)} | "
+                    f"Live candidates cancelled: {cleanup_result.live_candidates_cancelled}",
                 box_width,
             )
         )

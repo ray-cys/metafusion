@@ -3995,9 +3995,32 @@ async def _build_tv(
                 if show_id == str(tmdb_id)
             }
             plex_evidence = meta.get("episode_evidence") or {}
-            for pair in sorted(missing_pairs - reviews.keys()):
-                moved = displaced_episode_by_guid(pair, seasons_episodes, plex_evidence, direct_seasons)
-                if not moved or pair[0] not in seasons_data:
+            unreviewed = sorted(missing_pairs - reviews.keys())
+            nearby = set()
+            for pair in unreviewed:
+                if str(plex_evidence.get(pair, {}).get("tmdb_id", "")).isdigit() and not displaced_episode_by_guid(
+                    pair, seasons_episodes, plex_evidence, direct_seasons
+                ):
+                    nearby.update(({pair[0] - 1, pair[0] + 1} & season_info_by_number.keys()) - direct_seasons.keys())
+            extra_seasons: dict[int, tuple] = {}
+            for number in sorted(nearby - {0})[:min(show_probes_remaining, episode_detail_budget[0])]:
+                episode_detail_budget[0] -= 1
+                extra = await tmdb_api_request(
+                    season_request_config, f"tv/{tmdb_id}/season/{number}", session=session, retries=1, timeout=3,
+                )
+                provider_id = season_info_by_number[number].get("id")
+                if not isinstance(extra, dict) or not provider_id or extra.get("id") != provider_id or (
+                    extra.get("season_number") != number or not isinstance(extra.get("episodes"), list)
+                ):
+                    extra_seasons.clear()
+                    break
+                extra_seasons[number] = numbered_episode_rows(extra)
+            inspected = {**direct_seasons, **extra_seasons}
+            for pair in unreviewed:
+                # An additional season can establish a match only for its adjacent Plex season.
+                moved = displaced_episode_by_guid(pair, seasons_episodes, plex_evidence, inspected)
+                if (not moved or pair[0] not in seasons_data
+                        or (moved[0][0] in extra_seasons and abs(moved[0][0] - pair[0]) != 1)):
                     continue
                 source_slot, episode = moved
                 seasons_data[pair[0]]["episodes"][pair[1]] = episode_metadata(episode)

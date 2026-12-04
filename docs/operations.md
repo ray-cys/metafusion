@@ -519,6 +519,11 @@ Run one job and review the final report. Restore normal values afterward. A
 dry run leaves YAML, artwork, cache and durable state untouched. Use
 `--metadata-audit` to generate a detailed preview.
 
+Full Plex inventory protects every live title, even when provider work is
+selective. Child cleanup requires verified Plex seasons or episodes for that
+show. The final summary counts pending title-removal records cancelled when the
+verified inventory still contains those titles.
+
 Real cleanup moves eligible checksum-proven managed artwork to
 `/config/quarantine/cleanup` instead of deleting it immediately. The default
 14-day retention is controlled by `CLEANUP_QUARANTINE_DAYS`; expired matching
@@ -1076,11 +1081,15 @@ change response, or a newer event calls for a fresh request. Detail sampling
 prioritizes shows with more seasons or queued gaps within the same request
 budget. A verified top-level TV change leaves unrelated season and episode
 responses eligible for ordinary cache use. When every dated TV change
-identifies a season ID and the show's catalogue maps all of those IDs
-unambiguously, only the affected seasons and their episode endpoints are
-forced to refresh. Other seasons reuse compatible cached responses when
+is a recognized show-level edit or identifies a season ID, and the show's
+catalogue confirms the affected IDs and any supplied season numbers, only
+those seasons and episode endpoints are forced to refresh. Other seasons reuse compatible cached responses when
 available. Independent retries, artwork deadlines, missing cache entries,
 custom mappings and incomplete change evidence can still require a fetch.
+Across adjacent UTC dates, the active day is always fetched live. A complete
+snapshot of the closed day can be reused for up to eight hours on overlapping
+runs, after a two-hour late-arrival window. Check the change-aware recheck log
+for the number of closed pages reused.
 
 Managed artwork comparisons remember a confirmed byte mismatch while the
 destination file, selected source and ownership policy remain the same.

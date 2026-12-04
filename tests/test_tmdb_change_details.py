@@ -243,11 +243,11 @@ def test_verified_child_change_keeps_season_ids_separate_from_top_level_proof(mo
         response([{"key": "season", "items": [{**event, "action": "deleted"}]}]),
         response([{"key": "episode", "items": [{**event, "value": {"episode_id": 70}}]}]),
         response([{"key": "episode", "items": [{**event, "value": {"season_id": 55}}]}]),
-        response([group, {"key": "overview", "items": [event]}]),
+        response([group, {"key": "unknown", "items": [event]}]),
     ]
     assert all(not details._scoped_season_ids("tv/22", entry) for entry in invalid)
     assert not details._scoped_season_ids("movie/22", response([group]))
-    assert details._scoped_season_ids("tv/22", response([group])) == {"55"}
+    assert details._scoped_season_ids("tv/22", response([group])) == {"55": None}
 
     rows = [{"rating_key": "1", "tmdb_id": "22", "media_type": "tv"}]
     request = AsyncMock(return_value=response([group]))
@@ -255,14 +255,14 @@ def test_verified_child_change_keeps_season_ids_separate_from_top_level_proof(mo
     plan = {"start_date": "2026-12-03", "end_date": "2026-12-03", "refresh_window": {"evidence": {}}}
     asyncio.run(details.classify_change_work({}, plan, {"TV": rows}, {"TV": {"1"}}, None))
     window = plan["refresh_window"]
-    assert window["season_ids"] == {"22": {"55"}}
-    assert not window.get("verified")
+    assert window["season_ids"] == {"22": {"55": None}}
+    assert window["verified"] == {"tv/22"}
     catalogue = {1: {"id": 44}, 2: {"id": 55}}
-    assert details.verified_season_numbers({"55"}, catalogue) == {2}
-    assert details.verified_season_numbers({"55"}, {**catalogue, 3: {"id": 55}}) is None
-    assert details.verified_season_numbers({"55"}, {**catalogue, 3: {}}) is None
-    assert details.verified_season_numbers({"56"}, catalogue) is None
-    assert details.verified_season_numbers(set(), catalogue) is None
+    assert details.verified_season_numbers({"55": None}, catalogue) == {2}
+    assert details.verified_season_numbers({"55": None}, {**catalogue, 3: {"id": 55}}) is None
+    assert details.verified_season_numbers({"55": None}, {**catalogue, 3: {}}) is None
+    assert details.verified_season_numbers({"56": None}, catalogue) is None
+    assert details.verified_season_numbers({}, catalogue) is None
     config = {"_tmdb_refresh_ids": {"tv": {"22", "23"}}, "_tmdb_season_refresh": ("22", {"2"})}
     assert _change_refresh_requested(config, "tv/22")
     assert _change_refresh_requested(config, "tv/22/season/2/episode/1")
@@ -292,3 +292,22 @@ def test_displaced_episode_requires_unique_ids_and_distinct_live_binding():
     assert not lookup(remote={1: ({2: episode}, {})})
     assert not lookup(plex={**inventory, 2: [3]})
     assert lookup(plex={**inventory, 2: [3]}, local={**evidence, source: {"tmdb_id": "41"}}) == (source, episode)
+
+
+def test_real_mixed_season_and_show_events_require_matching_number_hints():
+    groups = [
+        {"key": "season", "items": [{"action": "updated", "time": "2026-12-03T02:00:00Z",
+                                      "value": {"season_id": 55, "season_number": 2}}]},
+        {"key": "alternative_titles", "items": [{"action": "added", "time": "2026-12-04T02:00:00Z",
+                                                 "value": {"title": "Alternative"}}]},
+        {"key": "images", "items": [{"action": "added", "time": "2026-12-04T03:00:00Z",
+                                     "value": {"poster": {"file_path": "/poster.jpg"}}}]},
+    ]
+    ids = details._scoped_season_ids("tv/22", {"changes": groups})
+    assert ids == {"55": 2}
+    assert details.verified_season_numbers(ids, {2: {"id": 55}}) == {2}
+    assert details.verified_season_numbers(ids, {3: {"id": 55}}) is None
+    group = {"key": "season", "items": [{"action": "updated", "value": {"season_id": 55, "season_number": 3}}]}
+    assert details._scoped_season_ids("tv/22", {"changes": [*groups, group]}) == {}
+    group["items"][0]["value"]["season_number"] = True
+    assert details._scoped_season_ids("tv/22", {"changes": [group]}) == {}

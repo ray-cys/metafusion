@@ -2637,7 +2637,7 @@ def test_tv_uses_verified_season_scope_and_recovers_guid_across_provider_seasons
     from helper.tmdb import _change_refresh_requested
 
     config = build_config(tmp_path)
-    config["_tmdb_refresh_window"] = {"season_ids": {"200": {"52"}}}
+    config["_tmdb_refresh_window"] = {"season_ids": {"200": {"52": 2}}}
     config["_tmdb_refresh_ids"] = {"tv": {"200"}}
     config["_performance_tracker"] = tracker = PerformanceTracker()
     config["_provider_retry_scope"] = ("server", "library")
@@ -2679,3 +2679,33 @@ def test_tv_uses_verified_season_scope_and_recovers_guid_across_provider_seasons
     assert stats["_episode_recoveries"][(1, 2)][0][0] == key
     assert any(event[4].get("binding") == "unique_plex_tmdb_guid" for event in config["_native_observations"])
     group_lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("source_id,expected", [(52, True), (999, False)])
+def test_tv_checks_only_adjacent_uninspected_seasons_for_a_moved_guid(monkeypatch, tmp_path, source_id, expected):
+    from unittest.mock import AsyncMock
+
+    config = build_config(tmp_path)
+    meta = {
+        **tv_meta(), "seasons_episodes": {1: [1, 2]},
+        "child_inventory_complete": True, "episode_ordering": "tmdb",
+        "episode_evidence": {(1, 2): {"tmdb_id": "402"}},
+    }
+    request = AsyncMock(side_effect=[
+        {**tv_details(), "seasons": [{"season_number": 1, "id": 51}, {"season_number": 2, "id": 52},
+                                    {"season_number": 4, "id": 54}]},
+        {"id": 51, "episodes": [{"id": 401, "episode_number": 1, "name": "First"}]},
+        {"id": source_id, "season_number": 2, "episodes": [
+            {"id": 402, "episode_number": 3, "name": "Moved", "overview": "Exact GUID", "air_date": "2021-01-02"},
+        ]},
+    ])
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    monkeypatch.setattr(builder, "resolve_episode_group_mapping", AsyncMock(return_value=None))
+    output = {"metadata": {}}
+    asyncio.run(builder.build_tv(
+        config, output, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert [call.args[1] for call in request.await_args_list] == ["tv/200", "tv/200/season/1", "tv/200/season/2"]
+    episodes = output["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"]
+    assert (2 in episodes) is expected

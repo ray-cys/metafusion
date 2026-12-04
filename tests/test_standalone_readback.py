@@ -338,7 +338,7 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     assert "confirmed" in report.read_text()
     assert session.calls.count("/library/metadata/4") == 1  # Both fields see the same outage.
     assert "Confirmed: 1 | Different in Plex: 1 | Unverifiable: 2" in summary
-    assert "Pending outputs: 3 | Oldest pending age: 60 min" in summary
+    assert "Pending outputs: 3 | Awaiting first check: 0 | Repeated differences: 0 | Oldest pending age: 60 min" in summary
     # Another poster update must not reset the older metadata's retry deadline.
     clock[0] += follow.HOUR * 3 // 2
     config["_artwork_evaluations"] = [
@@ -355,7 +355,7 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
     summary = run()
     assert session.calls.count("/library/metadata/4") == 1
     assert "Confirmed: 3 | Different in Plex: 0 | Unverifiable: 0" in summary
-    assert "Due remaining: 0 | Pending outputs: 1 | Oldest pending age: 30 min" in summary
+    assert "Due remaining: 0 | Pending outputs: 1 | Awaiting first check: 1 | Repeated differences: 0 | Oldest pending age: 30 min" in summary
     findings = findings_snapshot()
     assert not findings["open"]
     assert len(findings["recently_resolved"]) == 3
@@ -396,3 +396,39 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
         {"cleanup": False},
     )
     assert "[Summary] " + summary in lines
+
+
+def test_readback_distinguishes_repeated_differences_from_first_checks(monkeypatch, tmp_path, caplog):
+    import logging
+    from types import SimpleNamespace
+
+    from helper import application_followup as follow
+    from helper import state_db
+
+    db = tmp_path / "meta.sqlite3"
+    monkeypatch.setattr(follow, "load_application_record", lambda key: state_db.load_application_record(key, path=db))
+    monkeypatch.setattr(follow, "save_application_record", lambda key, value, **kwargs: state_db.save_application_record(
+        key, value, path=db, **kwargs
+    ))
+    now = 10 * follow.HOUR
+    monkeypatch.setattr(follow.time, "time_ns", lambda: now)
+    root = tmp_path / "kometa"
+    scope = follow.readback_scope("server", "library", root)
+    out = "metadata:item/summary"
+    state_db.save_application_record(follow.queue_key(scope), {
+        "1": {out: {"written": now - 4 * follow.HOUR, "due": now, "attempts": 1, "last_outcome": "different"}},
+        "2": {out: {"written": now, "due": now + follow.HOUR, "attempts": 0}},
+    }, path=db)
+
+    async def different(*_args):
+        return "different"
+
+    monkeypatch.setattr(follow, "inspect_output", different)
+    config = {"settings": {"mode": "kometa", "path": str(root)}}
+    section = SimpleNamespace(title="TV", uuid="library", _server=SimpleNamespace(machineIdentifier="server"))
+    caplog.set_level(logging.INFO)
+    asyncio.run(follow.verify_changed(
+        config, [section], {"TV": [{"rating_key": "1"}, {"rating_key": "2"}]}, None, logging.getLogger()
+    ))
+    assert "Awaiting first check: 1 | Repeated differences: 1" in config["_readback_summary"]
+    assert f"Output: {out} | Consecutive differences: 2 | Age: 240 min" in caplog.text

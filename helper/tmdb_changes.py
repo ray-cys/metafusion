@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from helper.state_db import (
     STATE_DATABASE,
@@ -16,7 +16,10 @@ from helper.tmdb import CHANGE_REFRESH_REUSE_SECONDS, tmdb_api_request
 from helper.tmdb_change_details import classify_change_work
 
 CHANGE_STATE_KEY = "tmdb_change_feed_v1"
+CLOSED_FEED_KEY = "tmdb_closed_change_feed_v1"
 MAX_CHANGE_PAGES = 1000
+CLOSED_DAY_GRACE_HOURS = 2
+CLOSED_DAY_RECHECK_HOURS = 8
 
 
 class TMDbChangeFeedError(RuntimeError):
@@ -108,14 +111,24 @@ def prepare_tmdb_change_plan(
             "evidence": {},
         },
     )
+    if current.date() - completed.date() == timedelta(days=1):
+        try:
+            closed = load_application_record(CLOSED_FEED_KEY, path=path or STATE_DATABASE) or {}
+        except StateDatabaseError:
+            closed = {}
+        plan["closed_day"] = {
+            "checked_at": current.timestamp(),
+            "midnight": plan["refresh_window"]["day_start"],
+            "previous": closed,
+            "snapshots": {},
+            "path": path or STATE_DATABASE,
+            "reused": 0,
+        }
     return plan
 
 
-async def _changed_ids_for_type(config, media_type, local_ids, plan, session):
-    local = {str(value) for value in local_ids or [] if str(value).strip()}
-    if not local:
-        return set(), 0
-    matched = set()
+async def _fetch_change_window(config, media_type, plan, session):
+    changed = set()
     page = 1
     total_pages = 1
     while page <= total_pages:
@@ -146,11 +159,43 @@ async def _changed_ids_for_type(config, media_type, local_ids, plan, session):
         total_pages = max(total_pages, advertised_pages)
         for record in response["results"]:
             if isinstance(record, dict) and record.get("id") is not None:
-                candidate = str(record["id"])
-                if candidate in local:
-                    matched.add(candidate)
+                changed.add(str(record["id"]))
         page += 1
-    return matched, total_pages
+    return changed, total_pages
+
+
+async def _changed_ids_for_type(config, media_type, local_ids, plan, session):
+    local = {str(value) for value in local_ids or [] if str(value).strip()}
+    if not local:
+        return set(), 0
+    closed = plan.get("closed_day")
+    if closed is None:
+        ids, pages = await _fetch_change_window(config, media_type, plan, session)
+        return local & ids, pages
+
+    day = plan["start_date"]
+    now = closed["checked_at"]
+    previous = closed["previous"].get(media_type, {})
+    if (
+        previous.get("date") == day
+        and isinstance(previous.get("ids"), list)
+        and 0 <= now - previous["checked_at"] < CLOSED_DAY_RECHECK_HOURS * 3600
+    ):
+        old_ids, old_pages = set(previous["ids"]), 0
+        closed["snapshots"][media_type] = previous
+        closed["reused"] += previous["pages"]
+    else:
+        old_ids, old_pages = await _fetch_change_window(
+            config, media_type, {**plan, "end_date": day}, session
+        )
+        if now >= closed["midnight"] + CLOSED_DAY_GRACE_HOURS * 3600:
+            closed["snapshots"][media_type] = {
+                "date": day, "checked_at": now, "ids": sorted(old_ids), "pages": old_pages,
+            }
+    active_ids, active_pages = await _fetch_change_window(
+        config, media_type, {**plan, "start_date": plan["end_date"]}, session
+    )
+    return local & (old_ids | active_ids), old_pages + active_pages
 
 
 async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, session):
@@ -175,6 +220,13 @@ async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, sessi
         _changed_ids_for_type(config, "movie", local_ids["movie"], plan, session),
         _changed_ids_for_type(config, "tv", local_ids["tv"], plan, session),
     )
+    closed = plan.get("closed_day")
+    if closed and closed["snapshots"] and closed["snapshots"] != closed["previous"]:
+        try:
+            save_application_record(CLOSED_FEED_KEY, closed["snapshots"], path=closed["path"])
+        except StateDatabaseError:
+            # The complete in-memory result is still usable for this job.
+            pass
     changed_ids = {"movie": movie_result[0], "tv": tv_result[0]}
     rating_keys = {}
     selected_items = {"movie": set(), "tv": set()}
@@ -201,6 +253,7 @@ async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, sessi
         "rating_keys": rating_keys,
         "change_work": change_work,
         "detail_probes": detail_probes,
+        "closed_pages_reused": closed["reused"] if closed else 0,
         "changed_ids": {media_type: sorted(values) for media_type, values in changed_ids.items()},
         "pages": {"movie": movie_result[1], "tv": tv_result[1]},
         "selected_items": {

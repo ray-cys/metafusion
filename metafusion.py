@@ -1462,12 +1462,13 @@ async def metafusion_main(config, logger):
                         selected_items = change_summary.get("selected_items", {})
                         logger.info(
                             "[TMDb] Change-aware recheck | Window: %s to %s | "
-                            "Pages: Movies: %d, TV Shows: %d | "
+                            "Pages: Movies: %d, TV Shows: %d | Closed pages reused: %d | "
                             "Selected Plex items: Movies: %d, TV Shows: %d | Detail probes: %d | Classified matches: %d",
                             tmdb_change_plan.get("start_date"),
                             tmdb_change_plan.get("end_date"),
                             change_summary.get("pages", {}).get("movie", 0),
                             change_summary.get("pages", {}).get("tv", 0),
+                            change_summary.get("closed_pages_reused", 0),
                             selected_items.get("movie", 0),
                             selected_items.get("tv", 0),
                             change_summary.get("detail_probes", 0),
@@ -1961,6 +1962,10 @@ async def metafusion_main(config, logger):
                         feature_flags=run_feature_flags,
                         safe_library_types=safe_library_types,
                         partial_scopes=partial_scopes,
+                        verified_inventory=[
+                            record for name in scanned
+                            for record in section_inventory_records[name]
+                        ] if safe_library_types or partial_scopes else [],
                     )
                 except CleanupError as error:
                     cleanup_result = error.result or CleanupResult(

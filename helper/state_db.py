@@ -3786,6 +3786,41 @@ def cancel_cleanup_candidate(candidate_key, *, reason="media returned", path=Non
     return True
 
 
+def cancel_live_cleanup_candidates(candidate_keys, *, path=None, now=None):
+    """Cancel a verified live inventory batch and record it in one transaction."""
+    current = _as_utc(now).isoformat()
+    connection = _connect(path, writable=True)
+    try:
+        with connection:
+            connection.executemany(
+                """
+                INSERT INTO cleanup_history(
+                    occurred_at, source, action, status, server_id, library_uuid,
+                    library_name, rating_key, cache_key, media_type, title, year,
+                    tmdb_id, imdb_id, tvdb_id, edition, output_type, season_number,
+                    episode_number, reason
+                ) SELECT ?, 'automated', 'candidate_cancelled', 'cancelled',
+                    server_id, library_uuid, library_name, rating_key, cache_key,
+                    media_type, title, year, tmdb_id, imdb_id, tvdb_id, edition,
+                    scope, season_number, episode_number, 'media is listed in Plex'
+                  FROM cleanup_candidates WHERE candidate_key=?
+                """,
+                ((current, key) for key in candidate_keys),
+            )
+            deleted = connection.executemany(
+                "DELETE FROM cleanup_candidates WHERE candidate_key=?",
+                ((key,) for key in candidate_keys),
+            ).rowcount
+            connection.execute(
+                "DELETE FROM cleanup_history WHERE id NOT IN "
+                "(SELECT id FROM cleanup_history ORDER BY id DESC LIMIT ?)",
+                (CLEANUP_HISTORY_LIMIT,),
+            )
+        return deleted
+    finally:
+        connection.close()
+
+
 def load_cleanup_candidates(*, statuses=None, libraries=None, rating_keys=None, path=None):
     return _load_cleanup_rows(
         "cleanup_candidates", statuses=statuses, libraries=libraries,

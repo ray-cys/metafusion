@@ -17,6 +17,7 @@ METADATA_KEYS = {
     "name",
     "original_name",
     "translations",
+    "alternative_titles",
     "release_dates",
     "credits",
 }
@@ -101,36 +102,50 @@ def episode_gap_changes(endpoint, response):
 
 
 def _scoped_season_ids(endpoint, response):
-    """Return season IDs only when every event is a recognized child change."""
+    """Use mixed root/child history only when every group has a known scope."""
     if not endpoint.startswith("tv/") or not isinstance(response, dict) or response.get("total_pages", 1) != 1:
-        return set()
+        return {}
     groups = response.get("changes")
     if not isinstance(groups, list) or not groups:
-        return set()
-    ids = set()
+        return {}
+    ids = {}
     for group in groups:
-        if not isinstance(group, dict) or group.get("key") not in ("season", "episode"):
-            return set()
+        if not isinstance(group, dict):
+            return {}
+        if group.get("key") not in ("season", "episode"):
+            if not change_work({"changes": [group]}):
+                return {}
+            continue
         items = group.get("items")
         if not isinstance(items, list) or not items:
-            return set()
+            return {}
         for item in items:
             value = item.get("value") if isinstance(item, dict) else None
             if not isinstance(value, dict) or item.get("action") not in ("added", "updated"):
-                return set()
+                return {}
             season_id = _positive_id(value.get("season_id"))
             if not season_id or (group["key"] == "episode" and not _positive_id(value.get("episode_id"))):
-                return set()
-            ids.add(season_id)
+                return {}
+            if "season_number" in value:
+                number = value["season_number"]
+                if type(number) is not int or number < 0:
+                    return {}
+                if ids.get(season_id) not in (None, number):
+                    return {}
+                ids[season_id] = number
+            else:
+                ids.setdefault(season_id, None)
     return ids
 
 
 def verified_season_numbers(changed_ids, catalogue):
-    """Resolve provider IDs against a complete, unambiguous show season listing."""
+    """Resolve season IDs and optional number hints against the show's catalogue."""
     if not changed_ids or not catalogue:
         return None
     ids = {_positive_id(season.get("id")): number for number, season in catalogue.items()}
-    if None in ids or len(ids) != len(catalogue) or not changed_ids <= ids.keys():
+    if None in ids or len(ids) != len(catalogue) or not changed_ids.keys() <= ids.keys():
+        return None
+    if any(hint is not None and ids[identifier] != hint for identifier, hint in changed_ids.items()):
         return None
     return frozenset(ids[identifier] for identifier in changed_ids)
 
@@ -205,8 +220,7 @@ async def classify_change_work(config, plan, inventories, selected, session):
                 if complete:
                     if season_ids:
                         window.setdefault("season_ids", {})[endpoint.split("/", 1)[1]] = season_ids
-                    else:
-                        window.setdefault("verified", set()).add(endpoint)
+                    window.setdefault("verified", set()).add(endpoint)
         if endpoint.startswith("tv/"):
             plan.setdefault("episode_gap_changes", {}).update(episode_gap_changes(endpoint, response))
         return lanes

@@ -951,3 +951,61 @@ def test_requested_full_run_takes_precedence_over_an_available_feed(tmp_path):
         {}, {"Movies": True}, now=now, path=db, force_provider_baseline=True,
     )
     assert requested["status"] == "baseline_full_scan"
+
+
+def test_closed_change_day_reuse_retains_live_day_and_retry_safety(monkeypatch, tmp_path):
+    db = tmp_path / "state.sqlite3"
+    config = complete_config(tmp_path)
+    yesterday = datetime(2026, 12, 3, 23, tzinfo=UTC)
+    inventory = {"Movies": [
+        {"media_type": "movie", "tmdb_id": "100", "rating_key": "1"},
+        {"media_type": "movie", "tmdb_id": "200", "rating_key": "2"},
+    ]}
+    assert tmdb_changes.commit_tmdb_change_checkpoint(
+        {"status": "baseline_full_scan", "checkpoint_candidate": yesterday.isoformat()}, {}, path=db
+    )
+    calls = []
+
+    async def request(_config, endpoint, params, **_kwargs):
+        assert endpoint == "movie/changes"
+        day = params["start_date"]
+        assert day == params["end_date"]
+        calls.append(day)
+        return {"results": [{"id": "100" if day.endswith("03") else "200"}], "total_pages": 1}
+
+    monkeypatch.setattr(tmdb_changes, "tmdb_api_request", request)
+    async def no_detail(*_args):
+        return {}, 0
+    monkeypatch.setattr(tmdb_changes, "classify_change_work", no_detail)
+
+    def scan(hours):
+        plan = tmdb_changes.prepare_tmdb_change_plan(
+            config, {}, now=yesterday + timedelta(hours=hours), path=db
+        )
+        return asyncio.run(tmdb_changes.collect_tmdb_change_rechecks(config, plan, inventory, None))
+
+    assert scan(2)["closed_pages_reused"] == 0  # Still inside late-arrival overlap.
+    assert scan(4)["closed_pages_reused"] == 0
+    assert scan(5)["closed_pages_reused"] == 1  # Failed job retry did not advance the checkpoint.
+    expired = scan(12)
+    assert expired["closed_pages_reused"] == 0
+    assert expired["rating_keys"] == {"Movies": {"1", "2"}}
+    assert calls.count("2026-12-04") == 4
+    assert calls.count("2026-12-03") == 3
+
+    load = tmdb_changes.load_application_record
+    save = tmdb_changes.save_application_record
+
+    def load_broken(key, **kwargs):
+        if key == tmdb_changes.CLOSED_FEED_KEY:
+            raise tmdb_changes.StateDatabaseError("invalid snapshot")
+        return load(key, **kwargs)
+
+    def save_broken(key, *args, **kwargs):
+        if key == tmdb_changes.CLOSED_FEED_KEY:
+            raise tmdb_changes.StateDatabaseError("unwritable snapshot")
+        return save(key, *args, **kwargs)
+
+    monkeypatch.setattr(tmdb_changes, "load_application_record", load_broken)
+    monkeypatch.setattr(tmdb_changes, "save_application_record", save_broken)
+    assert scan(13)["rating_keys"] == {"Movies": {"1", "2"}}

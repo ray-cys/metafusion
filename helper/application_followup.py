@@ -348,9 +348,17 @@ async def verify_changed(config, sections, inventories, session, logger):
                     "checked": checked, "outcome": status,
                 })
                 if status != "confirmed":
-                    schedule.update(last_checked=checked, last_outcome=status)
+                    previous_differences = schedule.get(
+                        "different_checks", int(schedule.get("last_outcome") == "different")
+                    )
+                    schedule.update(
+                        last_checked=checked, last_outcome=status,
+                        different_checks=previous_differences + 1 if status == "different" else 0,
+                    )
                 evidence = {
                     "output": output, "observed": status, "output_root": scope[2],
+                    "attempts": schedule["attempts"],
+                    "consecutive_differences": schedule.get("different_checks", 0),
                     "written_at": datetime.fromtimestamp(schedule["written"] / 1e9, timezone.utc).isoformat(),
                     "checked_at": datetime.fromtimestamp(checked / 1e9, timezone.utc).isoformat(),
                     "next_eligible_at": (
@@ -377,18 +385,29 @@ async def verify_changed(config, sections, inventories, session, logger):
             save_application_record(key, queues[key][0], related=related, readback_events=finding_events[key])
             config.setdefault("_native_observations", []).extend(finding_events[key])
         end = time.time_ns()
-        pending_count = due_count = 0
+        pending_count = due_count = waiting = 0
         oldest = end
-        for pending, _, _ in queues.values():
-            for entry in pending.values():
-                for schedule in entry.values():
+        persistent = []
+        for pending, _, library in queues.values():
+            for rating, entry in pending.items():
+                for output, schedule in entry.items():
                     pending_count += 1
                     due_count += schedule["due"] <= end
                     oldest = min(oldest, schedule["written"])
+                    waiting += schedule["attempts"] == 0 and schedule["due"] > end
+                    if schedule.get("different_checks", 0) >= 2:
+                        persistent.append((schedule["written"], library, rating, output, schedule["different_checks"]))
         config["_readback_summary"] = (
             f"Plex readback | Confirmed: {counts['confirmed']} | Different in Plex: {counts['different']} | "
             f"Unverifiable: {counts['unverifiable']} | Due remaining: {due_count} | Pending outputs: {pending_count} | "
+            f"Awaiting first check: {waiting} | Repeated differences: {len(persistent)} | "
             f"Oldest pending age: {(end - oldest) // (60 * 10**9)} min"
         )
+        for written, library, rating, output, attempts in heapq.nsmallest(5, persistent):
+            logger.info(
+                "[Kometa] Plex readback difference | Library: %s | Plex rating key: %s | "
+                "Output: %s | Consecutive differences: %d | Age: %d min",
+                library, rating, output, attempts, (end - written) // (60 * 10**9),
+            )
     except Exception as error:
         logger.warning("[Kometa] Application readback deferred | %s", error)
