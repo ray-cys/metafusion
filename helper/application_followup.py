@@ -15,8 +15,8 @@ from helper.kometa_application_verification import (
     GENERATED_TAG_FIELDS,
     SCALAR_ATTRIBUTES,
     _field_expectations,
-    _scalar,
     _tags,
+    scalar_matches,
 )
 from helper.plex_artwork_verification import _hash_distance
 from helper.state_db import (
@@ -30,6 +30,7 @@ from modules.utils import analyze_image_content
 
 HOUR = 3600 * 10**9
 MAX_PROBES = 4
+MAX_METADATA_PROBES = 16
 BUDGET_SECONDS = 5
 HISTORY_LIMIT = 2048
 
@@ -167,7 +168,7 @@ async def inspect_output(config, session, scope, record, output, inventories, li
                     [n.get("tag") for n in node.findall(field.capitalize())]
                 ):
                     return "different"
-            elif _scalar(expected) != _scalar(node.get(SCALAR_ATTRIBUTES[field])):
+            elif not scalar_matches(field, expected, node.get(SCALAR_ATTRIBUTES[field]), node.get("title")):
                 return "different"
         return "confirmed"
 
@@ -235,6 +236,7 @@ def upgrade_queue(pending):
 
 async def verify_changed(config, sections, inventories, session, logger):
     config.pop("_readback_summary", None)
+    config.pop("_readback_attention", None)
     settings = config.get("settings", {})
     if (
         settings.get("mode", "kometa") != "kometa"
@@ -279,13 +281,20 @@ async def verify_changed(config, sections, inventories, session, logger):
                     if schedule["due"] <= now:
                         groups[output_group(output)].append(output)
                 for group, members in groups.items():
-                    due.append((min(entry[o]["due"] for o in members), key, rating, group, members))
+                    due.append((
+                        all(entry[o].get("last_checked") for o in members),
+                        min(entry[o]["due"] for o in members), key, rating, group, members,
+                    ))
 
         # Cache only for this observation window. The next run must read fresh Plex state.
         probe_config = {
             **config, "_readback_node_cache": {}, "_readback_entry_cache": {}, "_readback_parent_cache": {},
         }
-        for _, key, rating, _, outputs in heapq.nsmallest(MAX_PROBES, due):
+        # Reserve the original mixed-work allowance. Only metadata can use spare slots.
+        ranked = sorted(due)
+        primary = ranked[:MAX_PROBES]
+        extra = [row for row in ranked[MAX_PROBES:] if row[4].startswith("metadata:")]
+        for _, _, key, rating, _, outputs in primary + extra[:MAX_METADATA_PROBES - MAX_PROBES]:
             if time.monotonic() >= deadline:
                 break
             pending, scope, library = queues[key]
@@ -385,7 +394,7 @@ async def verify_changed(config, sections, inventories, session, logger):
             save_application_record(key, queues[key][0], related=related, readback_events=finding_events[key])
             config.setdefault("_native_observations", []).extend(finding_events[key])
         end = time.time_ns()
-        pending_count = due_count = waiting = 0
+        pending_count = due_count = waiting = overdue = 0
         oldest = end
         persistent = []
         for pending, _, library in queues.values():
@@ -393,6 +402,7 @@ async def verify_changed(config, sections, inventories, session, logger):
                 for output, schedule in entry.items():
                     pending_count += 1
                     due_count += schedule["due"] <= end
+                    overdue += schedule["due"] <= end and end - schedule["written"] >= 24 * HOUR
                     oldest = min(oldest, schedule["written"])
                     waiting += schedule["attempts"] == 0 and schedule["due"] > end
                     if schedule.get("different_checks", 0) >= 2:
@@ -403,6 +413,11 @@ async def verify_changed(config, sections, inventories, session, logger):
             f"Awaiting first check: {waiting} | Repeated differences: {len(persistent)} | "
             f"Oldest pending age: {(end - oldest) // (60 * 10**9)} min"
         )
+        if overdue or persistent:
+            config["_readback_attention"] = (
+                f"Plex readback backlog | Due outputs at least 24 hours old: {overdue} | "
+                f"Repeated differences: {len(persistent)}"
+            )
         for written, library, rating, output, attempts in heapq.nsmallest(5, persistent):
             logger.info(
                 "[Kometa] Plex readback difference | Library: %s | Plex rating key: %s | "

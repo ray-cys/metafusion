@@ -2357,6 +2357,8 @@ def log_final_summary(
             )
     if config["settings"].get("dry_run", False):
         lines.extend(box_line("Dry run | Completed | Files written: 0", box_width))
+    if readback_attention := config.get("_readback_attention"):
+        attention.append(readback_attention)
     cleanup_failed = bool(getattr(cleanup_result, "failures", 0))
     needs_review = bool(attention or storage_warnings or reconciliation_warnings) or cleanup_failed
     outcome = "Completed with items to review" if needs_review else "Completed"

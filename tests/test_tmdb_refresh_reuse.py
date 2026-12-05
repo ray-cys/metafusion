@@ -333,6 +333,23 @@ def test_refresh_after_utc_rollover_requires_complete_resource_evidence(tmp_path
     counters = config["_performance_tracker"].snapshot()["counters"]
     assert counters["tmdb_http_forced_refresh"] == 3
     assert counters["tmdb_refresh_reused_across_runs"] == 1
+    assert counters["tmdb_refresh_reuse_no_prior_refresh"] == 1
+    assert counters["tmdb_refresh_reuse_rollover_unverified"] == 1
+    assert counters["tmdb_refresh_reuse_newer_provider_change"] == 1
     assert tmdb_changes.prepare_tmdb_change_plan(
         config, {"Movies": True}, now=later, path=path, force_provider_baseline=True
     )["status"] == "baseline_full_scan"
+
+
+def test_expired_refresh_and_absent_payload_reuse_rejections(monkeypatch):
+    monkeypatch.setattr(tmdb, "tmdb_response_cache", Cache())
+    now = 100_000
+    monkeypatch.setattr(tmdb.time, "time", lambda: now)
+    window = {
+        "previous": {"key": now - tmdb.CHANGE_REFRESH_REUSE_SECONDS},
+        "evidence": {},
+    }
+    args = ("key", "movie/9", True, set(), window)
+    assert tmdb._cached_query(*args)[-1] == "outside_reuse_window"
+    window["previous"]["key"] = now - 1
+    assert tmdb._cached_query(*args)[-1] == "positive_payload_missing"

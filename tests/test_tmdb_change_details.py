@@ -311,3 +311,30 @@ def test_real_mixed_season_and_show_events_require_matching_number_hints():
     assert details._scoped_season_ids("tv/22", {"changes": [*groups, group]}) == {}
     group["items"][0]["value"]["season_number"] = True
     assert details._scoped_season_ids("tv/22", {"changes": [group]}) == {}
+
+
+def test_unclassified_probe_rotation_survives_checkpoint(tmp_path, monkeypatch):
+    now = datetime.now(timezone.utc)
+    path = tmp_path / "state.db"
+    state_db.save_application_record(tmdb_changes.CHANGE_STATE_KEY, {"completed_at": now.isoformat()}, path=path)
+    rows = [{"rating_key": str(i), "tmdb_id": str(100 + i), "media_type": "movie"} for i in range(30)]
+    inventory = {"Movies": rows}
+    selected = {"Movies": {row["rating_key"] for row in rows}}
+    request = AsyncMock(return_value={"changes": []})
+    monkeypatch.setattr(details, "tmdb_api_request", request)
+
+    def run(when):
+        plan = tmdb_changes.prepare_tmdb_change_plan({}, {("s", "u"): False}, now=when, path=path)
+        assert asyncio.run(details.classify_change_work({}, plan, inventory, selected, None)) == ({}, 12)
+        tmdb_changes.commit_tmdb_change_checkpoint(plan, {}, path=path)
+        routes = {call.args[1] for call in request.await_args_list}
+        request.reset_mock()
+        return routes
+
+    first = run(now)
+    second = run(now)
+    assert first.isdisjoint(second)
+    tomorrow = tmdb_changes.prepare_tmdb_change_plan(
+        {}, {("s", "u"): False}, now=now + timedelta(days=1), path=path,
+    )
+    assert not tomorrow["unclassified_probes"]

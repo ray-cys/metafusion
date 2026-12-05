@@ -94,10 +94,15 @@ def prepare_tmdb_change_plan(
         plan.update(status="checkpoint_stale", force_full_scan=True)
         return plan
 
+    end_date = current.date().isoformat()
+    previous_probes = saved.get("unclassified_change_probes")
+    if not isinstance(previous_probes, dict) or previous_probes.get("date") != end_date:
+        previous_probes = {}
     plan.update(
         status="ready",
+        unclassified_probes=dict.fromkeys(previous_probes.get("endpoints", [])),
         start_date=completed.date().isoformat(),
-        end_date=current.date().isoformat(),
+        end_date=end_date,
         previous_checkpoint=completed.isoformat(),
         refresh_window={
             "end_date": current.date().isoformat(),
@@ -282,6 +287,10 @@ def commit_tmdb_change_checkpoint(plan, summary, *, path=None):
     }
     window = plan.get("refresh_window")
     if plan["status"] == "ready" and window:
+        record["unclassified_change_probes"] = {
+            "date": plan["end_date"],
+            "endpoints": list(plan.get("unclassified_probes", {}))[-72:],
+        }
         cutoff = time.time() - CHANGE_REFRESH_REUSE_SECONDS
         fresh_queries = {
             key: stamp for key, stamp in {**window["previous"], **window["refreshed"]}.items()

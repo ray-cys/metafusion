@@ -435,8 +435,10 @@ and do not contaminate an individual job file.
 remains an emergency size limit for one unusually verbose run; additional parts
 use the same filename followed by a timestamp suffix and are retained or removed
 with their parent run. Set `LOG_MAX_MB=0` when every run must remain in exactly
-one file regardless of size. Dry runs continue to write only to Docker output so
-that their no-persistent-write contract is preserved. A legacy
+one file regardless of size. For example, after two scheduled jobs you will
+see two timestamped files in `/config/logs`. The previous log is already closed
+and retained, so you can open it while the new job is running. Dry runs write
+only to Docker output. A legacy
 `/config/logs/metafusion.log` from an older release is left untouched and is no
 longer appended.
 
@@ -494,6 +496,16 @@ Routine healthy increases and lane timing details are at DEBUG. A circuit
 opening remains a warning. The INFO performance line names the slowest
 measured stage, TMDb cache hit rate, and key provider totals. Detailed endpoint
 timings, cache statistics, and measured response sizes are at DEBUG.
+DEBUG also counts why a prior TMDb refresh could not be reused, including missing
+evidence at UTC rollover. Change-detail probes favor titles that have not already
+returned inconclusive details on the same UTC day. The existing broad refresh
+still applies when the detail evidence is insufficient.
+
+Kometa-mode Plex readback checks newly written outputs first. Extra metadata
+checks can use spare time in the same five-second budget. The final summary
+flags repeated differences and due outputs that have waited at least 24 hours.
+When Plex omits a sort-title attribute, readback checks the displayed title as
+the default. An explicit Plex sort title is compared directly.
 
 TMDb, Fanart.tv, and Plex circuit failure counts and unexpired cooldowns are
 retained across scheduled jobs. Connector identities are one-way hashes; URLs,

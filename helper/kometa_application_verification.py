@@ -50,6 +50,13 @@ def _scalar(value):
     return " ".join(str(value or "").split())
 
 
+def scalar_matches(field, expected, actual, title):
+    # Plex can omit titleSort when its effective sort value is the item title.
+    if field == "sort_title" and actual is None:
+        actual = title
+    return _scalar(expected) == _scalar(actual)
+
+
 def _tags(values):
     if isinstance(values, str):
         values = [values]
@@ -122,7 +129,7 @@ def compare_kometa_entry(entry, item, item_type):
             reason = "one or more generated values are absent from Plex"
         else:
             attribute = SCALAR_ATTRIBUTES[field]
-            field_matches = _scalar(expected) == _scalar(getattr(target, attribute, None))
+            field_matches = scalar_matches(field, expected, getattr(target, attribute, None), getattr(target, "title", None))
             reason = "generated value differs from Plex"
         if field_matches:
             matched += 1

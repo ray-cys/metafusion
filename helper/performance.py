@@ -197,6 +197,14 @@ def log_performance_summary(logger, tracker):
     ))
     logger.debug("[Performance] TMDb verified season scope | Shows: %d",
                 int(counters.get("tmdb_shows_with_scoped_season_refresh", 0)))
+    logger.debug("[Performance] TMDb refresh reuse decisions | %s", format_fields(
+        ("Reused from earlier runs", int(counters.get("tmdb_refresh_reused_across_runs", 0))),
+        ("No recorded refresh", int(counters.get("tmdb_refresh_reuse_no_prior_refresh", 0))),
+        ("Outside reuse window", int(counters.get("tmdb_refresh_reuse_outside_reuse_window", 0))),
+        ("Newer provider change", int(counters.get("tmdb_refresh_reuse_newer_provider_change", 0))),
+        ("UTC rollover without verification", int(counters.get("tmdb_refresh_reuse_rollover_unverified", 0))),
+        ("Cached payload unavailable", int(counters.get("tmdb_refresh_reuse_positive_payload_missing", 0))),
+    ))
     logger.debug("[Performance] TMDb cache maintenance | %s", format_fields(
         ("Expired rows", int(counters.get("tmdb_cache_expired_rows", 0))),
         ("Evicted rows", int(counters.get("tmdb_cache_evicted_rows", 0))),

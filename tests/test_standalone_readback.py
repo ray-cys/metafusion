@@ -77,6 +77,15 @@ def test_direct_metadata_and_artwork_readback(tmp_path, monkeypatch):
     assert probe("metadata:episode:1:2/summary") == "confirmed"
     assert probe("metadata:episode:1:3/summary") == "unverifiable"
     assert probe("metadata:item/title") == "confirmed"
+    entry["sort_title"] = "Series"
+    assert probe("metadata:item/sort_title") == "confirmed"
+    entry["sort_title"] = "Series, The"
+    assert probe("metadata:item/sort_title") == "different"
+    episode["sort_title"] = "Second"
+    session.routes["/library/metadata/3"] = b'<MediaContainer><Video title="Second"/></MediaContainer>'
+    assert probe("metadata:episode:1:2/sort_title") == "confirmed"
+    session.routes["/library/metadata/3"] = b'<MediaContainer><Video title="Second" titleSort="Custom"/></MediaContainer>'
+    assert probe("metadata:episode:1:2/sort_title") == "different"
     entry["genre"] = ["Action"]
     assert probe("metadata:item/title") == "confirmed"
     assert probe("metadata:item/genre") == "different"
@@ -116,6 +125,7 @@ def test_direct_metadata_and_artwork_readback(tmp_path, monkeypatch):
 
 def test_global_budget_restart_and_backoff(tmp_path, monkeypatch):
     store = {}
+    monkeypatch.setattr(follow, "MAX_METADATA_PROBES", follow.MAX_PROBES)
     monkeypatch.setattr(
         follow, "load_application_record", lambda key: copy.deepcopy(store.get(key))
     )
@@ -432,3 +442,32 @@ def test_readback_distinguishes_repeated_differences_from_first_checks(monkeypat
     ))
     assert "Awaiting first check: 1 | Repeated differences: 1" in config["_readback_summary"]
     assert f"Output: {out} | Consecutive differences: 2 | Age: 240 min" in caplog.text
+
+
+def test_readback_spare_budget_prioritizes_first_checks_and_bounds_artwork(tmp_path, monkeypatch):
+    now = 100 * follow.HOUR
+    monkeypatch.setattr(follow.time, "time_ns", lambda: now)
+    pending = {"1": {
+        **{f"/poster-{i}": {"written": 50 * follow.HOUR, "due": 95 * follow.HOUR, "attempts": 0}
+           for i in range(follow.MAX_PROBES + 2)},
+        **{f"metadata:episode:1:{i}/title": {
+            "written": 50 * follow.HOUR, "due": 97 * follow.HOUR, "attempts": 0,
+        } for i in range(20)},
+        "metadata:item/sort_title": {
+            "written": 50 * follow.HOUR, "due": 90 * follow.HOUR, "attempts": 2, "last_checked": 89 * follow.HOUR,
+        },
+    }}
+    monkeypatch.setattr(follow, "load_application_record", lambda key: None if key.endswith(":history") else pending)
+    monkeypatch.setattr(follow, "save_application_record", lambda *a, **kw: None)
+    inspect = AsyncMock(return_value="confirmed")
+    monkeypatch.setattr(follow, "inspect_output", inspect)
+    section = SimpleNamespace(title="TV", uuid="tv", _server=SimpleNamespace(machineIdentifier="s"))
+    config = {"settings": {"mode": "kometa", "path": str(tmp_path)}}
+
+    asyncio.run(follow.verify_changed(config, [section], {"TV": [{"rating_key": "1"}]}, None, logging.getLogger()))
+
+    outputs = [call.args[4] for call in inspect.await_args_list]
+    assert len(outputs) == follow.MAX_METADATA_PROBES
+    assert sum(output.startswith("/poster-") for output in outputs) == follow.MAX_PROBES
+    assert "metadata:item/sort_title" not in outputs
+    assert "Due outputs at least 24 hours old: 11" in config["_readback_attention"]

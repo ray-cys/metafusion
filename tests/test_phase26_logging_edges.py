@@ -492,11 +492,12 @@ def test_attention_summary_keeps_metadata_failures_and_missing_files_separate(mo
               "file_counts_by_type": {"season_checked": 806, "season_present": 805, "season_unreadable": 1}}
     app_logging.log_final_summary(logger, 3, {"TV": {"library_type": "tv", "total_items": 1,
         "library_summary": counts}}, {}, None, None, ["TV"], [{"title": "TV"}],
-        {"settings": {}, "_summary_run_failed": run_failed, "_scan_summary": [("TV", "incremental", "none", "none", "2026-12-02T11:35:00+00:00", "")]},
+        {"settings": {}, "_summary_run_failed": run_failed, "_readback_attention": "Plex readback backlog | Due outputs at least 24 hours old: 2", "_scan_summary": [("TV", "incremental", "none", "none", "2026-12-02T11:35:00+00:00", "")]},
         {"metadata_basic": True, "season": True})
     info = [message for level, message in logger.records if level == "info"]
     assert any(f"[Summary] Run | {outcome} |" in line for line in info)
     assert info.index("[Summary] Needs attention") < info.index("[Summary] Metadata · Kometa YAML")
+    assert "[Summary] Plex readback backlog | Due outputs at least 24 hours old: 2" in info
     assert any("Example | " + reason in line for line in info)
     assert any("Planned outcomes missing: 1" in line for line in info)
     debug = [message for level, message in logger.records if level == "debug"]

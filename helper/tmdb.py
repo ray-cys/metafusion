@@ -157,23 +157,27 @@ def _positive_details(value):
 
 def _cached_query(cache_hash, endpoint, refresh, refreshed, window):
     reuse = bool(refresh and refreshed is not None and cache_hash in refreshed)
+    reason = None
     recent = False
-    if window:
+    if window and not reuse:
         stamp = window["previous"].get(cache_hash)
         scope = "/".join(endpoint.split("/")[:2])
-        newer = window["evidence"].get(scope, 0)
-        recent = (
-            isinstance(stamp, (int, float))
-            and 0 <= time.time() - stamp < CHANGE_REFRESH_REUSE_SECONDS
-            and newer <= stamp
-            and (stamp >= window.get("day_start", 0) or scope in window.get("verified", ()))
-        )
+        if not isinstance(stamp, (int, float)):
+            reason = "no_prior_refresh"
+        elif not 0 <= time.time() - stamp < CHANGE_REFRESH_REUSE_SECONDS:
+            reason = "outside_reuse_window"
+        elif window["evidence"].get(scope, 0) > stamp:
+            reason = "newer_provider_change"
+        elif stamp < window.get("day_start", 0) and scope not in window.get("verified", ()):
+            reason = "rollover_unverified"
+        else:
+            recent = True
     if refresh and not (reuse or recent):
-        return _CACHE_MISS, False, False
+        return _CACHE_MISS, False, False, reason
     value = tmdb_response_cache.get(cache_hash, _CACHE_MISS)
-    if recent and not reuse and not _positive_details(value):
-        return _CACHE_MISS, False, False
-    return value, reuse, recent
+    if recent and not _positive_details(value):
+        return _CACHE_MISS, False, False, "positive_payload_missing"
+    return value, reuse, recent, None
 
 
 _DETAIL_ROUTES = (
@@ -251,16 +255,16 @@ async def tmdb_api_request(
     cache_hash = _query_hash(url, query)
     check_conflict = refresh_reason == "episode_conflict"
     refreshed = None if check_conflict else config.get("_tmdb_refreshed_queries")
-    cached_response, reuse, recent_refresh = (
+    cached_response, reuse, recent_refresh, rejection = (
         _cached_query(cache_hash, endpoint_or_url, refresh_cache, refreshed, refresh_window)
-        if cache else (_CACHE_MISS, False, False)
+        if cache else (_CACHE_MISS, False, False, None)
     )
     superset_hashes = []
     if cache and cached_response is _CACHE_MISS:
         for superset_params in cache_superset_params:
             superset_hash = _query_hash(url, query | superset_params)
             superset_hashes.append(superset_hash)
-            combined, combined_reuse, combined_recent = _cached_query(
+            combined, combined_reuse, combined_recent, _ = _cached_query(
                 superset_hash, endpoint_or_url, refresh_cache, refreshed, refresh_window
             )
             if not _positive_details(combined):
@@ -349,6 +353,8 @@ async def tmdb_api_request(
         return _detail_payload(await asyncio.shield(task), include_observation)
     if reuse:
         refreshed.discard(cache_hash)  # An expired or evicted refresh needs fresh validation.
+    if performance and rejection:
+        performance.increment("tmdb_refresh_reuse_" + rejection)
     cache_enabled = config.get("tmdb_cache", {}).get("enabled", True)
     forced_reason = (refresh_reason or "explicit") if refresh_cache and cache and cache_enabled else None
     if cache and cache_enabled:

@@ -171,10 +171,13 @@ async def classify_change_work(config, plan, inventories, selected, session):
                     cost += DETAIL_BUDGET
                 costs[endpoint] = max(costs.get(endpoint, 0), cost)
 
+    unclassified = plan.setdefault("unclassified_probes", {})
+    probed_order = {endpoint: index for index, endpoint in enumerate(unclassified)}
     # TV commonly has multiple season requests to avoid. Leave some capacity
     # for movies when both libraries have eligible changes.
     ranked = sorted(candidates, key=lambda key: (
-        -costs[key], -len(candidates[key]), hashlib.sha256((plan["end_date"] + key).encode()).digest(),
+        probed_order.get(key, -1), -costs[key], -len(candidates[key]),
+        hashlib.sha256((plan["end_date"] + key).encode()).digest(),
     ))
     shows = [endpoint for endpoint in ranked if endpoint.startswith("tv/")]
     movies = [endpoint for endpoint in ranked if endpoint.startswith("movie/")]
@@ -228,7 +231,10 @@ async def classify_change_work(config, plan, inventories, selected, session):
     results = await asyncio.gather(*(lookup(e) for e in endpoints), return_exceptions=True)
     work = {}
     for endpoint, lanes in zip(endpoints, results, strict=True):
+        unclassified.pop(endpoint, None)
         if isinstance(lanes, set) and lanes:
             for library, rating in candidates[endpoint]:
                 work.setdefault(library, {})[rating] = sorted(lanes)
+        elif not isinstance(lanes, set) or endpoint not in plan.get("refresh_window", {}).get("verified", ()):
+            unclassified[endpoint] = None
     return work, len(endpoints)
