@@ -503,6 +503,12 @@ def test_kometa_comparison_checks_generated_subset_and_reloads_each_child_once()
     assert item.reload_count == episode.reload_count == 1
     assert season.reload_count == 0
 
+    del item.titleSort
+    assert kometa_application_verification.compare_kometa_entry(entry, item, "show")["status"] == "applied"
+    custom_entry = {**entry, "sort_title": "Example, The"}
+    result = kometa_application_verification.compare_kometa_entry(custom_entry, item, "show")
+    assert [mismatch["field"] for mismatch in result["mismatches"]] == ["sort_title"]
+
     episode.title = "Different"
     result = kometa_application_verification.compare_kometa_entry(entry, item, "show")
     assert result["status"] == "partial"
