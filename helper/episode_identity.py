@@ -317,18 +317,25 @@ def plex_episode_layout_evidence(episode, order):
     # Pace depends on the inventory response. Accessing PlexAPI's empty
     # partial fields can fetch each episode again, so use only loaded fields.
     loaded = vars(episode)
-    files = {
-        path for media in (loaded.get("media") or ())
-        for part in (vars(media).get("parts") or ())
-        if (path := vars(part).get("file"))
-    }
+    xml = loaded.get("_data")
+    if xml is not None:
+        files = {path for part in xml.iterfind("./Media/Part") if (path := part.get("file"))}
+        duration_text = str(xml.get("duration") or "")
+        duration = int(duration_text) if duration_text.isdecimal() else None
+    else:
+        files = {
+            path for media in (loaded.get("media") or ())
+            for part in (vars(media).get("parts") or ())
+            if (path := vars(part).get("file"))
+        }
+        duration = loaded.get("duration")
     if len(files) != 1:
         return {}
     path = files.pop()
     return {
         "media_key": sha256(path.encode()).hexdigest(),
         "file_episode_title": _file_episode_name(PurePath(path).stem),
-        "duration_ms": loaded.get("duration"),
+        "duration_ms": duration,
         "episode_order": order,
     }
 

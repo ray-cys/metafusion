@@ -544,6 +544,12 @@ def test_layout_evidence_uses_only_loaded_plex_parts():
     assert proof["file_episode_title"] == "double finale"
     assert proof["duration_ms"] == 5100000
     assert proof["media_key"] == hashlib.sha256(part.file.encode()).hexdigest()
+    xml = ElementTree.fromstring(
+        f'<Video duration="5100000"><Media><Part file="{part.file}"/><Part/></Media></Video>'
+    )
+    assert ep.plex_episode_layout_evidence(Obj(_data=xml), "tmdbAiring") == proof
+    xml.attrib.pop("duration")
+    assert ep.plex_episode_layout_evidence(Obj(_data=xml), "tmdbAiring")["duration_ms"] is None
     part.file = "/library/unnamed.mkv"
     assert ep.plex_episode_layout_evidence(episode, "tmdbAiring")["file_episode_title"] == ""
     episode.media[0].parts.append(Obj(file="/library/another.mkv"))
