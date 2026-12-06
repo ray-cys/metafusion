@@ -4,6 +4,8 @@
 import re
 from collections import Counter
 from datetime import date
+from hashlib import sha256
+from pathlib import PurePath
 
 EPISODE_DETAIL_JOB_LIMIT = 24
 EPISODE_DETAIL_SHOW_LIMIT = 2
@@ -299,3 +301,96 @@ def verified_group(meta, group, missing_pairs, preserved=()):
         if not direct or pair in missing_pairs:
             selected[pair] = episode
     return {**group, "episodes": selected}
+
+
+def _normalized_episode_name(value):
+    return " ".join(re.findall(r"[^\W_]+", str(value or "").casefold().replace("'", "").replace("’", "")))
+
+
+def _file_episode_name(filename):
+    match = re.search(r"s\d{1,3}e\d{1,4}(?:-e\d{1,4})?[ ._-]+([^\[]+)", filename, re.I)
+    return _normalized_episode_name(match[1]) if match else ""
+
+
+def plex_episode_layout_evidence(episode, order):
+    """Collect one unambiguous Plex part, without opening media files."""
+    # Pace depends on the inventory response. Accessing PlexAPI's empty
+    # partial fields can fetch each episode again, so use only loaded fields.
+    loaded = vars(episode)
+    files = {
+        path for media in (loaded.get("media") or ())
+        for part in (vars(media).get("parts") or ())
+        if (path := vars(part).get("file"))
+    }
+    if len(files) != 1:
+        return {}
+    path = files.pop()
+    return {
+        "media_key": sha256(path.encode()).hexdigest(),
+        "file_episode_title": _file_episode_name(PurePath(path).stem),
+        "duration_ms": loaded.get("duration"),
+        "episode_order": order,
+    }
+
+
+def _fits_combined_runtime(source, first, second):
+    runtime = source.get("runtime")
+    parts = first.get("duration_ms"), second.get("duration_ms")
+    if not isinstance(runtime, (int, float)) or not all(isinstance(p, (int, float)) and p > 0 for p in parts):
+        return False
+    combined = runtime * 60000
+    return combined >= 1.5 * max(parts) and 0.8 * combined <= sum(parts) <= 1.2 * combined
+
+
+def _matches_combined_parts(source, first, second):
+    # One corroborated anchor and two title hints are required. Plex may have
+    # assigned the next episode's date and GUID to a shifted second part.
+    if not _fits_combined_runtime(source, first, second):
+        return False
+    if episode_evidence(first, source) not in {"id", "title_date"}:
+        return False
+    title = _normalized_episode_name(source.get("name"))
+    first_name = first.get("file_episode_title")
+    second_name = second.get("file_episode_title")
+    if not (title and first_name and second_name):
+        return False
+    parts = [_normalized_episode_name(s) for s in str(source.get("name") or "").split(";")]
+    if len(parts) == 2 and [first_name, second_name] == parts:
+        return True
+    base = re.sub(r" \d+$", "", title)
+    numbered_first = re.fullmatch(re.escape(base) + r" (?:part )?([1-9]\d*)", first_name)
+    numbered_second = re.fullmatch(re.escape(base) + r" (?:part )?([1-9]\d*)", second_name)
+    return bool(numbered_first and numbered_second and int(numbered_first[1]) + 1 == int(numbered_second[1]))
+
+
+def episode_layout_holds(meta, season, indexed, overrides=None, mapping=None, reviews=None):
+    """Hold unsafe Plex destinations before any numbered TMDb write."""
+    if (season <= 0 or overrides or mapping or not meta.get("child_inventory_complete")
+            or str(meta.get("episode_ordering") or "").casefold() not in TMDB_AIRED):
+        return {}
+    inventory = Counter((meta.get("seasons_episodes") or {}).get(season, ()))
+    evidence = meta.get("episode_evidence", {})
+    plex = {number: evidence.get((season, number), {}) for number, count in inventory.items() if count == 1}
+    holds = {}
+    shifted_from = None
+    for number, current in sorted(plex.items()):
+        if (season, number) in (reviews or {}):
+            continue
+        previous = plex.get(number - 1, {})
+        if current.get("media_key") and current["media_key"] == previous.get("media_key"):
+            if number not in indexed or episode_evidence(current, indexed[number]) != "id":
+                holds[number] = {"layout": "shared_file", "related_episode": number - 1}
+            continue
+        if shifted_from is not None:
+            source = indexed.get(number, {})
+            title = _normalized_episode_name(source.get("name"))
+            if title and title == current.get("file_episode_title") and episode_evidence(current, source) in {"id", "title_date"}:
+                shifted_from = None
+            else:
+                holds[number] = {"layout": "shifted_after_combined_episode", "related_episode": shifted_from}
+                continue
+        if (season, number - 1) not in (reviews or {}) and _matches_combined_parts(indexed.get(number - 1, {}), previous, current):
+            shifted_from = number - 1
+            holds[number - 1] = {"layout": "combined_episode_parts", "related_episode": number}
+            holds[number] = {"layout": "combined_episode_parts", "related_episode": number - 1}
+    return holds

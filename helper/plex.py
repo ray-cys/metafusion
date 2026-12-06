@@ -12,6 +12,7 @@ from plexapi.library import ShowSection
 from plexapi.server import PlexServer
 
 from helper.concurrency import CircuitOpenError, runtime_slot
+from helper.episode_identity import plex_episode_layout_evidence
 from helper.logging import log_plex_event, redact_secrets
 from helper.plex_paths import translate_plex_path
 
@@ -947,6 +948,7 @@ async def get_plex_metadata(
                 error=e,
             )
     
+    episode_ordering = show_ordering(item) or _plex_config.get("_library_order")
     episode_evidence = {}
     seasons_episodes = None
     plex_season_artwork = {}
@@ -974,6 +976,7 @@ async def get_plex_metadata(
                     "date": str(getattr(episode, "originallyAvailableAt", "") or "")[:10],
                     "title": getattr(episode, "title", None),
                     "updated_at": str(getattr(episode, "updatedAt", "") or ""),
+                    **plex_episode_layout_evidence(episode, episode_ordering),
                 }
                 plex_seasons.add(season_number)
                 seasons_episodes.setdefault(season_number, []).append(episode_number)
@@ -1058,10 +1061,7 @@ async def get_plex_metadata(
             "background": getattr(item, "art", None),
             "seasons": plex_season_artwork,
         },
-        "episode_ordering": (
-            show_ordering(item)
-            or _plex_config.get("_library_order")
-        ),
+        "episode_ordering": episode_ordering,
         "server_id": getattr(
             getattr(getattr(item, "librarySection", None), "_server", None),
             "machineIdentifier",

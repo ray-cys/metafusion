@@ -20,6 +20,7 @@ from helper.episode_identity import (
     displaced_episode_by_guid,
     episode_detail_gaps,
     episode_evidence,
+    episode_layout_holds,
     episode_target,
     fill_episode_detail_gaps,
     matches_episode_detail,
@@ -56,7 +57,12 @@ from helper.provider_mappings import (
     resolve_split_series_mapping,
     reviewed_episode_bindings,
 )
-from helper.provider_retry import episode_overview_retry_after, held_episode_output
+from helper.provider_retry import (
+    changed_binding,
+    episode_binding,
+    episode_overview_retry_after,
+    held_episode_output,
+)
 from helper.report_identity import item_report_record
 from helper.runtime import DiskPressureError
 from helper.state_db import resolve_identity_reviews, save_identity_binding
@@ -3005,6 +3011,9 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
                 or any(peer[0] != tmdb_id for peer in row.get("related_slots", ()))):
             return None
         season, number = row["slot"]
+        local = evidence.get((season, number), {})
+        if changed_binding(row.get("binding", {}), episode_binding(local)):
+            return None
         if number not in inventory.get(season, ()) or season in config.get("_excluded_seasons", ()):
             return None
         if row["kind"] == "fields" and str(evidence.get((season, number), {}).get("tmdb_id")) != row["source"][2]:
@@ -3053,6 +3062,9 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
                 )
             details = fetched_seasons[season]
             indexed, conflicts = numbered_episode_rows(details or {})
+            # Hand a shifted season to the normal builder so every affected slot is held.
+            if episode_layout_holds(meta, season, indexed):
+                return None
             source = normalize_episode(indexed.get(number, {}))
             verified = number in indexed and episode_evidence(evidence.get((season, number), {}), source) in {"id", "title_date"}
             if verified and kind == "mapping":
@@ -3087,10 +3099,12 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
                         verified = False
                         break
             ids = []
+            catalogue_gap = row.get("catalogue_gap") and number > max(indexed.keys() | conflicts.keys(), default=0)
             if verified:
                 fields = {"title": source["name"], "summary": source["overview"], "originally_available": source["air_date"]}
             elif kind == "mapping":
-                mapping_held.add((season, number))
+                if not catalogue_gap:
+                    mapping_held.add((season, number))
             else:
                 ids = conflicts.get(number, row["conflicting_ids"])
                 held[(season, number)] = ids
@@ -3109,13 +3123,15 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
                     plex_air_date=plex_episode.get("date"), plex_tmdb_episode_id=plex_episode.get("tmdb_id"),
                     plex_episode_order=meta.get("episode_ordering"), expected_tmdb_slot=[season, number],
                     last_tmdb_episode_number=max(indexed.keys() | conflicts.keys(), default=0),
+                    verified_binding=episode_binding(plex_episode) if verified else {},
                 )
             config.setdefault("_native_observations", []).append((
                 {"library": config.get("_library_name"), "rating_key": meta.get("ratingKey"),
                  "title": title, "media_type": "tv", "tmdb_id": tmdb_id,
                  "season_number": season, "episode_number": number},
                 "episode_mapping", "mapped" if verified else (
-                    "episode_order_unresolved" if kind == "mapping" else "tmdb_slot_conflict"
+                    ("awaiting_provider_episode" if catalogue_gap else "episode_order_unresolved")
+                    if kind == "mapping" else "tmdb_slot_conflict"
                 ), verified, details_for_finding,
             ))
             if not verified:
@@ -3734,6 +3750,7 @@ async def _build_tv(
             }
 
         split_pairs = set()
+        layout_holds = {}
         conflicting_pairs = {}
         primary_slots: dict[tuple[int, int], tuple[tuple[str, int, int], list[str], Any]] = {}
         held_cross_slots: dict[tuple[int, int], tuple] = {}
@@ -3879,8 +3896,14 @@ async def _build_tv(
                 source_id, _ = season_source(season_number)
                 if isinstance(target_details.get("episodes"), list):
                     source_indexes[str(source_id), target_season] = (indexed, conflicts)
+                layout = episode_layout_holds(meta, season_number, indexed, episode_overrides, series_mapping, reviews)
                 for plex_episode, target_episode in pairs:
                     pair = (season_number, plex_episode)
+                    if plex_episode in layout:
+                        layout_holds[pair] = layout[plex_episode]
+                        if queue is not None and queue_item is not None:
+                            queue.finish(queue.key(queue_item, pair), recovered=True, confirmed=True)
+                        continue
                     ids = conflicts.get(target_episode)
                     source = (str(source_id), target_season, target_episode)
                     season_id = target_details.get("id")
@@ -3985,7 +4008,7 @@ async def _build_tv(
             for season, season_data in seasons_data.items()
             for episode in season_data.get("episodes", {})
         }
-        missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys()
+        missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys() - layout_holds.keys()
         displaced_sources = {}
         if (missing_pairs and meta.get("child_inventory_complete") and not failed_seasons
                 and not series_mapping and not episode_overrides
@@ -4034,6 +4057,7 @@ async def _build_tv(
         pending_pairs = set()
         unresolved_pairs = set()
         mature_unmapped = {}
+        confirmed_catalogue_gaps = {}
         if missing_pairs:
             group_mapping = None if episode_overrides or series_mapping else await resolve_episode_group_mapping(
                 config,
@@ -4050,7 +4074,7 @@ async def _build_tv(
                         for pair, episode in group_mapping["episodes"].items()
                     },
                 }
-            group_mapping = verified_group(meta, group_mapping, missing_pairs, split_pairs | conflicting_pairs.keys() | episode_receipts.keys())
+            group_mapping = verified_group(meta, group_mapping, missing_pairs, split_pairs | conflicting_pairs.keys() | episode_receipts.keys() | layout_holds.keys())
             if group_mapping:
                 for (season_number, episode_number), episode in sorted(
                     group_mapping["episodes"].items()
@@ -4111,7 +4135,7 @@ async def _build_tv(
                         except ValueError:
                             air_date = None
                         if air_date and air_date < datetime.now(timezone.utc).date() - timedelta(days=30):
-                            mature_unmapped[pair] = {
+                            slot_details = {
                                 "plex_air_date": plex_air_date,
                                 "catalogue_air_date": catalogue_air_date,
                                 "plex_tmdb_episode_id": plex_episode.get("tmdb_id"),
@@ -4119,6 +4143,14 @@ async def _build_tv(
                                 "expected_tmdb_slot": [target_season, target_episode],
                                 "last_tmdb_episode_number": max(available, default=0),
                             }
+                            catalogue_gap = bool(rows and not plex_episode.get("tmdb_id") and plex_air_date
+                                                 and not series_mapping and not episode_overrides
+                                                 and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED)
+                            if catalogue_gap:
+                                confirmed_catalogue_gaps[pair] = slot_details
+                                pending_pairs.add(pair)
+                            else:
+                                mature_unmapped[pair] = slot_details
                             if (queue is not None and queue_item is not None
                                     and not series_mapping and not episode_overrides
                                     and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED):
@@ -4131,7 +4163,10 @@ async def _build_tv(
                                     target=pair, kind="mapping", evidence=plex_episode, direct=True,
                                     language=config.get("tmdb", {}).get("language"),
                                 )
-                                queue.finish(key, recovered=False, confirmed=True)
+                                if catalogue_gap:
+                                    queue.rows[key]["catalogue_gap"] = True
+                                if queue.rows[key]["due"] <= queue.now or key in queue.reserved:
+                                    queue.finish(key, recovered=False, confirmed=True)
 
                         else:
                             pending_pairs.add(pair)
@@ -4172,6 +4207,11 @@ async def _build_tv(
             mapped = episode in seasons_data.get(season, {}).get("episodes", {})
             if (season, episode) in split_pairs:
                 config.setdefault("_native_observations", []).append((subject, "episode_mapping", "split_preserved", True, {}))
+            elif (season, episode) in layout_holds:
+                config.setdefault("_native_observations", []).append((
+                    subject, "episode_mapping", "episode_layout_conflict", False,
+                    {**layout_holds[(season, episode)], "existing_metadata_preserved": True},
+                ))
             elif (season, episode) in conflicting_pairs:
                 config.setdefault("_native_observations", []).append(
                     (subject, "episode_mapping", "tmdb_slot_conflict", False, conflicting_pairs[(season, episode)])
@@ -4189,7 +4229,7 @@ async def _build_tv(
                 ))
             elif mapped or (season, episode) in pending_pairs or (season, episode) in unresolved_pairs:
                 reason = "mapped" if mapped else "awaiting_provider_episode" if (season, episode) in pending_pairs else "episode_order_unresolved"
-                config.setdefault("_native_observations", []).append((subject, "episode_mapping", reason, mapped, {}))
+                config.setdefault("_native_observations", []).append((subject, "episode_mapping", reason, mapped, confirmed_catalogue_gaps.get((season, episode), {})))
         metadata_pending_count = len(pending_pairs)
         if pending_pairs:
             metadata_pending_signature = value_fingerprint((tmdb_id, sorted(pending_pairs)))
@@ -4294,7 +4334,7 @@ async def _build_tv(
             "builder_metadata_diagnostics", media_type="TV Show",
             full_title=full_title, diagnostics=diagnostics,
         )
-        if metadata_fetch_failed or conflicting_pairs or mature_unmapped:
+        if metadata_fetch_failed or conflicting_pairs or mature_unmapped or layout_holds:
             reasons = []
             if failed_seasons:
                 reasons.append("Season data unavailable: " + ", ".join(map(str, sorted(failed_seasons))))
@@ -4302,15 +4342,15 @@ async def _build_tv(
                 reasons.append("Episode mapping unresolved: " + _episode_pair_labels(unresolved_pairs))
             if mature_unmapped:
                 reasons.append("Past-airdate Plex episodes need mapping review: " + _episode_pair_labels(mature_unmapped))
+            if layout_holds:
+                reasons.append("Plex episode file layout differs from TMDb: " + _episode_pair_labels(layout_holds))
             if conflicting_pairs:
                 reasons.append("Conflicting TMDb episode records: " + _episode_pair_labels(conflicting_pairs))
             result["metadata_failure_reason"] = " | ".join(reasons)
             metadata_action = "failed" if metadata_fetch_failed else "partial"
             is_complete = False
-            if mature_unmapped:
-                result["metadata_episodes_held"] = len(mature_unmapped)
-            if conflicting_pairs:
-                result["metadata_episodes_held"] = len(conflicting_pairs) + len(mature_unmapped)
+            result["metadata_episodes_held"] = len(mature_unmapped) + len(conflicting_pairs) + len(layout_holds)
+            if conflicting_pairs or layout_holds:
                 previous_seasons = existing_metadata.get("seasons", {})
                 result["metadata_episodes_updated"] = sum(
                     episode != previous_seasons.get(season, {}).get("episodes", {}).get(number)

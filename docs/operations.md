@@ -1091,6 +1091,21 @@ or reads only the relevant season when it has to resolve the slot.
 Older queue entries and shows with custom or ambiguous ordering use the
 regular path.
 
+For Plex libraries using TMDb Aired ordering, MetaFusion checks available media
+part information before writing episode metadata. Adjacent split files need
+matching part titles, a corroborated TMDb episode, and compatible runtimes.
+When numbering has shifted, the affected slots keep their existing metadata
+until the file layout is corrected or the numbering is verified again.
+An additional Plex slot for the same file is held when it lacks a matching
+TMDb episode. These cases appear in findings as episode layout conflicts.
+MetaFusion reads this evidence from Plex's inventory without opening media files.
+
+When a dated Plex episode is beyond a complete TMDb season list and has no
+TMDb episode ID, MetaFusion reports that it is awaiting a provider episode.
+Retried catalogue gaps start at one day and back off to seven days. A relevant
+TMDb change or changed Plex item can bring the next check forward. Confirmed
+recoveries record the Plex binding and TMDb source in findings.
+
 The **TMDb episode recovery** line counts lookups and fields recovered.
 **Queued episode recovery cost** reports show processing time and network
 attempts for queue-only work. **TMDb forced refresh triggers** separates

@@ -534,3 +534,149 @@ def test_episode_identity_cannot_be_shared_across_numbered_slots():
     group = {"episodes": {(1, 1): rows[0], (2, 1): rows[1]}}
     assert ep.verified_group({}, group, set()) is None
     assert ep.verified_group({}, group, set(), preserved={(2, 1)})["episodes"] == {(1, 1): rows[0]}
+
+
+def test_layout_evidence_uses_only_loaded_plex_parts():
+    assert not ep.plex_episode_layout_evidence(Obj(), "tmdbAiring")
+    part = Obj(file="/library/Series.S01E02-E03.Double.Finale.[1080p].mkv")
+    episode = Obj(media=[Obj(parts=[part, Obj()])], duration=5100000)
+    proof = ep.plex_episode_layout_evidence(episode, "tmdbAiring")
+    assert proof["file_episode_title"] == "double finale"
+    assert proof["duration_ms"] == 5100000
+    assert proof["media_key"] == hashlib.sha256(part.file.encode()).hexdigest()
+    part.file = "/library/unnamed.mkv"
+    assert ep.plex_episode_layout_evidence(episode, "tmdbAiring")["file_episode_title"] == ""
+    episode.media[0].parts.append(Obj(file="/library/another.mkv"))
+    assert not ep.plex_episode_layout_evidence(episode, "tmdbAiring")
+
+
+def test_layout_guard_combined_parts_and_realignment():
+    source = {n: {"id": n + 100, "name": title, "runtime": runtime, "air_date": "2020-01-01"}
+              for n, title, runtime in [(1, "She's Leaving Home", 84), (2, "Time Stops", 43),
+                                         (3, "You're My Home", 43), (4, "Aligned", 43)]}
+    local = {(1, n): {"file_episode_title": title, "tmdb_id": str(n + 100), "duration_ms": 2580000,
+                     "media_key": f"file-{n}", "date": "2020-01-01"}
+             for n, title in [(1, "shes leaving home 1"), (2, "shes leaving home 2"),
+                               (3, "time stops"), (4, "aligned"), (5, "unknown")]}
+    meta = {"episode_ordering": "tmdbAiring", "child_inventory_complete": True,
+            "seasons_episodes": {1: [1, 2, 3, 4, 5]}, "episode_evidence": local}
+    holds = ep.episode_layout_holds(meta, 1, source)
+    assert {n: row["layout"] for n, row in holds.items()} == {
+        1: "combined_episode_parts", 2: "combined_episode_parts", 3: "shifted_after_combined_episode",
+    }
+    assert not ep.episode_layout_holds(meta, 1, source, reviews={(1, 1): {}})
+    local[(1, 2)]["duration_ms"] = None
+    assert not ep.episode_layout_holds(meta, 1, source)
+    local[(1, 2)]["duration_ms"] = 2580000
+    local[(1, 1)]["tmdb_id"] = "999"
+    assert not ep.episode_layout_holds(meta, 1, source)
+    local[(1, 1)]["tmdb_id"] = "101"
+    source[1]["name"] = "Sanctuary; Death and All His Friends"
+    local[(1, 1)]["file_episode_title"] = "sanctuary"
+    local[(1, 2)]["file_episode_title"] = "death and all his friends"
+    assert ep.episode_layout_holds(meta, 1, source)[2]["layout"] == "combined_episode_parts"
+    local[(1, 1)]["file_episode_title"] = ""
+    local[(1, 5)]["media_key"] = "file-4"
+    assert ep.episode_layout_holds(meta, 1, source) == {5: {"layout": "shared_file", "related_episode": 4}}
+    source[5] = {"id": 105}
+    assert not ep.episode_layout_holds(meta, 1, source)
+    meta["child_inventory_complete"] = False
+    assert not ep.episode_layout_holds(meta, 1, source)
+
+
+def test_layout_holds_protect_output_and_catalogue_gaps_back_off(monkeypatch, tmp_path):
+    import copy
+    import time
+
+    from test_phase26_builder_matrix import _config, _flags, _patch_identity, _show_meta
+
+    from helper.provider_retry import ProviderRetryState
+    from modules import builder
+
+    _patch_identity(monkeypatch)
+    gaps = {(1, n): {"rating_key": str(n), "media_key": f"part-{n}", "file_episode_title": title,
+                     "duration_ms": 2500000, "date": "2020-01-01", "episode_order": "tmdbAiring"}
+            for n, title in [(1, "pilot 1"), (2, "pilot 2"), (3, "elsewhere"), (4, "missing from catalogue")]}
+    gaps[(1, 1)]["tmdb_id"] = "101"
+    gaps[(1, 2)]["tmdb_id"] = "102"  # The scanner assigned the next title's ID.
+    source = [{"id": 101, "episode_number": 1, "name": "Pilot", "runtime": 84},
+              {"id": 102, "episode_number": 2, "name": "Elsewhere", "runtime": 42}]
+
+    async def fetch(*args, **kwargs):
+        return {"id": 51, "episodes": source}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", fetch)
+    meta = _show_meta(seasons_episodes={1: [1, 2, 3, 4]}, plex_seasons=[1],
+                      episode_evidence=gaps, episode_ordering="tmdbAiring", child_inventory_complete=True)
+    cfg = _config(tmp_path)
+    flags = _flags(metadata_basic=True, season=False, poster=False, background=False, dry_run=True)
+    cfg["_provider_retry_scope"] = ("server", "library")
+    retry = cfg["_provider_retry_state"] = ProviderRetryState({}, now=time.time())
+    item = ("server", "library", str(meta["ratingKey"]))
+    stale = retry.episodes.observe(item, (1, 2), "old", (), source=("200", "51", None),
+                                   target=(1, 2), direct=True, kind="mapping", language="en-US")
+    existing = {"metadata": {"Example Show (2020)": {"seasons": {1: {"episodes": {3: {"title": "Existing"}}}}}}}
+    output = {"metadata": {}}
+    retry.episodes.reserve([item])
+    assert asyncio.run(builder._retry_tv_episode_slots(
+        cfg, {"metadata": {}}, existing, meta, flags, object(),
+    )) is None
+    result = asyncio.run(builder._build_tv(cfg, output, feature_flags=flags, existing_yaml_data=existing,
+                                           meta=meta, session=object()))
+    assert output["metadata"]["Example Show (2020)"]["seasons"][1]["episodes"][3]["title"] == "Existing"
+    assert result["metadata_episodes_held"] == 4
+    assert stale not in retry.episodes.rows
+    assert {row[0]["episode_number"] for row in cfg["_native_observations"] if row[2] == "episode_layout_conflict"} == {1, 2, 3, 4}
+
+    from helper import mapping_diagnostics as diagnosis
+
+    async def read_meta(*args, **kwargs):
+        return meta
+
+    monkeypatch.setattr(diagnosis, "get_plex_metadata", read_meta)
+    monkeypatch.setattr(diagnosis, "tmdb_api_request", fetch)
+    report = asyncio.run(diagnosis.diagnose_mapping(Obj(), cfg))
+    assert report["status"] == "episode_layout_conflict"
+    assert report["episode_layout_conflicts"]["S01E03"]["layout"] == "shifted_after_combined_episode"
+    assert "proposed_configuration" not in report
+
+    # On a different library layout the last episode is a true catalogue gap.
+    meta = copy.deepcopy(meta)
+    meta["seasons_episodes"] = {1: [1, 4]}
+    cfg["_native_observations"] = []
+    asyncio.run(builder._build_tv(cfg, {"metadata": {}}, feature_flags=flags,
+                                  existing_yaml_data=existing, meta=meta, session=object()))
+    assert any(row[2] == "awaiting_provider_episode" and row[0]["episode_number"] == 4
+               for row in cfg["_native_observations"])
+    row = retry.episodes.rows[retry.episodes.key(item, (1, 4))]
+    assert row["catalogue_gap"] and row["due"] == retry.episodes.now + 86400
+    assert row["binding"]["media_key"] == "part-4"
+
+    # The next eligible retry remains passive and extends its backoff.
+    scoped = cfg["_provider_retry_state"] = ProviderRetryState(
+        {"episodes": retry.episodes.snapshot()}, now=row["due"],
+    )
+    scoped.episodes.reserve([item])
+    cfg["_native_observations"] = []
+    unchanged = asyncio.run(builder._retry_tv_episode_slots(
+        cfg, {"metadata": {}}, existing, meta, flags, object(),
+    ))
+    assert unchanged["metadata_action"] == "skipped"
+    assert cfg["_native_observations"][-1][2] == "awaiting_provider_episode"
+
+    # A changed file invalidates the retry binding before any write.
+    scoped.episodes.now += 2 * 86400
+    scoped.episodes.reserve([item])
+    meta["episode_evidence"][(1, 4)]["media_key"] = "replacement"
+    assert asyncio.run(builder._retry_tv_episode_slots(
+        cfg, {"metadata": {}}, existing, meta, flags, object(),
+    )) is None
+    meta["episode_evidence"][(1, 4)]["media_key"] = "part-4"
+    # A positive episode can be accepted once TMDb and Plex agree.
+    meta["episode_evidence"][(1, 4)]["title"] = "Fourth"
+    source.append({"id": 104, "episode_number": 4, "name": "Fourth", "air_date": "2020-01-01"})
+    output = {"metadata": {}}
+    recovered = asyncio.run(builder._retry_tv_episode_slots(cfg, output, existing, meta, flags, object()))
+    assert recovered["metadata_action"] == "upgraded"
+    assert cfg["_native_observations"][-1][4]["verified_binding"]["media_key"] == "part-4"
+    assert output["metadata"]["Example Show (2020)"]["seasons"][1]["episodes"][4]["title"] == "Fourth"

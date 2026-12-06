@@ -25,7 +25,7 @@ def plex_recovery_policy(config):
 
 
 def episode_binding(evidence):
-    return {field: str(evidence[field]) for field in ("rating_key", "tmdb_id") if evidence.get(field)}
+    return {field: str(evidence[field]) for field in ("rating_key", "tmdb_id", "media_key", "episode_order") if evidence.get(field)}
 
 
 def changed_binding(previous, current):
@@ -246,7 +246,8 @@ class EpisodeRecoveryQueue:
         row["attempted"] = self.now
         if confirmed:
             row["empty_checks"] = min(6, row["empty_checks"] + 1)
-            delay = min(7 * 86400, 6 * 3600 * 2 ** (row["empty_checks"] - 1))
+            first_delay = 86400 if row.get("catalogue_gap") else 6 * 3600
+            delay = min(7 * 86400, first_delay * 2 ** (row["empty_checks"] - 1))
         else:
             delay = 1800
         row["due"] = self.now + delay

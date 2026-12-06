@@ -208,7 +208,7 @@ def _apply(db, opened, item, code, resolved, evidence, stamp, run_id, changes):
             status="open",
             next_action=(
                 "await_provider_update" if code == "source_missing" else
-                "inspect_episode_mapping" if code == "episode_order_unresolved" else
+                "inspect_episode_mapping" if code in {"episode_order_unresolved", "episode_layout_conflict"} else
                 "review_ownership"
                 if code in {"protected_output", "ownership_collision", "locked_skipped"}
                 else "verify_application"

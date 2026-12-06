@@ -9,6 +9,7 @@ from helper.build_info import build_info
 from helper.config import BASE_CONFIG_DIR, report_retention
 from helper.episode_identity import (
     anthology_sources,
+    episode_layout_holds,
     episode_target,
     normalize_episode,
     numbered_episode_rows,
@@ -150,6 +151,8 @@ async def diagnose_mapping(item, config, session=None):
     indexes = {}
     conflicts = {}
     swaps = {}
+    layouts = {}
+    held_layouts = {}
     decisions = []
     missing_pairs = set()
     conflicting_pairs = set()
@@ -169,6 +172,11 @@ async def diagnose_mapping(item, config, session=None):
                 rows, conflicts[key] = numbered_episode_rows(await season_data(source_id, season))
                 indexes[key] = {n: normalize_episode(episode) for n, episode in rows.items()}
                 swaps[key] = reciprocal_episode_ids(meta, season, indexes[key], overrides, split_mapping)
+                layouts[key] = episode_layout_holds(meta, season, indexes[key], overrides, split_mapping, reviews)
+            if layout := layouts[key].get(pair[1]):
+                held_layouts[_pair_label(pair)] = layout
+                decisions.append({"plex": _pair_label(pair), "tmdb": None, "evidence": "episode_layout_conflict", **layout})
+                continue
             conflict_ids = conflicts[key].get(number)
             result = (
                 "tmdb_slot_conflict" if conflict_ids else
@@ -190,6 +198,15 @@ async def diagnose_mapping(item, config, session=None):
     record["tmdb_standard_episode_count"] = len(standard_pairs)
     if overrides:
         record["configured_overrides"] = {_pair_label(k): _pair_label(v) for k, v in overrides.items()}
+    if held_layouts:
+        record.update(
+            status="episode_layout_conflict",
+            episode_layout_conflicts=held_layouts,
+            explanation="Review the affected Plex files and episode ordering. Combined broadcasts "
+            "should occupy one TMDb aired slot. If two entries share a file, verify which slots "
+            "that file contains before changing its name.",
+        )
+        return record
     if not missing_pairs and not conflicting_pairs:
         status = "split_series" if split_mapping else "configured_override" if overrides else "aligned"
         if preserved:
