@@ -11,7 +11,7 @@ from pathlib import Path
 
 import psutil
 
-from helper.logging import format_fields, log_code_label
+from helper.logging import format_fields, log_block, log_code_label
 from helper.state_db import (
     StateDatabaseError,
     load_provider_health,
@@ -580,34 +580,24 @@ def begin_adaptive_concurrency(config, **kwargs):
 def finish_adaptive_concurrency(controller, token=None):
     snapshot = controller.snapshot()
     lanes = snapshot["lanes"]
-    logging.getLogger(__name__).info(
-        "[Concurrency] Final limits | %s",
-        format_fields(
-            ("Item", lanes["item"]["final_limit"]),
-            ("TMDb", lanes["tmdb"]["final_limit"]),
-            ("Fanart.tv", lanes["fanart"]["final_limit"]),
-            ("Plex", lanes["plex"]["final_limit"]),
-            ("Nested", lanes["nested"]["final_limit"]),
-            ("Adjustments", len(snapshot["adjustments"])),
-            (
-                "Circuit rejections",
-                sum(lane["circuit_rejections"] for lane in lanes.values()),
-            ),
-        ),
-    )
+    logger = logging.getLogger(__name__)
+    log_block(logger, "Concurrency", "Final limits", [
+        *(f"{label}: {lanes[name]['final_limit']}" for name, label in (
+            ("item", "Items"), ("tmdb", "TMDb"), ("fanart", "Fanart.tv"),
+            ("plex", "Plex"), ("nested", "Nested work"),
+        )),
+        f"Adjustments: {len(snapshot['adjustments'])}",
+        f"Circuit rejections: {sum(lane['circuit_rejections'] for lane in lanes.values())}",
+    ])
     for name, lane in lanes.items():
-        logging.getLogger(__name__).debug(
-            "[Concurrency] Lane statistics | %s",
-            format_fields(
-                ("Lane", log_code_label(name)),
-                ("Limit", f"{lane['final_limit']}/{lane['ceiling']}"),
-                ("Successful operations", lane["successes"]),
-                ("Failed operations", lane["failures"]),
-                ("Average operation", f"{lane['average_seconds']:.2f}s"),
-                ("Slow responses", lane["slow_responses"]),
-                ("Circuit rejections", lane["circuit_rejections"]),
-            ),
-        )
+        log_block(logger, "Concurrency", f"Lane statistics · {log_code_label(name)}", [
+            f"Limit: {lane['final_limit']}/{lane['ceiling']}",
+            f"Successful operations: {lane['successes']}",
+            f"Failed operations: {lane['failures']}",
+            f"Average operation: {lane['average_seconds']:.2f}s",
+            f"Slow responses: {lane['slow_responses']}",
+            f"Circuit rejections: {lane['circuit_rejections']}",
+        ], level="debug")
     if token is not None:
         _current_controller.reset(token)
     if controller.persist_provider_health and not controller.config.get("settings", {}).get(

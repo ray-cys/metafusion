@@ -2418,6 +2418,7 @@ async def _build_movie(
             canonical_observation=details.get("_metafusion_observation"),
             attempts_out=provider_attempts,
         )
+        result.setdefault("artwork_provider_attempts", {})["poster"] = provider_attempts
         candidate_pool = list((best or {}).get("candidate_pool") or [])
         if not best:
             log_builder_event("builder_no_suitable_asset", media_type="Movie", asset_type="poster", full_title=full_title, extra="")
@@ -2682,6 +2683,7 @@ async def _build_movie(
             canonical_observation=details.get("_metafusion_observation"),
             attempts_out=provider_attempts,
         )
+        result.setdefault("artwork_provider_attempts", {})["background"] = provider_attempts
         candidate_pool = list((best or {}).get("candidate_pool") or [])
         if not best:
             log_builder_event("builder_no_suitable_asset", media_type="Movie", asset_type="background", full_title=full_title, extra="")
@@ -4410,6 +4412,7 @@ async def _build_tv(
             canonical_observation=details.get("_metafusion_observation"),
             attempts_out=provider_attempts,
         )
+        result.setdefault("artwork_provider_attempts", {})["poster"] = provider_attempts
         candidate_pool = list((best or {}).get("candidate_pool") or [])
         if not best:
             log_builder_event("builder_no_suitable_asset", media_type="TV Show", asset_type="poster", full_title=full_title, extra="")
@@ -4674,6 +4677,7 @@ async def _build_tv(
             canonical_observation=details.get("_metafusion_observation"),
             attempts_out=provider_attempts,
         )
+        result.setdefault("artwork_provider_attempts", {})["background"] = provider_attempts
         candidate_pool = list((best or {}).get("candidate_pool") or [])
         if not best:
             log_builder_event("builder_no_suitable_asset", media_type="TV Show", asset_type="background", full_title=full_title, extra="")

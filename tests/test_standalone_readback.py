@@ -414,7 +414,8 @@ def test_stock_kometa_readback_recovery_and_final_summary(tmp_path, monkeypatch)
         config,
         {"cleanup": False},
     )
-    assert "[Summary] " + summary in lines
+    block = next(line for line in lines if line.startswith("[Summary] ── Plex verification ──"))
+    assert [line.strip() for line in block.splitlines()[1:]] == summary.split(" | ")[1:]
 
 
 def test_readback_distinguishes_repeated_differences_from_first_checks(monkeypatch, tmp_path, caplog):

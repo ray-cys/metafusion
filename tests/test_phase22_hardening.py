@@ -382,9 +382,10 @@ def test_logging_setup_system_checks_and_full_summaries(monkeypatch, tmp_path):
     )
 
     text = run_log.read_text(encoding="utf-8")
-    assert "Artwork | TV Shows | Would write: 2 | Checked: 0" in text
+    assert "[Summary] ── Artwork · This run ──" in text
+    assert any(line.split() == ["TV", "Shows", "2", "0", "0", "0", "0"] for line in text.splitlines())
     assert "TV Shows / season posters" not in text
-    assert "Dry run | Completed | Files written: 0" in text
+    assert "Dry run\n        Completed\n        Files written: 0" in text
     logging_module.finish_run_file_logging(config, logger, run_handler)
     for handler in list(logger.handlers):
         handler.close()

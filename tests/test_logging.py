@@ -89,10 +89,10 @@ def test_item_outcome_visibility_separates_changes_from_field_coverage(caplog):
             flags,
         )
 
-    assert "Changed and complete (2024) | Updated" in caplog.text
-    assert "Changed fields: summary, producer | Field changes: 2" in caplog.text
-    assert "Field coverage: 100% | Missing fields: 0%" in caplog.text
-    assert "First incomplete observation (2024) | Unchanged" in caplog.text
+    assert "Changed and complete (2024)\n    Metadata  Updated" in caplog.text
+    assert "Changed fields: summary, producer\n        Field changes: 2" in caplog.text
+    assert "Field coverage: 100%\n        Missing fields: 0%" in caplog.text
+    assert "First incomplete observation (2024)\n    Metadata  Unchanged" in caplog.text
     assert "Status: First incomplete observation" in caplog.text
     assert "Incomplete but stable (2024)" not in caplog.text
     assert "Complete and stable (2024)" not in caplog.text
@@ -150,13 +150,13 @@ def test_metadata_coverage_transitions_choose_action_driven_levels(caplog):
             flags,
         )
 
-    assert "Stable incomplete (2024) | Unchanged" in caplog.text
-    assert "Improved (2024) | Unchanged" in caplog.text
+    assert "Stable incomplete (2024)\n    Metadata  Unchanged" in caplog.text
+    assert "Improved (2024)\n    Metadata  Unchanged" in caplog.text
     assert "Coverage change: 75% → 90%" in caplog.text
-    assert "Regressed (2024) | Updated" in caplog.text
+    assert "Regressed (2024)\n    Metadata  Updated" in caplog.text
     assert "Coverage change: 90% → 70%" in caplog.text
     assert "Status: Field coverage regressed" in caplog.text
-    assert "Malformed history (2024) | Unchanged" in caplog.text
+    assert "Malformed history (2024)\n    Metadata  Unchanged" in caplog.text
     regression = next(
         record for record in caplog.records if "Regressed (2024)" in record.message
     )
@@ -216,8 +216,8 @@ def test_split_series_policy_outcomes_distinguish_present_from_missing(caplog):
             {"mode": "kometa"},
         )
 
-    assert "Poster policy preserved | Source: Existing" in caplog.text
-    assert "Background policy-preserved missing | Source: None" in caplog.text
+    assert "Poster  Policy preserved · Existing → Kometa assets" in caplog.text
+    assert "Background  Policy-preserved missing · Destination: Kometa assets" in caplog.text
     assert "Unchanged (2024)" not in caplog.text
 
     caplog.clear()
@@ -272,6 +272,7 @@ def test_season_outcomes_name_meaningful_seasons_and_count_quiet_states(caplog):
 
     text = caplog.text
     assert "Downloaded: 1 [S01]" in text
+    assert "TMDb supplied: S01, S02, S03" in text
     assert "Upgraded: 1 [S02]" in text
     assert "Adopted: 1 [S03]" in text
     assert "Unchanged: 1" in text
@@ -287,21 +288,48 @@ def test_season_outcomes_name_meaningful_seasons_and_count_quiet_states(caplog):
     assert "Failed: 1 [S11]" in text
 
 
-def test_all_not_due_seasons_remain_summary_only(caplog):
-    with caplog.at_level(logging.DEBUG):
-        log_item_outcomes(
-            "TV Shows",
-            "Quiet Seasons (2024)",
-            {
-                "metadata_action": "not_due",
-                "poster_action": "not_due",
-                "background_action": "not_due",
-                "season_poster_actions": {1: "not_due", 2: "not_due"},
-            },
-            {"mode": "kometa"},
-        )
-
+def test_all_not_due_seasons_are_debug_only(caplog):
+    stats = {
+        "metadata_action": "not_due", "poster_action": "not_due", "background_action": "not_due",
+        "season_poster_actions": {1: "not_due", 2: "not_due"},
+    }
+    with caplog.at_level(logging.INFO):
+        log_item_outcomes("TV Shows", "Quiet Seasons (2024)", stats, {"mode": "kometa"})
     assert "Quiet Seasons (2024)" not in caplog.text
+    with caplog.at_level(logging.DEBUG):
+        log_item_outcomes("TV Shows", "Quiet Seasons (2024)", stats, {"mode": "kometa"})
+    (record,) = caplog.records
+    assert record.levelno == logging.DEBUG
+    assert "Season posters  Destination: Kometa assets\n        Not due: 2" in record.message
+
+
+def test_item_blocks_keep_debug_context_together_without_promoting_it_to_info(caplog):
+    stats = {
+        "metadata_action": "skipped", "poster_action": "downloaded", "background_action": "not_due",
+        "percent": 100, "incomplete_percent": 0,
+        "artwork_providers": {"poster": "fanart"},
+        "artwork_provider_attempts": {"poster": [
+            {"provider": "TMDb", "status": "no_candidates"}, {"provider": "Fanart.tv", "status": "selected"},
+        ]},
+        "season_poster_actions": {1: "downloaded"},
+        "season_artwork_attempts": {1: [{"provider": "TMDb", "status": "selected"}]},
+        "storage_files": [{"path": "/kometa/example/poster.jpg", "bytes": 1024}],
+        "artwork_file_counts": {"expected": 2, "present": 1, "unreadable": 1},
+    }
+    for level in (logging.INFO, logging.DEBUG):
+        caplog.clear()
+        with caplog.at_level(level):
+            log_item_outcomes("TV Shows", "Example", stats, {"mode": "kometa"}, rating_key=52, work="New Plex item")
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert record.message.startswith("[Item] TV Shows · Example · Plex rating key: 52\n")
+        assert "Poster  Downloaded · Fanart.tv → Kometa assets" in record.message
+        assert "Provider attempts: TMDb: no candidates, Fanart.tv: selected" in record.message
+        assert "Artwork destinations  Some expected files could not be verified" in record.message
+        assert "Unreadable: 1" in record.message
+        for detail in ("Metadata  Unchanged", "Background  Not scheduled", "Work reason  New Plex item",
+                       "Local file  /kometa/example/poster.jpg", "S01 provider attempts: TMDb: selected"):
+            assert (detail in record.message) == (level == logging.DEBUG)
 
 
 def test_season_references_are_bounded(caplog):

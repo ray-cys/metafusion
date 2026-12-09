@@ -542,7 +542,8 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
             }
         },
     )
-    monkeypatch.setattr(processing, "log_item_outcomes", lambda *_a, **_k: None)
+    outcomes = []
+    monkeypatch.setattr(processing, "log_item_outcomes", lambda _library, _title, stats, _flags, **fields: outcomes.append((stats, fields)))
     monkeypatch.setattr(
         processing,
         "log_processing_event",
@@ -567,13 +568,10 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
     )
 
     assert probes == [poster_status]
-    reconciliation = next(fields for event, fields in events if event == "processing_artwork_reconciliation")
-    evaluated = next(fields for event, fields in events if event == "processing_item_evaluated")
-    assert evaluated["rating_key"] == "1"
+    assert outcomes == [(stats, {"rating_key": "1", "work": "Configured work"})]
     if poster_status != "present":
         assert stats["artwork_file_counts"] == {"expected": 2, "absent": 1, "unreadable": 1}
         assert stats["file_counts_by_type"]["poster_unreadable"] == 1
-        assert reconciliation["unreadable"] == 1
         return
     assert stats["artwork_file_counts"] == {
         "expected": 2,
@@ -581,7 +579,6 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
         "absent": 1,
     }
     assert stats["artwork_current_providers"] == {"tmdb": 1}
-    assert reconciliation["absent"] == 1
 
 
 def test_processing_identity_failure_and_inventory_helpers(monkeypatch, tmp_path):

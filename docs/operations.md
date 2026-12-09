@@ -748,26 +748,37 @@ Modified, unproven, symlinked, and out-of-scope files are preserved. Plex
 metadata reports identify fields and outcomes. `REPORT_RETENTION` retains the
 newest logical reports for each report type; its default is `10`.
 
-At the default `LOG_LEVEL=INFO`, each changed item uses the same compact
-`[Component] Library | Title | Outcome | Source | Target` structure. Metadata
-uses `Source: TMDb` with `Target: Kometa YAML` or `Target: Plex`; artwork names
-TMDb, Fanart.tv, or Plex and targets Kometa assets or Plex local media.
-`Field coverage` describes populated expected fields; it does not decide the
-update outcome. A 100% record that genuinely changed remains `INFO` and names
-the changed field categories. Stable unchanged metadata stays at `DEBUG`.
-The first observed gap or a later improvement can be logged at INFO. A
-coverage regression is a warning.
+At the default `LOG_LEVEL=INFO`, library headings and progress checkpoints
+frame the run. A changed item gets one block headed by the library, title and
+Plex rating key, with separate lines for metadata, posters, backgrounds and
+season posters. Outcomes identify their source and destination. For example,
+metadata can go from TMDb to Kometa YAML or Plex, and artwork can come from TMDb,
+Fanart.tv or Plex. The first observed metadata gap or a later improvement can
+appear at INFO. A coverage regression is a warning. Field coverage measures
+populated expected fields independently of the update outcome.
 
-Routine accepted identities, successful mappings, unchanged/preserved checks,
-provider requests, cache details, and internal API batches remain at `DEBUG`.
-Each evaluated item has a searchable DEBUG record with its Plex rating key
-and planned work. Items skipped before evaluation contribute to library totals.
-Missing or deferred outcomes are warnings and failed outcomes are errors.
-Season-poster warnings name the missing Plex season and summarize the provider
-attempts. A mapping issue that leads to partial metadata is visible in the
-item's metadata outcome. The underlying mapping evidence is at DEBUG.
-INFO shows library sections, periodic progress on long jobs, and an
-outcome-first summary. Metadata and artwork totals are shown by library.
+```text
+[Item] Movies · Example (2024) · Plex rating key: 52
+    Metadata  Created · TMDb → Kometa YAML
+        Field coverage: 100%
+        Missing fields: 0%
+    Poster  Downloaded · Fanart.tv → Kometa assets
+        Provider attempts: TMDb: no candidates, Fanart.tv: selected
+```
+
+`LOG_LEVEL=DEBUG` uses the same blocks in the console and run file. It adds
+routine unchanged, preserved and not-due results, selection reasons, provider
+attempts by asset or season, and verified local paths. Low-level provider
+requests and internal API traces are still searchable as separate DEBUG
+records. Items skipped before evaluation contribute to library totals. Missing
+or deferred outcomes are warnings and failed outcomes are errors. Season-poster
+warnings name the affected Plex season. Episode mapping issues identify the
+affected slots when known. Each item block is one log record at the highest
+severity visible in the block, so concurrent workers cannot interleave its
+lines. Continuation lines share the timestamp and severity on the block header.
+For automation, use structured findings or JSON diagnostic reports instead
+of parsing the human-readable log layout.
+
 The detailed artwork scheduling table is at DEBUG, and INFO flags missing
 outcomes or checks that found unreadable files. Metadata and artwork have
 separate scheduling states. Schedule states are mutually exclusive and always reconcile with the
@@ -822,8 +833,11 @@ improvement, regression, and first-incomplete counts, so `INFO` remains concise
 without hiding coverage state.
 
 At INFO the final summary leads with failures and unexplained metadata or
-artwork count differences. It shows up to five affected metadata titles per
-library with the recorded reason, then tables for metadata and artwork.
+artwork count differences. Separate sections show metadata, artwork, cleanup,
+scan schedule, Plex verification and storage. The metadata and artwork totals
+are tables by library. The needs-attention section shows up to five affected
+metadata titles per library with the recorded reason. Performance and
+concurrency also use indented fields, with stage timings and lane statistics at DEBUG.
 In the metadata table, `Selected` counts titles admitted to the run across
 enabled tasks. `Not scheduled` counts selected titles that had no metadata
 work, such as an artwork-only refresh or an item excluded by policy. `Deferred` counts metadata work

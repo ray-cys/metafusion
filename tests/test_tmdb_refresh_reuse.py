@@ -219,8 +219,8 @@ def test_detail_timing_counts_network_attempts_by_resource(monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG):
         log_performance_summary(logging.getLogger("test"), tracker)
     assert (
-        "Movies: 0.50s across 1 attempts | TV shows: 0.50s across 1 attempts | "
-        "TV seasons: 1.00s across 2 attempts | TV episodes and groups: 1.50s across 3 attempts"
+        "Movies: 0.50s across 1 attempts\n    TV shows: 0.50s across 1 attempts\n    "
+        "TV seasons: 1.00s across 2 attempts\n    TV episodes and groups: 1.50s across 3 attempts"
     ) in caplog.text
     assert "Shows: 1 | Show processing time: 1.20s | TV season fetches: 1 | TV season fetch time: 0.50s" in caplog.text
     assert "Episode fetches: 1 | Episode fetch time: 0.50s" in caplog.text

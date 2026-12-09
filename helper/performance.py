@@ -4,7 +4,7 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from helper.logging import format_fields
+from helper.logging import format_fields, log_block, log_section
 
 _current_tracker = ContextVar("metafusion_performance_tracker", default=None)
 
@@ -113,8 +113,13 @@ def log_performance_summary(logger, tracker):
         "Metadata provenance": durations.get("metadata_provenance", 0),
     }
     slowest = max(stages, key=stages.__getitem__)
-    logger.info(
-        "[Performance] Run | %s",
+    log_section(logger, "Performance", "Run performance")
+
+    def report(title, fields, *, level="debug"):
+        log_block(logger, "Performance", title, fields.split(" | "), level=level)
+
+    report(
+        "Run overview",
         format_fields(
             ("Duration", f"{data['elapsed_seconds']:.1f}s"),
             ("Slowest measured stage", f"{slowest} ({stages[slowest]:.1f}s)" if stages[slowest] else "None measured"),
@@ -124,9 +129,10 @@ def log_performance_summary(logger, tracker):
             ("TMDb retries", int(counters.get("tmdb_retries", 0))),
             ("TMDb rate limits", int(counters.get("tmdb_rate_limits", 0))),
         ),
+        level="info",
     )
-    logger.debug(
-        "[Performance] Run | %s",
+    report(
+        "Stage timings",
         format_fields(
             ("Total duration", f"{data['elapsed_seconds']:.1f}s"),
             ("Plex discovery inventory", f"{durations.get('plex_discovery_inventory', 0.0):.1f}s"),
@@ -140,8 +146,8 @@ def log_performance_summary(logger, tracker):
             ("Items/minute", f"{data['items_per_minute']:.1f}"),
         ),
     )
-    logger.debug(
-        "[Performance] Provider: TMDb | %s",
+    report(
+        "TMDb requests and cache",
         format_fields(
             ("Requests", int(counters.get("tmdb_requests", 0))),
             ("Ordinary cache hits", data["tmdb_regular_cache_hits"]),
@@ -163,8 +169,8 @@ def log_performance_summary(logger, tracker):
             ),
         ),
     )
-    logger.debug(
-        "[Performance] TMDb detail fetches | %s",
+    report(
+        "TMDb detail fetches",
         format_fields(*[
             (
                 label,
@@ -281,13 +287,14 @@ def log_performance_summary(logger, tracker):
         )
     )
     if fanart_activity:
-        logger.info(
-            "[Performance] Fanart.tv | %s",
+        report(
+            "Fanart.tv",
             format_fields(
                 ("Requests", int(counters.get("fanart_requests", 0))),
                 ("Rate limits", int(counters.get("fanart_rate_limits", 0))),
                 ("Circuit rejections", int(counters.get("fanart_circuit_rejections", 0))),
             ),
+            level="info",
         )
         logger.debug(
             "[Performance] Provider: Fanart.tv | %s",

@@ -46,14 +46,14 @@ def test_cleanup_summary_reports_each_removed_scope():
         )
     )
 
-    assert "Cleanup | Status: Completed | Mode: Kometa" in report
-    assert "Cleanup stale inventory | Titles: 0 | Seasons: 1 | Episodes: 3" in report
-    assert "Cleanup records | Action: Removed | Cache: 2 | Kometa YAML: 4" in report
+    assert "Cleanup\n        Status: Completed\n        Mode: Kometa" in report
+    assert "Cleanup stale inventory\n        Titles: 0\n        Seasons: 1\n        Episodes: 3" in report
+    assert "Cleanup records\n        Action: Removed\n        Cache: 2\n        Kometa YAML: 4" in report
     assert (
-        "Cleanup artwork | Action: Quarantined | Assets: 1 | Preserved: 5 | Unchanged: 6"
+        "Cleanup artwork\n        Action: Quarantined\n        Assets: 1\n        Preserved: 5\n        Unchanged: 6"
         in report
     )
-    assert "Cleanup failures | Total: 0" in report
+    assert "Cleanup failures\n        Total: 0" in report
 
 
 def test_cleanup_summary_reports_skipped_incremental_run():
@@ -65,7 +65,7 @@ def test_cleanup_summary_reports_skipped_incremental_run():
     )
 
     assert (
-        "Cleanup | Status: Skipped | Reason: incremental run; full reconciliation required"
+        "Cleanup\n        Status: Skipped\n        Reason: incremental run; full reconciliation required"
         in report
     )
 
@@ -84,9 +84,9 @@ def test_cleanup_summary_labels_dry_run_counts_as_proposed():
         dry_run=True,
     )
 
-    assert "Cleanup | Status: Preview | Mode: Kometa" in report
-    assert "Cleanup records | Action: Would remove | Cache: 5 | Kometa YAML: 6" in report
-    assert "Cleanup artwork | Action: Would quarantine | Assets: 4" in report
+    assert "Cleanup\n        Status: Preview\n        Mode: Kometa" in report
+    assert "Cleanup records\n        Action: Would remove\n        Cache: 5\n        Kometa YAML: 6" in report
+    assert "Cleanup artwork\n        Action: Would quarantine\n        Assets: 4" in report
 
 
 def test_cleanup_summary_labels_plex_state_only_scope():
@@ -94,10 +94,10 @@ def test_cleanup_summary_labels_plex_state_only_scope():
         CleanupResult(titles=2, cache_entries=2, mode="plex")
     )
 
-    assert "Cleanup | Status: Completed | Mode: Plex" in report
+    assert "Cleanup\n        Status: Completed\n        Mode: Plex" in report
     assert "Scope: State only; Kometa YAML" in report
     assert "artwork preserved" in report
-    assert "Cleanup records | Action: Removed | Cache: 2 | Kometa YAML: 0" in report
+    assert "Cleanup records\n        Action: Removed\n        Cache: 2\n        Kometa YAML: 0" in report
 
 
 def test_cleanup_summary_retains_confirmed_results_after_failure():
@@ -113,11 +113,11 @@ def test_cleanup_summary_retains_confirmed_results_after_failure():
         )
     )
 
-    assert "Cleanup | Status: Failed | Mode: Kometa" in report
-    assert "Cleanup confirmed before failure | Titles: 1" in report
-    assert "Cleanup records | Cache: 1 | Kometa YAML: 1" in report
-    assert "Cleanup artwork | Quarantined: 2 | Preserved: 3" in report
-    assert "Cleanup failures | Total: 1" in report
+    assert "Cleanup\n        Status: Failed\n        Mode: Kometa" in report
+    assert "Cleanup confirmed before failure\n        Titles: 1" in report
+    assert "Cleanup records\n        Cache: 1\n        Kometa YAML: 1" in report
+    assert "Cleanup artwork\n        Quarantined: 2\n        Preserved: 3" in report
+    assert "Cleanup failures\n        Total: 1" in report
 
 
 def test_cleanup_item_outcome_matches_component_action_format(caplog):
@@ -180,5 +180,5 @@ def test_scope_and_deferred_ownership_in_final_summary():
         CleanupResult(pending_by_type={"tv": 3}, ownership_deferred=2),
         scopes={"tv": "Library-owned outputs only | Excluded: Formula 1"},
     )
-    assert "Excluded: Formula 1 | Pending records: 3" in report
-    assert "Cleanup ownership retained | Disabled artwork: 2" in report
+    assert "Excluded: Formula 1\n        Pending records: 3" in report
+    assert "Cleanup ownership retained\n        Disabled artwork: 2" in report

@@ -37,6 +37,7 @@ from helper.incremental import (
 from helper.logging import (
     PlexMetadataProgress,
     format_log_counts,
+    log_block,
     log_code_label,
     log_item_outcomes,
     log_processing_event,
@@ -542,8 +543,9 @@ async def process_item(
         raise
     except Exception as e:
         failure_label = _item_failure_label(plex_item)
-        log_processing_event(
-            "processing_failed_item", full_title=failure_label, error=str(e)
+        log_block(
+            logging.getLogger(), "Item", f"{library_name} · {failure_label}",
+            ("Processing failed", f"Reason: {e}"), level="error",
         )
         raise ItemProcessingError(f"Failed to process {failure_label}") from e
     failed_actions = []
@@ -816,26 +818,15 @@ async def process_item(
     stats["file_counts_by_type"] = dict(file_counts_by_type)
     stats["artwork_file_counts"] = dict(artwork_file_counts)
     stats["artwork_current_providers"] = dict(artwork_current_providers)
-    if artwork_file_counts["absent"] or artwork_file_counts["unreadable"]:
-        log_processing_event(
-            "processing_artwork_reconciliation",
-            library_name=library_name,
-            full_title=full_title,
-            expected=artwork_file_counts.get("expected", 0),
-            present=artwork_file_counts.get("present", 0),
-            absent=artwork_file_counts.get("absent", 0),
-            unreadable=artwork_file_counts["unreadable"],
-        )
-    log_processing_event(
-        "processing_item_evaluated", library_name=library_name, full_title=full_title,
-        rating_key=meta.get("ratingKey"), work=", ".join(log_code_label(reason) for reason in sorted(work_reasons or ())) or "Configured work",
-    )
     log_item_outcomes(
         library_name,
         full_title,
         stats,
         effective_flags,
+        rating_key=meta.get("ratingKey"),
+        work=", ".join(log_code_label(reason) for reason in sorted(work_reasons or ())) or "Configured work",
     )
+    stats.pop("artwork_provider_attempts", None)
     return stats
 
 plex_metadata_dict = {}
