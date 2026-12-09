@@ -568,7 +568,7 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
     )
 
     assert probes == [poster_status]
-    assert outcomes == [(stats, {"rating_key": "1", "work": "Configured work"})]
+    assert outcomes == [(stats, {"rating_key": "1", "work": "Configured work", "notices": {}})]
     if poster_status != "present":
         assert stats["artwork_file_counts"] == {"expected": 2, "absent": 1, "unreadable": 1}
         assert stats["file_counts_by_type"]["poster_unreadable"] == 1
@@ -807,6 +807,16 @@ def test_process_item_plex_write_reload_cache_and_builder_failures(monkeypatch, 
                 item, {}, {"plex": {}}, feature_flags={"dry_run": True}
             )
         )
+
+    async def interrupted_builder(*_args, **_kwargs):
+        from helper.logging import add_item_notice
+
+        add_item_notice("warning", "TMDb review", "Identity title differs")
+        raise ValueError("Artwork destination unavailable")
+
+    monkeypatch.setattr(processing, "build_tv", interrupted_builder)
+    with pytest.raises(processing.ItemProcessingError, match="Failed to process"):
+        asyncio.run(processing.process_item(item, {}, {"plex": {}}, feature_flags={}))
 
     async def unsupported_metadata(*_args, **_kwargs):
         value = await metadata()

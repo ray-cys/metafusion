@@ -516,7 +516,7 @@ def test_partial_metadata_summary_reports_held_and_updated_episodes(monkeypatch)
         "metadata_recovery_only": True, "metadata_failure_reason": reason,
     }, {}, logger=logger)
     assert logger.records[-1][0] == "warning"
-    assert "Episodes held: 1\n        Episodes updated: 2\n        Scope: Queued episode recovery" in logger.records[-1][1]
+    assert "Episodes held: 1\n          Episodes updated: 2\n          Scope: Queued episode recovery" in logger.records[-1][1]
     counts = {"meta_partial": 1, "meta_not_scheduled": 1, "meta_deferred": 1,
               "metadata_episodes_held": 1, "metadata_episodes_updated": 2,
               "metadata_partial_examples": [("Example", reason)]}

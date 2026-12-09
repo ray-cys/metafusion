@@ -36,12 +36,15 @@ from helper.incremental import (
 )
 from helper.logging import (
     PlexMetadataProgress,
+    capture_item_notices,
     format_log_counts,
+    item_notice_lines,
     log_block,
     log_code_label,
     log_item_outcomes,
     log_processing_event,
     log_section,
+    record_item_notices,
 )
 from helper.managed_poster_repair import repair_paths
 from helper.performance import tracker_for
@@ -522,31 +525,35 @@ async def process_item(
                 effective_flags["season"] &= bool(seasons)
                 item_config = {**item_config, "_repair_seasons": seasons}
 
+    notices = {}
     try:
-        if library_type == "movie":
-            stats = await build_movie(
-                item_config, consolidated_metadata,
-                existing_yaml_data=existing_yaml_data, session=session,
-                ignored_fields=ignored_fields, existing_assets=existing_assets,
-                meta=meta, feature_flags=effective_flags
-            )
-        elif library_type in ("show", "tv"):
-            stats = await build_tv(
-                item_config, consolidated_metadata,
-                existing_yaml_data=existing_yaml_data, session=session,
-                ignored_fields=ignored_fields, existing_assets=existing_assets,
-                meta=meta, feature_flags=effective_flags
-            )
-        else:
-            raise ItemProcessingError(f"Unsupported library type: {library_type}")
+        with capture_item_notices() as notices:
+            if library_type == "movie":
+                stats = await build_movie(
+                    item_config, consolidated_metadata,
+                    existing_yaml_data=existing_yaml_data, session=session,
+                    ignored_fields=ignored_fields, existing_assets=existing_assets,
+                    meta=meta, feature_flags=effective_flags
+                )
+            elif library_type in ("show", "tv"):
+                stats = await build_tv(
+                    item_config, consolidated_metadata,
+                    existing_yaml_data=existing_yaml_data, session=session,
+                    ignored_fields=ignored_fields, existing_assets=existing_assets,
+                    meta=meta, feature_flags=effective_flags
+                )
+            else:
+                raise ItemProcessingError(f"Unsupported library type: {library_type}")
     except asyncio.CancelledError:
         raise
     except Exception as e:
         failure_label = _item_failure_label(plex_item)
-        log_block(
-            logging.getLogger(), "Item", f"{library_name} · {failure_label}",
-            ("Processing failed", f"Reason: {e}"), level="error",
-        )
+        identity = f"{library_name} · {failure_label}"
+        record_item_notices(identity, {("error", "Processing failed"), *((level, cause) for level, cause, _ in notices)})
+        details = ["Errors", "  Processing failed", f"    Reason: {e}", *item_notice_lines(notices, "error")]
+        if warnings := list(item_notice_lines(notices, "warning")):
+            details.extend(["Warnings", *warnings])
+        log_block(logging.getLogger(), "Item", identity, details, level="error")
         raise ItemProcessingError(f"Failed to process {failure_label}") from e
     failed_actions = []
     deferred_actions = []
@@ -585,7 +592,8 @@ async def process_item(
             }
             for (season, episode), (_, proof) in recoveries.items()
         }
-    plex_result = await apply_plex_metadata(plex_item, candidate, item_config, meta)
+    with capture_item_notices(notices):
+        plex_result = await apply_plex_metadata(plex_item, candidate, item_config, meta)
     if recoveries and mode_check(item_config, "plex"):
         stats.pop("_episode_recoveries", None)
         queue = item_config["_provider_retry_state"].episodes
@@ -825,6 +833,7 @@ async def process_item(
         effective_flags,
         rating_key=meta.get("ratingKey"),
         work=", ".join(log_code_label(reason) for reason in sorted(work_reasons or ())) or "Configured work",
+        notices=notices,
     )
     stats.pop("artwork_provider_attempts", None)
     return stats
@@ -1070,7 +1079,11 @@ async def process_library(
                     "ratingKey": getattr(item, "ratingKey", None),
                 })
                 metadata_errors.append((item, e))
-                log_processing_event("processing_failed_metadata", title=title, year=year, media_type=media_type, error=str(e))
+                identity = f"{library_name} · {_item_failure_label(item)}"
+                record_item_notices(identity, {("error", "Plex metadata read failed")})
+                log_block(logging.getLogger(), "Item", identity, (
+                    "Errors", "  Could not read Plex metadata", f"    Reason: {e}",
+                ), level="error")
 
         artwork_schedule = artwork_schedule_summary(
             all_items,

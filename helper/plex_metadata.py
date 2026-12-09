@@ -10,7 +10,7 @@ from plexapi.exceptions import NotFound
 from helper.concurrency import runtime_slot
 from helper.config import BASE_CONFIG_DIR, mode_check, report_retention
 from helper.identity import cache_key_for_meta
-from helper.logging import format_fields
+from helper.logging import add_item_notice, format_fields
 from helper.metadata_provenance import provenance_record
 from helper.report_archive import record_report
 from helper.report_identity import item_report_record
@@ -837,12 +837,17 @@ def _apply_candidate(item, candidate, config, meta, reporter):
                 type(error).__name__,
                 identity=identity,
             )
-            logging.getLogger(__name__).error(
-                "[Metadata] Plex | %s | Failed %s | Error type: %s",
-                meta.get("title") or getattr(item, "title", "Unknown"),
-                child_key or "item",
-                type(error).__name__,
-            )
+            if not add_item_notice(
+                "error", "Plex metadata API failures",
+                f"Plex metadata write failed for {child_key or 'item'}",
+                f"Error type: {type(error).__name__}",
+            ):
+                logging.getLogger(__name__).error(
+                    "[Metadata] Plex | %s | Failed %s | Error type: %s",
+                    meta.get("title") or getattr(item, "title", "Unknown"),
+                    child_key or "item",
+                    type(error).__name__,
+                )
     if not config.get("settings", {}).get("dry_run", False):
         try:
             save_plex_metadata_ownership(

@@ -8,7 +8,8 @@ import stat
 import sys
 import time
 from collections import Counter
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,96 @@ RUN_LOG_SUFFIX = ".log"
 MIN_PYTHON = (3, 10)
 MIN_CPU_CORES = 4
 MIN_RAM_GB = 4
+
+
+_run_notices: ContextVar[dict | None] = ContextVar("run_notices", default=None)
+_item_notices: ContextVar[dict | None] = ContextVar("item_notices", default=None)
+
+
+def begin_run_notices():
+    return _run_notices.set({"items": {}, "providers": Counter(), "reported": False})
+
+
+def finish_run_notices(token, logger):
+    try:
+        if (run := _run_notices.get()) is not None and not run["reported"]:
+            report_run_notices(logger)
+    finally:
+        _run_notices.reset(token)
+
+
+@contextmanager
+def capture_item_notices(notices=None):
+    if notices is None:
+        notices = {}
+    token = _item_notices.set(notices)
+    try:
+        yield notices
+    finally:
+        _item_notices.reset(token)
+
+
+def add_item_notice(level, cause, *lines):
+    notices = _item_notices.get()
+    if notices is None:
+        return False
+    key = (level, cause, lines)
+    notices[key] = notices.get(key, 0) + 1
+    return True
+
+
+def record_item_notices(identity, categories):
+    run = _run_notices.get()
+    if run is None:
+        return
+    for key in categories:
+        group = run["items"].setdefault(key, {"count": 0, "examples": []})
+        group["count"] += 1
+        if len(group["examples"]) < 3 and identity not in group["examples"]:
+            group["examples"].append(identity)
+
+
+def item_notice_lines(notices, level):
+    for (severity, _cause, lines), count in notices.items():
+        if severity == level:
+            suffix = f" ({count} occurrences)" if count > 1 else ""
+            yield f"  {lines[0]}{suffix}"
+            yield from (f"    {line}" for line in lines[1:])
+
+
+def report_run_notices(logger):
+    run = _run_notices.get()
+    if run is None:
+        return False
+    for level, heading in (("error", "Errors"), ("warning", "Warnings")):
+        rows = []
+        matching = ((cause, data) for (severity, cause), data in run["items"].items() if severity == level)
+        for cause, data in sorted(matching):
+            rows.append(f"{cause}: {data['count']} item(s)")
+            rows.extend(f"  {name}" for name in data["examples"])
+        if rows:
+            log_block(logger, "Summary", f"── {heading} by cause ──", rows)
+    if run["providers"]:
+        log_block(logger, "Summary", "── Provider notices ──", (
+            f"{provider} · {cause}: {count} occurrence(s)"
+            for (provider, cause), count in sorted(run["providers"].items())
+        ))
+    run["reported"] = True
+    return bool(run["items"] or run["providers"])
+
+
+def _provider_notice(logger, provider, event, level, message, status=None):
+    run = _run_notices.get()
+    if run is None or level not in {"warning", "error"}:
+        getattr(logger, level)(message)
+        return
+    event_name = event.split("_", 1)[-1]
+    cause = "HTTP " + str(status) if status is not None else log_code_label(event_name)
+    key = (provider, cause)
+    run["providers"][key] += 1
+    if run["providers"][key] == 1:
+        log_block(logger, "Provider notices", provider, (cause, "Repeats are counted in the run summary"), level=level)
+    logger.debug(message)
 
 
 class SizeRotatingFileHandler(logging.FileHandler):
@@ -494,6 +585,18 @@ def log_cache_event(event, logger=None, **kwargs):
     level = levels.get(event, "info")
     getattr(logger, level)(msg)
 
+_PLEX_ITEM_CAUSES = {
+    "plex_failed_extract_item_id": "Plex item ID unavailable",
+    "plex_failed_extract_library_type": "Plex library type unavailable",
+    "plex_failed_extract_ids": "Plex external IDs unavailable",
+    "plex_failed_extract_movie_path": "Plex movie path unavailable",
+    "plex_failed_extract_show_path": "Plex show path unavailable",
+    "plex_failed_extract_seasons": "Plex season inventory incomplete",
+    "plex_failed_extract_seasons_episodes": "Plex episode inventory incomplete",
+    "plex_critical_metadata_missing": "Plex metadata fields missing",
+}
+
+
 def log_plex_event(event, logger=None, **kwargs):
     logger = kwargs.get("logger") or logging.getLogger()
     messages = {
@@ -541,7 +644,24 @@ def log_plex_event(event, logger=None, **kwargs):
     msg = messages.get(event, "[Plex] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "Plex")
     level = levels.get(event, "info")
-    getattr(logger, level)(msg)
+    if event in {"plex_operation_failed", "plex_circuit_open", "plex_connect_failed", "plex_libraries_retrieved_failed"}:
+        _provider_notice(logger, "Plex", event, level, msg)
+    elif _run_notices.get() is not None and (cause := _PLEX_ITEM_CAUSES.get(event)):
+        detail = kwargs.get("missing_critical") or kwargs.get("error")
+        rows = (cause, f"Detail: {detail}")
+        if not add_item_notice(level, cause, *rows):
+            item = kwargs.get("result") or {}
+            title = kwargs.get("title") or item.get("title") or kwargs.get("library_name")
+            if title:
+                identity = str(title)
+            else:
+                identity = f"Plex rating key: {kwargs.get('item_key', 'unknown')}"
+            record_item_notices(identity, {(level, cause)})
+            grouped = ("Warnings", f"  {cause}", f"    Detail: {detail}")
+            log_block(logger, "Plex inventory", identity, grouped, level=level)
+        logger.debug(msg)
+    else:
+        getattr(logger, level)(msg)
 
 def log_tmdb_event(event, logger=None, **kwargs):
     logger = kwargs.get("logger") or logging.getLogger()
@@ -585,7 +705,7 @@ def log_tmdb_event(event, logger=None, **kwargs):
     msg = messages.get(event, "[TMDb] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "TMDb")
     level = levels.get(event, "info")
-    getattr(logger, level)(msg)
+    _provider_notice(logger, "TMDb", event, level, msg, kwargs.get("status") if event == "tmdb_non_200" else None)
 
 
 def log_fanart_event(event, logger=None, **kwargs):
@@ -635,7 +755,7 @@ def log_fanart_event(event, logger=None, **kwargs):
         logger,
         "Fanart.tv",
     )
-    getattr(logger, levels.get(event, "info"))(msg)
+    _provider_notice(logger, "Fanart.tv", event, levels.get(event, "info"), msg)
         
 def log_processing_event(event, logger=None, **kwargs):
     logger = kwargs.get("logger") or logging.getLogger()
@@ -644,7 +764,6 @@ def log_processing_event(event, logger=None, **kwargs):
         "processing_unsupported_type": "[Processing] Unsupported library type for {full_title}. Skipping...",
         "processing_library_finished": "[Processing] {library_name} | Finished item processing | Checked: {checked} | Metadata created: {created} | Updated: {updated} | Partial: {partial} | Metadata failures: {failed}",
         "processing_library_items": "[Inventory] {library_name} | Available: {library_items} | Selected: {total_items} | Scan: {scan_mode}",
-        "processing_failed_metadata": "[Metadata] {media_type} | {title} ({year}) | Failed to read Plex metadata | Error: {error}",
         "processing_failed_parse_yaml": "[Metadata] Kometa YAML | Failed to parse | Destination: {output_path} | Error: {error}",
         "processing_metadata_saved": "[Metadata] {library_name} | Saved Kometa YAML | Destination: {output_path} | Changed items: {changed_items} | Normalized entries: {normalized_entries}",
         "processing_cache_saved": "[Processing] Cache files saved.",
@@ -662,7 +781,6 @@ def log_processing_event(event, logger=None, **kwargs):
         "processing_unsupported_type": "warning",
         "processing_library_finished": "info",
         "processing_library_items": "info",
-        "processing_failed_metadata": "error",
         "processing_failed_parse_yaml": "error",
         "processing_metadata_saved": "info",
         "processing_cache_saved": "debug",
@@ -854,14 +972,22 @@ def log_builder_event(event, logger=None, **kwargs):
     msg = messages.get(event, "[Builder] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "Builder")
     level = levels.get(event, "info")
-    if level == "info":
-        logger.info(msg)
-    elif level == "warning":
-        logger.warning(msg)
-    elif level == "error":
-        logger.error(msg)
+    notices = _item_notices.get()
+    if notices is not None and level in {"warning", "error"}:
+        prefix, _, remainder = msg.partition("] ")
+        parts = remainder.split(" | ", 2)
+        details = tuple(parts[-1].split(" | "))
+        cause = {
+            "builder_tmdb_identity_mismatch": "TMDb identity rejected",
+            "builder_tmdb_identity_warning": "TMDb identity requires review",
+            "builder_tmdb_id_recovered": "Stale TMDb identity recovered",
+            "builder_no_tmdb_season_data": "TMDb season unavailable",
+            "builder_asset_destination_collision": "Artwork destination collision",
+        }.get(event, log_code_label(event.removeprefix("builder_")))
+        add_item_notice(level, cause, f"{prefix[1:]} · {details[0]}", *details[1:])
     else:
-        logger.debug(msg)
+        getattr(logger, level)(msg)
+
 
 def log_asset_status(
     status_code, *, media_type, asset_type, full_title, filesize=None, 
@@ -961,6 +1087,7 @@ def log_item_outcomes(
     logger=None,
     rating_key=None,
     work=None,
+    notices=None,
 ):
     """Render one completion block, with action-specific visibility."""
     logger = logger or logging.getLogger()
@@ -969,15 +1096,12 @@ def log_item_outcomes(
     threshold = getattr(logger, "getEffectiveLevel", lambda: logging.DEBUG)()
     debug = threshold <= logging.DEBUG
     levels = {"debug": logging.DEBUG, "info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
-    rows = []
-    severity = "debug"
+    rows: dict[str, list[str]] = {level: [] for level in levels}
+    categories = set()
 
     def add(level, label, details):
-        nonlocal severity
         if levels[level] >= threshold:
-            rows.append(f"{label}  {details}")
-            if levels[level] > levels[severity]:
-                severity = level
+            rows[level].append(f"{label}  {details}")
 
     attempt_status_labels = {
         "no_candidates": "no candidates",
@@ -1029,6 +1153,15 @@ def log_item_outcomes(
             "preserved": "debug", "policy_preserved": "debug",
         }.get(action, "info")
         provider = f" · {source} → {target}" if source != "None" else f" · Destination: {target}"
+        if level in {"warning", "error"}:
+            reason = (stats.get("metadata_failure_reason") or "").split(": ", 1)[0]
+            if not subject and reason in {
+                "Episode mapping unresolved", "Conflicting TMDb episode records",
+                "Plex metadata API failures", "TMDb details unavailable",
+            }:
+                categories.add((level, reason))
+            else:
+                categories.add((level, f"{label} · {outcome}"))
         add(level, label, outcome + provider)
         for line in detail or ():
             add(level, "  ", line)
@@ -1284,6 +1417,8 @@ def log_item_outcomes(
                 else "warning" if {"missing", "policy_missing", "deferred"} & action_counts.keys()
                 else "debug" if quiet_actions else "info"
             )
+            for action in {"missing", "policy_missing", "deferred", "failed"} & action_counts.keys():
+                categories.add(("error" if action == "failed" else "warning", f"Season posters · {action_labels[action]}"))
             add(level, "Season posters", f"Destination: {artwork_target}")
             for detail in action_detail:
                 add(level, "  ", detail)
@@ -1301,6 +1436,7 @@ def log_item_outcomes(
 
     file_counts = stats.get("artwork_file_counts") or {}
     if file_counts.get("absent") or file_counts.get("unreadable"):
+        categories.add(("warning", "Artwork destinations could not be verified"))
         add("warning", "Artwork destinations", "Some expected files could not be verified")
         for key in ("expected", "present", "absent", "unreadable"):
             add("warning", "  ", f"{key.capitalize()}: {file_counts.get(key, 0)}")
@@ -1309,11 +1445,27 @@ def log_item_outcomes(
             add("debug", "Work reason", work)
         for asset in stats.get("storage_files", ()):
             add("debug", "Local file", f"{asset['path']} ({human_readable_size(asset['bytes'])})")
-    if rows:
-        identity = f"{library_name} · {full_title}"
-        if rating_key is not None:
-            identity += f" · Plex rating key: {rating_key}"
-        log_block(logger, "Item", identity, rows, level=severity)
+    notices = notices or {}
+    categories.update((level, cause) for level, cause, _ in notices)
+    identity = f"{library_name} · {full_title}"
+    if rating_key is not None:
+        identity += f" · Plex rating key: {rating_key}"
+    record_item_notices(identity, categories)
+    ordered = []
+    severity = "debug"
+    for level in ("debug", "info", "warning", "error"):
+        if levels[level] < threshold:
+            continue
+        extra = list(item_notice_lines(notices, level))
+        if rows[level] or extra:
+            severity = level
+            if level in {"warning", "error"}:
+                ordered.append("Warnings" if level == "warning" else "Errors")
+                ordered.extend("  " + row for row in (*rows[level], *extra))
+            else:
+                ordered.extend(rows[level])
+    if ordered:
+        log_block(logger, "Item", identity, ordered, level=severity)
 
 
 def log_artwork_gap_snapshot(logger, snapshot, report_path):
@@ -2370,7 +2522,9 @@ def log_final_summary(
     if readback_attention := config.get("_readback_attention"):
         attention.append(readback_attention)
     cleanup_failed = bool(getattr(cleanup_result, "failures", 0))
-    needs_review = bool(attention or storage_warnings or reconciliation_warnings) or cleanup_failed
+    run_notices = _run_notices.get()
+    has_notices = bool(run_notices and (run_notices["items"] or run_notices["providers"]))
+    needs_review = bool(attention or storage_warnings or reconciliation_warnings) or cleanup_failed or has_notices
     outcome = "Completed with items to review" if needs_review else "Completed"
     if config.get("_summary_run_failed"):
         outcome = "Failed"
@@ -2382,6 +2536,7 @@ def log_final_summary(
         logger.info(f"[Summary] {line}")
     if attention:
         log_block(logger, "Summary", "── Needs attention ──", attention)
+    report_run_notices(logger)
     if metadata_rows:
         if len(metadata_rows) > 1:
             metadata_rows.append(("Total", *map(sum, zip(*(row[1:] for row in metadata_rows), strict=True))))

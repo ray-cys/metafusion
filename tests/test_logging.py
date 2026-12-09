@@ -153,7 +153,7 @@ def test_metadata_coverage_transitions_choose_action_driven_levels(caplog):
     assert "Stable incomplete (2024)\n    Metadata  Unchanged" in caplog.text
     assert "Improved (2024)\n    Metadata  Unchanged" in caplog.text
     assert "Coverage change: 75% → 90%" in caplog.text
-    assert "Regressed (2024)\n    Metadata  Updated" in caplog.text
+    assert "Regressed (2024)\n    Warnings\n      Metadata  Updated" in caplog.text
     assert "Coverage change: 90% → 70%" in caplog.text
     assert "Status: Field coverage regressed" in caplog.text
     assert "Malformed history (2024)\n    Metadata  Unchanged" in caplog.text
@@ -639,3 +639,62 @@ def test_new_episode_coverage_drop_logs_as_update_and_true_loss_warns(caplog):
         log_item_outcomes("TV Shows", "Example", stats, flags)
         assert "Previously populated fields removed: 1" in caplog.text
         assert caplog.records[-1].levelname == "WARNING"
+
+
+def test_run_notices_group_concurrent_items_and_provider_repeats(caplog):
+    import asyncio
+
+    from helper.logging import (
+        add_item_notice,
+        begin_run_notices,
+        capture_item_notices,
+        finish_run_notices,
+        log_plex_event,
+        log_tmdb_event,
+    )
+
+    logger = logging.getLogger()
+    assert not add_item_notice("error", "Outside item", "Unused")
+
+    async def item(title, rating):
+        with capture_item_notices() as notices:
+            log_builder_event(
+                "builder_tmdb_identity_warning", media_type="Movie",
+                full_title=title, reason=f"Example alias for {title}",
+            )
+            await asyncio.sleep(0)
+            log_builder_event(
+                "builder_tmdb_identity_warning", media_type="Movie",
+                full_title=title, reason=f"Example alias for {title}",
+            )
+            log_plex_event("plex_failed_extract_ids", title=title, year=2025, error=f"Plex read for {title}")
+            log_tmdb_event("tmdb_non_200", url="/example", query={}, body="example response", status=503)
+            log_tmdb_event("tmdb_failed", url="/example", query={}, retries=2)
+            log_item_outcomes("Movies", title, {"poster_action": "failed"}, {},
+                              rating_key=rating, notices=notices)
+
+    async def run():
+        token = begin_run_notices()
+        try:
+            log_plex_event("plex_critical_metadata_missing", item_key=404, missing_critical="title", result={})
+            log_plex_event("plex_failed_extract_ids", title="Inventory item", year=2025, error="External IDs unavailable")
+            await asyncio.gather(item("One", 1), item("Two", 2))
+        finally:
+            finish_run_notices(token, logger)
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run())
+    blocks = [record.message for record in caplog.records if record.message.startswith("[Item]")]
+    assert len(blocks) == 2
+    for block, title, other in zip(blocks, ("One", "Two"), ("Two", "One"), strict=True):
+        assert f"Example alias for {title}" in block and f"Example alias for {other}" not in block
+        assert f"Plex read for {title}" in block and f"Plex read for {other}" not in block
+        assert "Warnings" in block and "Errors" in block and "2 occurrences" in block
+    assert sum(r.levelno == logging.WARNING and "[Provider notices] TMDb" in r.message for r in caplog.records) == 1
+    assert sum(r.levelno == logging.ERROR and "[Provider notices] TMDb" in r.message for r in caplog.records) == 1
+    assert "TMDb · HTTP 503: 2 occurrence(s)" in caplog.text
+    assert "TMDb identity requires review: 2 item(s)" in caplog.text
+    assert "Poster · Failed: 2 item(s)" in caplog.text
+    assert "Plex external IDs unavailable: 3 item(s)" in caplog.text
+    assert "[Plex inventory] Plex rating key: 404" in caplog.text
+    assert sum(r.levelno == logging.DEBUG and "example response" in r.message for r in caplog.records) == 2

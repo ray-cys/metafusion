@@ -87,8 +87,10 @@ from helper.kometa_application_verification import (
 from helper.kometa_reconciliation import reconcile_kometa_metadata
 from helper.logging import (
     begin_run_file_logging,
+    begin_run_notices,
     check_sys_requirements,
     finish_run_file_logging,
+    finish_run_notices,
     format_fields,
     format_log_counts,
     get_meta_banner,
@@ -1125,6 +1127,7 @@ async def metafusion_main(config, logger):
     retry_state = config.get("_provider_retry_state")
     _plex_cache.clear()
     plex_metadata_dict.clear()
+    notice_token = begin_run_notices()
     try:
         get_meta_banner(logger)
         current_build = build_info()
@@ -2052,6 +2055,7 @@ async def metafusion_main(config, logger):
             if failures:
                 raise RuntimeError("; ".join(failures))
     finally:
+        finish_run_notices(notice_token, logger)
         _plex_cache.clear()
         plex_metadata_dict.clear()
 

@@ -779,6 +779,14 @@ lines. Continuation lines share the timestamp and severity on the block header.
 For automation, use structured findings or JSON diagnostic reports instead
 of parsing the human-readable log layout.
 
+Item-specific warnings and errors use separate headings below the title.
+A failure that stops the item is printed immediately. Provider notices
+show the first warning or error of each kind during a run and count
+repeats in the provider summary. DEBUG retains individual request and
+retry details. The final summary groups item warnings and errors by
+cause with counts and up to three example titles. These counts are per
+cause, so one item can contribute to multiple groups.
+
 The detailed artwork scheduling table is at DEBUG, and INFO flags missing
 outcomes or checks that found unreadable files. Metadata and artwork have
 separate scheduling states. Schedule states are mutually exclusive and always reconcile with the
