@@ -18,7 +18,11 @@ from helper.kometa_application_verification import (
     _tags,
     scalar_matches,
 )
-from helper.plex_artwork_verification import _hash_distance
+from helper.plex_artwork_verification import (
+    _hash_distance,
+    has_kometa_overlay,
+    overlay_preserves_poster,
+)
 from helper.state_db import (
     find_media_state,
     load_application_record,
@@ -207,7 +211,11 @@ async def inspect_output(config, session, scope, record, output, inventories, li
             for data in (local, remote)
         ]
         distance = _hash_distance(*hashes)
-        return "confirmed" if distance is not None and distance <= 8 else "different"
+        if distance is not None and distance <= 8:
+            return "confirmed"
+        if asset == "poster" and has_kometa_overlay(node) and overlay_preserves_poster(local, remote):
+            return "confirmed_overlay"
+        return "different"
 
     return await asyncio.to_thread(compare)
 
@@ -235,6 +243,7 @@ def upgrade_queue(pending):
 
 
 async def verify_changed(config, sections, inventories, session, logger):
+    config.pop("_readback_metrics", None)
     config.pop("_readback_summary", None)
     config.pop("_readback_attention", None)
     settings = config.get("settings", {})
@@ -344,7 +353,8 @@ async def verify_changed(config, sections, inventories, session, logger):
                     for child in result:
                         entry.setdefault(child, {**schedule, "due": now})
                     continue
-                status = result or "unverifiable"
+                overlay_match = result == "confirmed_overlay"
+                status = "confirmed" if overlay_match else result or "unverifiable"
                 counts[status] += 1
                 if status == "confirmed":
                     del entry[output]
@@ -366,6 +376,7 @@ async def verify_changed(config, sections, inventories, session, logger):
                     )
                 evidence = {
                     "output": output, "observed": status, "output_root": scope[2],
+                    "overlay_match": overlay_match,
                     "attempts": schedule["attempts"],
                     "consecutive_differences": schedule.get("different_checks", 0),
                     "written_at": datetime.fromtimestamp(schedule["written"] / 1e9, timezone.utc).isoformat(),
@@ -407,11 +418,17 @@ async def verify_changed(config, sections, inventories, session, logger):
                     waiting += schedule["attempts"] == 0 and schedule["due"] > end
                     if schedule.get("different_checks", 0) >= 2:
                         persistent.append((schedule["written"], library, rating, output, schedule["different_checks"]))
+        oldest_minutes = (end - oldest) // (60 * 10**9)
+        config["_readback_metrics"] = {
+            "pending_outputs": pending_count,
+            "due_outputs": due_count,
+            "oldest_pending_minutes": oldest_minutes,
+        }
         config["_readback_summary"] = (
             f"Plex readback | Confirmed: {counts['confirmed']} | Different in Plex: {counts['different']} | "
             f"Unverifiable: {counts['unverifiable']} | Due remaining: {due_count} | Pending outputs: {pending_count} | "
             f"Awaiting first check: {waiting} | Repeated differences: {len(persistent)} | "
-            f"Oldest pending age: {(end - oldest) // (60 * 10**9)} min"
+            f"Oldest pending age: {oldest_minutes} min"
         )
         if overdue or persistent:
             config["_readback_attention"] = (

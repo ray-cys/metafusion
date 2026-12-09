@@ -745,6 +745,7 @@ def test_metafusion_change_feed_canary_and_performance_success(
             "changed_ids": {"movie": ["100"], "tv": []},
             "pages": {"movie": 1, "tv": 0},
             "selected_items": {"movie": 1, "tv": 0},
+            "probe_outcomes": {"incomplete": 1},
         }
 
     durations = []
@@ -778,6 +779,7 @@ def test_metafusion_change_feed_canary_and_performance_success(
         asyncio.run(metafusion.metafusion_main(config, logging.getLogger("change-success")))
     assert config["_tmdb_change_summary"]["rating_keys"] == {"Movies": ["10"]}
     assert "Selected Plex items: Movies: 1, TV Shows: 0" in caplog.text
+    assert "Incomplete: 1" in caplog.text
     assert config["_upgrade_canary_result"]["samples"]
     assert {name for name, _value in durations} >= {
         "plex_discovery_inventory",

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import statistics
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from pathlib import Path
 
@@ -51,7 +52,40 @@ def _schedule_spacing(run_times):
     return min(gaps)
 
 
-def analyze_run_history(config, *, limit=JOB_HISTORY_LIMIT):
+def _daily_trends(runs, now):
+    grouped = defaultdict(list)
+    oldest_day = now.date() - timedelta(days=13)
+    for record in runs:
+        try:
+            finished = datetime.fromisoformat(record["finished_at"])
+            day = finished.astimezone(now.tzinfo).date()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if oldest_day <= day <= now.date():
+            grouped[day].append(record)
+    trends = []
+    for day, records in sorted(grouped.items()):
+        metrics = [record.get("metrics") or {} for record in records]
+        durations = [_duration(record) for record in records if _duration(record) > 0]
+        traffic = [m["counters"].get("tmdb_requests", 0)
+                   for m in metrics if isinstance(m.get("counters"), dict)]
+        artwork = [m["artwork_writes"] for m in metrics if m.get("artwork_writes") is not None]
+        lag = [minutes for m in metrics
+               if (minutes := (m.get("plex_readback") or {}).get("oldest_pending_minutes")) is not None]
+        trends.append({
+            "date": day.isoformat(), "runs": len(records),
+            "successful": sum(record.get("status") == "success" for record in records),
+            "median_seconds": round(statistics.median(durations), 3) if durations else None,
+            "p95_seconds": round(_percentile(durations, 0.95), 3) if durations else None,
+            "tmdb_requests": sum(traffic) if traffic else None,
+            "artwork_writes": sum(artwork) if artwork else None,
+            "max_readback_age_minutes": max(lag, default=None),
+            "samples": {"tmdb_requests": len(traffic), "artwork_writes": len(artwork), "readback": len(lag)},
+        })
+    return trends
+
+
+def analyze_run_history(config, *, limit=JOB_HISTORY_LIMIT, now=None):
     runs = recent_job_runs(limit=limit)
     durations = [_duration(record) for record in runs if _duration(record) > 0]
     successful = [record for record in runs if record.get("status") == "success"]
@@ -100,6 +134,7 @@ def analyze_run_history(config, *, limit=JOB_HISTORY_LIMIT):
         },
         "advice": advice,
         "runs": runs,
+        "daily_trends": _daily_trends(runs, now or datetime.now().astimezone()),
     }
 
 
@@ -139,6 +174,18 @@ def write_run_history_report(
     ]
     lines.extend(f"- {value}" for value in analysis["advice"])
     if not advice_only:
+        lines.extend((
+            "", "Daily trends | Last 14 calendar days in container time",
+            "Totals use available samples. Fields added by newer builds can have partial daily coverage.",
+        ))
+        for day in analysis["daily_trends"]:
+            fields = [
+                ("Median seconds", day["median_seconds"]), ("P95 seconds", day["p95_seconds"]),
+                ("TMDb requests", day["tmdb_requests"]), ("Artwork writes", day["artwork_writes"]),
+                ("Oldest readback minutes", day["max_readback_age_minutes"]),
+            ]
+            totals = " | ".join(f"{label}: {value if value is not None else 'Unavailable'}" for label, value in fields)
+            lines.append(f"- {day['date']} | Successful: {day['successful']}/{day['runs']} | {totals}")
         lines.extend(("", "Retained jobs"))
         for record in reversed(analysis["runs"]):
             metrics = record.get("metrics") or {}

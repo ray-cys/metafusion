@@ -116,7 +116,13 @@ def prepare_tmdb_change_plan(
             "evidence": {},
         },
     )
-    if current.date() - completed.date() == timedelta(days=1):
+    previous_day = (current.date() - timedelta(days=1)).isoformat()
+    grace_passed = current.timestamp() >= plan["refresh_window"]["day_start"] + CLOSED_DAY_GRACE_HOURS * 3600
+    finalized = saved.get("finalized_closed_day")
+    plan["finalized_closed_day"] = finalized
+    day_gap = (current.date() - completed.date()).days
+    if day_gap == 1 or (day_gap == 0 and grace_passed and finalized != previous_day):
+        plan["start_date"] = previous_day
         try:
             closed = load_application_record(CLOSED_FEED_KEY, path=path or STATE_DATABASE) or {}
         except StateDatabaseError:
@@ -259,6 +265,10 @@ async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, sessi
         "change_work": change_work,
         "detail_probes": detail_probes,
         "closed_pages_reused": closed["reused"] if closed else 0,
+        "finalized_closed_day": (
+            plan["start_date"] if closed and closed["snapshots"] else plan.get("finalized_closed_day")
+        ),
+        "probe_outcomes": plan.get("probe_outcomes", {}),
         "changed_ids": {media_type: sorted(values) for media_type, values in changed_ids.items()},
         "pages": {"movie": movie_result[1], "tv": tv_result[1]},
         "selected_items": {
@@ -287,6 +297,7 @@ def commit_tmdb_change_checkpoint(plan, summary, *, path=None):
     }
     window = plan.get("refresh_window")
     if plan["status"] == "ready" and window:
+        record["finalized_closed_day"] = (summary or {}).get("finalized_closed_day") or plan.get("finalized_closed_day")
         record["unclassified_change_probes"] = {
             "date": plan["end_date"],
             "endpoints": list(plan.get("unclassified_probes", {}))[-72:],

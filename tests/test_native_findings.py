@@ -330,3 +330,25 @@ def test_native_findings_group_provider_fields_by_title(tmp_path):
     }]}
     latest = json.loads((tmp_path / "reports" / "findings-latest.json").read_text())
     assert latest["actionable_count"] == 0 and latest["run"]["changes"]["not_rechecked"] == 2
+
+
+def test_actionable_freshness_ranks_changed_findings_and_retains_unchecked(tmp_path):
+    old = {**ITEM, "rating_key": "10"}
+    active = {**ITEM, "rating_key": "11"}
+    publish(tmp_path, 0, {"_native_observations": [
+        (old, "episode_mapping", "episode_order_unresolved", False, {}),
+        (active, "episode_mapping", "episode_order_unresolved", False, {}),
+    ]})
+    publish(tmp_path, 2, {"_native_observations": [
+        (active, "episode_mapping", "episode_layout_conflict", False, {}),
+    ]})
+    report = findings.export_findings("action-needed", tmp_path, path=tmp_path / "state",
+                                     now=START + timedelta(days=2, hours=2))
+    current, stale = json.loads(report.with_suffix(".json").read_text())["data"]["actionable"]
+    assert current["reason_code"] == "episode_layout_conflict"
+    assert current["checked_in_latest_run"] and current["last_checked_age_hours"] == 2
+    assert not stale["checked_in_latest_run"] and stale["last_checked_age_hours"] == 50
+    assert "Awaiting recheck" in report.read_text()
+    assert findings._finding_freshness({}, START, None) == {
+        "last_checked_age_hours": None, "checked_in_latest_run": False,
+    }

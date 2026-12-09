@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from collections import Counter
 from datetime import datetime, timezone
 
 from helper.tmdb import tmdb_api_request
@@ -58,6 +59,24 @@ def change_work(response):
         else:
             return set()
     return work
+
+
+def _probe_outcome(response, lanes, season_ids):
+    if not isinstance(response, dict) or response.get("total_pages", 1) != 1:
+        return "incomplete"
+    changes = response.get("changes")
+    if changes == []:
+        return "empty"
+    if not isinstance(changes, list) or not all(isinstance(change, dict) for change in changes):
+        return "incomplete"
+    if lanes:
+        return "classified"
+    if season_ids:
+        return "season_scoped"
+    if any(isinstance(change.get("key"), str) and change["key"] not in METADATA_KEYS | {"images"}
+           for change in changes):
+        return "unsupported"
+    return "incomplete"
 
 
 def _positive_id(value):
@@ -200,9 +219,9 @@ async def classify_change_work(config, plan, inventories, selected, session):
         )
         window = plan.get("refresh_window")
         lanes = change_work(response)
+        season_ids = _scoped_season_ids(endpoint, response)
         if window and isinstance(response, dict) and isinstance(response.get("changes"), list):
             stamps = []
-            season_ids = _scoped_season_ids(endpoint, response)
             complete = bool(lanes or season_ids)
             for change in response["changes"]:
                 items = change.get("items") if isinstance(change, dict) else None
@@ -226,15 +245,23 @@ async def classify_change_work(config, plan, inventories, selected, session):
                     window.setdefault("verified", set()).add(endpoint)
         if endpoint.startswith("tv/"):
             plan.setdefault("episode_gap_changes", {}).update(episode_gap_changes(endpoint, response))
-        return lanes
+        return lanes, _probe_outcome(response, lanes, season_ids)
 
     results = await asyncio.gather(*(lookup(e) for e in endpoints), return_exceptions=True)
     work = {}
-    for endpoint, lanes in zip(endpoints, results, strict=True):
+    outcomes = Counter()
+    for endpoint, result in zip(endpoints, results, strict=True):
+        if isinstance(result, BaseException):
+            outcomes["timeout" if isinstance(result, TimeoutError) else "request_error"] += 1
+            lanes = set()
+        else:
+            lanes, reason = result
+            outcomes[reason] += 1
         unclassified.pop(endpoint, None)
-        if isinstance(lanes, set) and lanes:
+        if lanes:
             for library, rating in candidates[endpoint]:
                 work.setdefault(library, {})[rating] = sorted(lanes)
-        elif not isinstance(lanes, set) or endpoint not in plan.get("refresh_window", {}).get("verified", ()):
+        elif endpoint not in plan.get("refresh_window", {}).get("verified", ()):
             unclassified[endpoint] = None
+    plan["probe_outcomes"] = dict(outcomes)
     return work, len(endpoints)

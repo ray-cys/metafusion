@@ -205,6 +205,9 @@ def _apply(db, opened, item, code, resolved, evidence, stamp, run_id, changes):
         row = dict(
             item,
             reason_code=code,
+            last_changed_at=(
+                old.get("last_changed_at", old["first_seen"]) if old and old["reason_code"] == code else stamp
+            ),
             status="open",
             next_action=(
                 "await_provider_update" if code == "source_missing" else
@@ -550,7 +553,7 @@ def publish_findings(config, success, *, path, base_dir, now=None):
             if len(group["examples"]) < 3:
                 group["examples"].append(row["finding_id"])
         actionable = [row for row in opened.values() if row["reason_code"] not in PASSIVE_FINDINGS]
-        actionable.sort(key=lambda row: (row["first_seen"] != stamp, row["last_run_id"] != run_id, row["first_seen"]))
+        actionable.sort(key=_finding_recent_key, reverse=True)
         payload = {
             "schema_version": 2,
             "kind": "summary",
@@ -564,7 +567,10 @@ def publish_findings(config, success, *, path, base_dir, now=None):
             "actionable_count": len(actionable),
             "new_actionable_count": sum(row["first_seen"] == stamp for row in actionable),
             "actionable_examples": [
-                {key: row[key] for key in ("finding_id", "reason_code", "title", "library", "last_checked_at")}
+                {
+                    **{key: row[key] for key in ("finding_id", "reason_code", "title", "library", "last_checked_at")},
+                    **_finding_freshness(row, datetime.fromisoformat(stamp), run_id),
+                }
                 for row in actionable[:12]
             ],
             "open_by_reason": dict(Counter(r["reason_code"] for r in opened.values())),
@@ -576,6 +582,22 @@ def publish_findings(config, success, *, path, base_dir, now=None):
 
 
 PASSIVE_FINDINGS = {"source_missing", "awaiting_provider_episode"}
+
+
+def _finding_freshness(row, current, latest_run_id):
+    try:
+        checked = datetime.fromisoformat(row.get("last_checked_at") or "")
+        age_hours = round(max(0, (current - checked).total_seconds()) / 3600, 1)
+    except (TypeError, ValueError):
+        age_hours = None
+    return {
+        "last_checked_age_hours": age_hours,
+        "checked_in_latest_run": latest_run_id is not None and row.get("last_run_id") == latest_run_id,
+    }
+
+
+def _finding_recent_key(row):
+    return (row.get("last_changed_at") or row.get("first_seen") or "", row.get("last_checked_at") or "")
 
 
 def export_findings(kind, base_dir, *, path, retention=10, now=None):
@@ -597,6 +619,9 @@ def export_findings(kind, base_dir, *, path, retention=10, now=None):
                 "SELECT payload FROM native_findings WHERE resolved_at IS NULL ORDER BY id"
             )
         ]
+        latest_run_id = history[0].get("run_id")
+        for row in records:
+            row.update(_finding_freshness(row, current, latest_run_id))
         counts = dict(Counter(row["reason_code"] for row in records))
         if kind == "findings":
             resolved = [json.loads(row[0]) for row in db.execute(
@@ -614,7 +639,7 @@ def export_findings(kind, base_dir, *, path, retention=10, now=None):
             lines.extend(["", "Actionable findings"])
             actionable = sorted(
                 (row for row in records if row["reason_code"] not in PASSIVE_FINDINGS),
-                key=lambda row: row.get("first_seen") or "", reverse=True,
+                key=_finding_recent_key, reverse=True,
             )
             lines.extend(_finding_report_line(row) for row in actionable)
             gaps = data["provider_gaps_by_title"]
@@ -639,7 +664,7 @@ def export_findings(kind, base_dir, *, path, retention=10, now=None):
                     overdue_finding = False
                 active.append({**row, "next_eligible_at": deadline, "overdue": overdue_finding,
                                "operator_command": _finding_command(row)})
-            active.sort(key=lambda row: (not row["overdue"], row["first_seen"]))
+            active.sort(key=lambda row: (row["overdue"], *_finding_recent_key(row)), reverse=True)
             passive = {code: count for code, count in counts.items() if code in PASSIVE_FINDINGS}
             overdue = []
             now_ns = int(current.timestamp() * 1e9)
@@ -694,8 +719,12 @@ def _finding_report_line(row):
     action = row.get("next_action") or row.get("resolution")
     command = _finding_command(row)
     next_check = _finding_deadline(row)
+    age = row.get("last_checked_age_hours")
+    freshness = f" | Age {age:g}h" if age is not None else ""
+    if row.get("checked_in_latest_run") is False:
+        freshness += " | Awaiting recheck"
     return (f"{row.get('library') or 'Global'} | {row.get('title') or row.get('component')} | "
-            f"{row['operation']} | {row['reason_code']} | Last checked {row.get('last_checked_at')} | "
+            f"{row['operation']} | {row['reason_code']} | Last checked {row.get('last_checked_at')}{freshness} | "
             f"{action}" + (f" | Next eligible {next_check}" if next_check else "")
             + (" | Overdue" if row.get("overdue") else "")
             + (f" | Use {command}" if command else ""))

@@ -1106,6 +1106,19 @@ Retried catalogue gaps start at one day and back off to seven days. A relevant
 TMDb change or changed Plex item can bring the next check forward. Confirmed
 recoveries record the Plex binding and TMDb source in findings.
 
+The **Change-detail outcomes** line separates empty, unsupported, incomplete,
+timed-out, and failed probes from classified and season-scoped results. These
+counts explain the retained broad refresh fallback. The previous UTC day
+receives one final pass after its two-hour grace period, even when an earlier
+successful run already moved the checkpoint into today's feed. A failed job
+leaves that final pass outstanding.
+
+The `--run-history` report includes 14 calendar days of daily trends from
+retained SQLite jobs, grouped in the container timezone. It reports median
+and p95 duration, TMDb requests, core artwork writes, and the oldest pending
+Plex readback age. New metrics show as unavailable for older jobs without
+those measurements.
+
 The **TMDb episode recovery** line counts lookups and fields recovered.
 **Queued episode recovery cost** reports show processing time and network
 attempts for queue-only work. **TMDb forced refresh triggers** separates

@@ -338,3 +338,27 @@ def test_unclassified_probe_rotation_survives_checkpoint(tmp_path, monkeypatch):
         {}, {("s", "u"): False}, now=now + timedelta(days=1), path=path,
     )
     assert not tomorrow["unclassified_probes"]
+
+
+def test_detail_probe_diagnostics_leave_fallback_unchanged(monkeypatch):
+    base = {"action": "updated", "time": "2026-12-08T01:00:00Z"}
+    answers = [
+        {"changes": []},
+        {"changes": [{"key": "unknown_field", "items": [base]}]},
+        {"changes": [{"key": "overview"}]},
+        {"changes": [{"key": "overview", "items": [base]}]},
+        {"changes": [{"key": "season", "items": [{**base, "value": {"season_id": 5}}]}]},
+        TimeoutError(), RuntimeError("provider failed"),
+    ]
+    request = AsyncMock(side_effect=answers)
+    monkeypatch.setattr(details, "tmdb_api_request", request)
+    inventory = {"TV": [{"media_type": "tv", "tmdb_id": str(i), "rating_key": str(i)} for i in range(1, 8)]}
+    plan = {"start_date": "2026-12-08", "end_date": "2026-12-08", "refresh_window": {"evidence": {}}}
+    work, count = asyncio.run(details.classify_change_work(
+        {}, plan, inventory, {"TV": {str(i) for i in range(1, 8)}}, None,
+    ))
+    assert count == 7 and len(work["TV"]) == 1
+    assert details._probe_outcome({"changes": [None]}, set(), {}) == "incomplete"
+    assert plan["probe_outcomes"] == dict.fromkeys(
+        ("empty", "unsupported", "incomplete", "classified", "season_scoped", "timeout", "request_error"), 1,
+    )

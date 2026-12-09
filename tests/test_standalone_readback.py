@@ -121,6 +121,15 @@ def test_direct_metadata_and_artwork_readback(tmp_path, monkeypatch):
         follow, "analyze_image_content", lambda *a, **kw: {"perceptual_hash": "0001"}
     )
     assert probe(dest) == "confirmed"
+    session.routes["/library/metadata/1"] = b'<MediaContainer><Directory thumb="/library/poster"><Label tag="Overlay"/></Directory></MediaContainer>'
+    monkeypatch.setattr(
+        follow, "analyze_image_content",
+        lambda data, **kw: {"perceptual_hash": "ffff" if data == b"resized" else "0000"},
+    )
+    monkeypatch.setattr(follow, "overlay_preserves_poster", lambda *a: False)
+    assert probe(dest) == "different"
+    monkeypatch.setattr(follow, "overlay_preserves_poster", lambda *a: True)
+    assert probe(dest) == "confirmed_overlay"
 
 
 def test_global_budget_restart_and_backoff(tmp_path, monkeypatch):
@@ -459,7 +468,7 @@ def test_readback_spare_budget_prioritizes_first_checks_and_bounds_artwork(tmp_p
     }}
     monkeypatch.setattr(follow, "load_application_record", lambda key: None if key.endswith(":history") else pending)
     monkeypatch.setattr(follow, "save_application_record", lambda *a, **kw: None)
-    inspect = AsyncMock(return_value="confirmed")
+    inspect = AsyncMock(return_value="confirmed_overlay")
     monkeypatch.setattr(follow, "inspect_output", inspect)
     section = SimpleNamespace(title="TV", uuid="tv", _server=SimpleNamespace(machineIdentifier="s"))
     config = {"settings": {"mode": "kometa", "path": str(tmp_path)}}
@@ -471,3 +480,34 @@ def test_readback_spare_budget_prioritizes_first_checks_and_bounds_artwork(tmp_p
     assert sum(output.startswith("/poster-") for output in outputs) == follow.MAX_PROBES
     assert "metadata:item/sort_title" not in outputs
     assert "Due outputs at least 24 hours old: 11" in config["_readback_attention"]
+    assert config["_native_observations"][0][4]["overlay_match"] is True
+    assert config["_readback_metrics"]["due_outputs"] == 11
+
+
+def test_kometa_overlay_requires_matching_underlying_artwork():
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from helper.plex_artwork_verification import has_kometa_overlay, overlay_preserves_poster
+
+    def encode(image):
+        data = io.BytesIO()
+        image.save(data, format="PNG")
+        return data.getvalue()
+
+    source = Image.new("RGB", (120, 180))
+    brush = ImageDraw.Draw(source)
+    brush.rectangle((0, 0, 60, 180), fill="white")
+    overlay = source.copy()
+    ImageDraw.Draw(overlay).rectangle((0, 0, 120, 30), fill="red")
+    changed = overlay.copy()
+    ImageDraw.Draw(changed).rectangle((45, 45, 100, 145), fill="blue")
+    assert overlay_preserves_poster(encode(source), encode(overlay))
+    assert not overlay_preserves_poster(encode(source), encode(changed))
+    assert not overlay_preserves_poster(encode(source), encode(source.resize((140, 180))))
+    plain = encode(Image.new("RGB", (120, 180)))
+    assert not overlay_preserves_poster(plain, plain)
+    assert not has_kometa_overlay(None)
+    assert not has_kometa_overlay(follow.ElementTree.fromstring('<Video><Label tag="Overlay Candidate"/></Video>'))
+    assert has_kometa_overlay(follow.ElementTree.fromstring('<Video><Label tag="Overlay"/></Video>'))

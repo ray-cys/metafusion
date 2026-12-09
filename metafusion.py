@@ -1478,6 +1478,19 @@ async def metafusion_main(config, logger):
                             change_summary.get("detail_probes", 0),
                             sum(len(items) for items in change_summary.get("change_work", {}).values()),
                         )
+                        if probe_outcomes := change_summary.get("probe_outcomes"):
+                            logger.info(
+                                "[TMDb] Change-detail outcomes | %s",
+                                format_fields(*(
+                                    (label, probe_outcomes.get(key, 0))
+                                    for key, label in (
+                                        ("classified", "Classified"), ("season_scoped", "Season scoped"),
+                                        ("empty", "Empty"), ("unsupported", "Unsupported"),
+                                        ("incomplete", "Incomplete"), ("timeout", "Timeout"),
+                                        ("request_error", "Request error"),
+                                    )
+                                )),
+                            )
                     except TMDbChangeFeedError as change_error:
                         tmdb_change_plan["status"] = "feed_unavailable"
                         tmdb_change_plan["checkpoint_candidate"] = None
@@ -2138,6 +2151,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_run_selection_libraries"] = []
     config["_run_selection_extensions"] = []
     config["_artwork_evaluations"] = []
+    config.pop("_readback_metrics", None)
     config["_asset_audit_records"] = []
     config["_library_audit_records"] = []
     config["_adoption_audit_records"] = []
@@ -2406,6 +2420,11 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 cleanup_result = config.get("_cleanup_result")
                 metrics.update(
                     output_mode=config.get("settings", {}).get("mode", "unknown"),
+                    artwork_writes=sum(
+                        row.get("action") in {"downloaded", "upgraded"}
+                        for row in config["_artwork_evaluations"]
+                    ),
+                    plex_readback=config.get("_readback_metrics"),
                     dry_run=bool(config.get("settings", {}).get("dry_run", False)),
                     successful_full_scan_libraries=list(
                         config.get("_successful_full_scan_libraries", [])

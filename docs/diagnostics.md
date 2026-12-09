@@ -333,6 +333,11 @@ field or artwork path, write and check times, outcome, and next eligible retry
 in UTC. A difference or unverifiable result opens a finding for that output.
 A confirmation closes it independently of other outputs on the same item.
 First-time confirmations are visible in the run even when there was no incident.
+A Kometa overlay-labelled poster can be confirmed when two central regions
+closely match the managed image. The observation records `overlay_match` for
+that comparison. The local file must still match the recorded ownership
+checksum.
+
 An empty list means no automatic readback observations were recorded that run.
 Use the item explanation to inspect outputs still waiting for their first check.
 The list also appears in retained run history. Plex-mode direct writes and manual
@@ -456,7 +461,10 @@ records, or run history. Unraid scripts can use `open_count`, `open_by_reason`,
 
 Run `metafusion --export-report findings` for full SQLite evidence or
 `metafusion --export-report action-needed` for findings that need review and
-overdue Plex readbacks. Both exports work without Plex or TMDb calls. When JSON
+overdue Plex readbacks. Actionable entries include the age of the last check
+and whether they were checked in the latest run. A finding stays open while it
+awaits a recheck. New findings and reason changes rank ahead of older findings
+within the same urgency. Both exports work without Plex or TMDb calls. When JSON
 output is enabled, detailed arrays are under the export's `data` object.
 The offline dashboard also lets you filter up to 250 open records by library or
 title.

@@ -1015,3 +1015,45 @@ def test_closed_change_day_reuse_retains_live_day_and_retry_safety(monkeypatch, 
     monkeypatch.setattr(tmdb_changes, "load_application_record", load_broken)
     monkeypatch.setattr(tmdb_changes, "save_application_record", save_broken)
     assert scan(13)["rating_keys"] == {"Movies": {"1", "2"}}
+
+
+def test_previous_day_finalizes_after_grace_even_after_successful_early_run(tmp_path, monkeypatch):
+    db = tmp_path / "db"
+    before = datetime(2026, 12, 3, 23, tzinfo=UTC)
+    assert tmdb_changes.commit_tmdb_change_checkpoint(
+        {"status": "baseline_full_scan", "checkpoint_candidate": before.isoformat()}, {}, path=db,
+    )
+    inventory = {"Movies": [
+        {"media_type": "movie", "tmdb_id": "100", "rating_key": "1"},
+        {"media_type": "movie", "tmdb_id": "200", "rating_key": "2"},
+    ]}
+    calls = []
+    visible = [{"id": 100}]
+
+    async def fetch(_config, endpoint, params, **kwargs):
+        day = params["start_date"]
+        calls.append(day)
+        return {"results": list(visible) if day.endswith("03") else [], "total_pages": 1}
+
+    async def no_details(*args):
+        return {}, 0
+
+    monkeypatch.setattr(tmdb_changes, "tmdb_api_request", fetch)
+    monkeypatch.setattr(tmdb_changes, "classify_change_work", no_details)
+
+    def run(hours, commit):
+        plan = tmdb_changes.prepare_tmdb_change_plan({}, {}, now=before + timedelta(hours=hours), path=db)
+        result = asyncio.run(tmdb_changes.collect_tmdb_change_rechecks({}, plan, inventory, None))
+        if commit:
+            assert tmdb_changes.commit_tmdb_change_checkpoint(plan, result, path=db)
+        return result
+
+    assert run(2, True)["finalized_closed_day"] is None
+    visible.append({"id": 200})
+    final = run(4, False)
+    assert final["finalized_closed_day"] == "2026-12-03"
+    assert final["rating_keys"] == {"Movies": {"1", "2"}}
+    assert run(5, True)["closed_pages_reused"] == 1
+    calls.clear()
+    assert not run(6, True)["rating_keys"]
+    assert calls == ["2026-12-04"]
