@@ -464,7 +464,9 @@ Run `metafusion --export-report findings` for full SQLite evidence or
 overdue Plex readbacks. Actionable entries include the age of the last check
 and whether they were checked in the latest run. A finding stays open while it
 awaits a recheck. New findings and reason changes rank ahead of older findings
-within the same urgency. Both exports work without Plex or TMDb calls. When JSON
+within the same urgency. Grouped entries show the number of findings,
+episode slots, and the last check for each title. Full records and IDs
+remain available in the exports. Both exports work without Plex or TMDb calls. When JSON
 output is enabled, detailed arrays are under the export's `data` object.
 The offline dashboard also lets you filter up to 250 open records by library or
 title.

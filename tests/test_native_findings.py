@@ -352,3 +352,28 @@ def test_actionable_freshness_ranks_changed_findings_and_retains_unchecked(tmp_p
     assert findings._finding_freshness({}, START, None) == {
         "last_checked_age_hours": None, "checked_in_latest_run": False,
     }
+
+
+def test_actionable_findings_group_episode_slots_and_preserve_raw_records(tmp_path):
+    observations = [
+        ({**ITEM, "rating_key": "10", "season_number": 1, "episode_number": number},
+         "episode_mapping", "episode_layout_conflict", False, {})
+        for number in (2, 3)
+    ]
+    observations.append(({**ITEM, "rating_key": "11", "title": "Other show"},
+                         "episode_mapping", "episode_order_unresolved", False, {}))
+    publish(tmp_path, 0, {"_native_observations": observations})
+    # A newer check changes the grouped last-checked timestamp independently of rank.
+    publish(tmp_path, 1, {"_native_observations": [observations[1]]})
+    report = findings.export_findings("action-needed", tmp_path, path=tmp_path / "state",
+                                     now=START + timedelta(days=2))
+    data = json.loads(report.with_suffix(".json").read_text())["data"]
+    assert len(data["actionable"]) == 3
+    assert len(data["actionable_by_title"]) == 2
+    group = next(group for group in data["actionable_by_title"] if group["plex_rating_key"] == "10")
+    assert group["finding_count"] == 2 and set(group["episode_slots"]) == {"S01E02", "S01E03"}
+    assert group["checked_in_latest_run"]
+    assert "Episodes: S01E02, S01E03" in report.read_text()
+    oldest_first = sorted(data["actionable"], key=lambda row: row["last_checked_at"])
+    updated = findings._actionable_titles(oldest_first, START + timedelta(days=2), data["run"]["run_id"])
+    assert next(group for group in updated if group["plex_rating_key"] == "10")["checked_in_latest_run"]

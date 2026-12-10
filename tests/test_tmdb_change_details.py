@@ -362,3 +362,21 @@ def test_detail_probe_diagnostics_leave_fallback_unchanged(monkeypatch):
     assert plan["probe_outcomes"] == dict.fromkeys(
         ("empty", "unsupported", "incomplete", "classified", "season_scoped", "timeout", "request_error"), 1,
     )
+
+
+def test_rollover_probes_add_bounded_work_only_when_primary_pass_proves_changes(monkeypatch):
+    inventory = {"TV": [{"media_type": "tv", "tmdb_id": str(i), "rating_key": str(i),
+                         "planning": {"seasonCount": 10}} for i in range(1, 32)]}
+    keys = {"TV": {row["rating_key"] for row in inventory["TV"]}}
+    valid = {"changes": [{"key": "overview", "items": [{"time": "2026-12-08T01:00:00Z"}]}]}
+    for answer, checkpoint, expected in (
+        (valid, "2026-12-08T23:00:00Z", 24),
+        ({"changes": []}, "2026-12-08T23:00:00Z", 12),
+        (valid, "2026-12-09T01:00:00Z", 12),
+    ):
+        request = AsyncMock(return_value=answer)
+        monkeypatch.setattr(details, "tmdb_api_request", request)
+        plan = {"start_date": "2026-12-08", "end_date": "2026-12-09", "previous_checkpoint": checkpoint,
+                "refresh_window": {"previous": {"query": 123}, "evidence": {}}}
+        _, count = asyncio.run(details.classify_change_work({}, plan, inventory, keys, None))
+        assert count == request.await_count == expected

@@ -6,7 +6,9 @@ import re
 import shutil
 import stat
 import sys
+import textwrap
 import time
+import unicodedata
 from collections import Counter
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -294,8 +296,71 @@ class SecretRedactionFilter(logging.Filter):
         return True
 
 
+def _display_width(text):
+    return sum(0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+               for char in text)
+
+
+def _wrap_log_text(text, width):
+    for line in textwrap.wrap(text, width=width):
+        offset = used = 0
+        for index, char in enumerate(line):
+            size = _display_width(char)
+            if used + size > width:
+                yield line[offset:index]
+                offset, used = index, 0
+            used += size
+        yield line[offset:]
+
+
+
+class BoxedLogFormatter(logging.Formatter):
+    """Display one atomic log record with a consistent width in both handlers."""
+
+    width = 100
+
+    def format(self, record):
+        rendered = super().format(record)
+        message = record.getMessage()
+        heading, separator, body = message.partition("\n")
+        framed = separator or "── " in heading or record.levelno >= logging.WARNING or len(heading) > self.width
+        if not framed:
+            return rendered
+
+        prefix, _, title = heading.partition("] ")
+        if not title:
+            title, prefix = heading, ""
+        else:
+            prefix += "]"
+        title = title.removeprefix("── ").removesuffix(" ──")
+        if not separator:
+            title, *details = title.split(" | ")
+            body = "\n".join(details)
+        interior = self.width - 2
+        border = "|" + "=" * interior + "|"
+        prefix_line = f"{self.formatTime(record)} - {record.levelname} - {prefix}".rstrip()
+        rows = [prefix_line, border]
+        for line in list(_wrap_log_text(title, interior - 2)) or [""]:
+            gap = interior - _display_width(line)
+            rows.append("|" + " " * (gap // 2) + line + " " * (gap - gap // 2) + "|")
+        rows.append(border)
+        for line in body.splitlines():
+            if not line.strip():
+                rows.append("|" + " " * interior + "|")
+                continue
+            indentation = min(len(line) - len(line.lstrip()), 12)
+            for part in _wrap_log_text(line.strip(), interior - 2 - indentation):
+                padding = interior - 2 - indentation - _display_width(part)
+                rows.append("| " + " " * indentation + part + " " * padding + " |")
+        if body:
+            rows.append(border)
+        if record.exc_text or record.stack_info:
+            rows.extend(rendered[len(rendered.split(message, 1)[0]) + len(message):].splitlines())
+        return "\n".join(rows)
+
+
 def _log_formatter():
-    return logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    return BoxedLogFormatter("%(asctime)s - %(levelname)s - %(message)s")
 
 
 def _secret_filter(config):
@@ -971,7 +1036,7 @@ def log_builder_event(event, logger=None, **kwargs):
         
     msg = messages.get(event, "[Builder] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "Builder")
-    level = levels.get(event, "info")
+    level = "debug" if kwargs.get("cached_quality_rejection") else levels.get(event, "info")
     notices = _item_notices.get()
     if notices is not None and level in {"warning", "error"}:
         prefix, _, remainder = msg.partition("] ")
@@ -1039,6 +1104,8 @@ def log_asset_status(
         )
     if season_number is not None:
         kwargs["season_number"] = season_number
+    if (context or {}).get("cached_quality_rejection"):
+        kwargs["cached_quality_rejection"] = True
     log_builder_event(event, **kwargs)
 
 
@@ -1074,7 +1141,7 @@ def _metadata_change_details(changes, *, limit=5):
 def log_block(logger, component, title, lines, *, level="info"):
     """Emit an indivisible section with indented, searchable continuation lines."""
     message = f"[{component}] {title}"
-    message += "".join(f"\n    {line}" for row in lines for line in row.splitlines())
+    message += "".join(f"\n    {line}" for row in lines for line in row.split("\n"))
     getattr(logger, level)(message)
 
 
@@ -2537,15 +2604,24 @@ def log_final_summary(
     if attention:
         log_block(logger, "Summary", "── Needs attention ──", attention)
     report_run_notices(logger)
+    for library, timings in config.get("_library_timings", {}).items():
+        timing_rows = _summary_table(("Activity", "Run time"), [
+            (stage, f"{seconds:.2f}s") for stage, seconds in timings.items()
+        ])
+        log_block(logger, "Summary", f"── {library} Summary ──", timing_rows)
     if metadata_rows:
         if len(metadata_rows) > 1:
             metadata_rows.append(("Total", *map(sum, zip(*(row[1:] for row in metadata_rows), strict=True))))
         rows = [(name, *(f"{n:,}" for n in numbers), f"{below:,} ({100 * below / max(1, assessed):.1f}%)")
                 for name, *numbers, below, assessed in metadata_rows]
         target = "Plex" if feature_flags.get("plex_metadata") else "Kometa YAML"
-        log_block(logger, "Summary", f"── Metadata · {target} ──", _summary_table(
-            ("Library", "Selected", "Created", "Updated", "Unchanged", "Partial", "Failed",
-             "Deferred", "Not scheduled", "No outcome", "Below threshold"), rows))
+        log_block(logger, "Summary", f"── Metadata · {target} ──", [
+            *_summary_table(("Library", "Selected", "Created", "Updated", "Unchanged", "Partial", "Failed"),
+                            [row[:7] for row in rows]),
+            "",
+            *_summary_table(("Library", "Deferred", "Not scheduled", "No outcome", "Below threshold"),
+                            [(row[0], *row[7:]) for row in rows]),
+        ])
     if artwork_rows:
         if len(artwork_rows) > 1:
             artwork_rows.append(("Total", *map(sum, zip(*(row[1:] for row in artwork_rows), strict=True))))

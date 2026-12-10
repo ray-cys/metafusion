@@ -566,13 +566,7 @@ def publish_findings(config, success, *, path, base_dir, now=None):
             "provider_gaps_by_title": _provider_gap_summary(opened.values()),
             "actionable_count": len(actionable),
             "new_actionable_count": sum(row["first_seen"] == stamp for row in actionable),
-            "actionable_examples": [
-                {
-                    **{key: row[key] for key in ("finding_id", "reason_code", "title", "library", "last_checked_at")},
-                    **_finding_freshness(row, datetime.fromisoformat(stamp), run_id),
-                }
-                for row in actionable[:12]
-            ],
+            "actionable_examples": _actionable_titles(actionable, datetime.fromisoformat(stamp), run_id)[:12],
             "open_by_reason": dict(Counter(r["reason_code"] for r in opened.values())),
         }
         atomic_write_json(folder / "findings-latest.json", payload)
@@ -598,6 +592,46 @@ def _finding_freshness(row, current, latest_run_id):
 
 def _finding_recent_key(row):
     return (row.get("last_changed_at") or row.get("first_seen") or "", row.get("last_checked_at") or "")
+
+
+def _actionable_titles(rows, current, run_id):
+    """Preserve raw findings and present one prioritized group per Plex title."""
+    groups = {}
+    for row in rows:
+        title_key = (
+            row.get("server_id"), row.get("library_uuid") or row["library"],
+            row.get("plex_rating_key") or row.get("title") or row["finding_id"],
+        )
+        group = groups.get(title_key)
+        if group is None:
+            group = {
+                **{key: row[key] for key in ("finding_id", "reason_code", "title", "library", "last_checked_at")},
+                **_finding_freshness(row, current, run_id),
+                "plex_rating_key": row.get("plex_rating_key"),
+                "finding_count": 0,
+                "episode_slots": [],
+            }
+            groups[title_key] = group
+        group["finding_count"] += 1
+        if row.get("last_checked_at", "") > group.get("last_checked_at", ""):
+            group["last_checked_at"] = row["last_checked_at"]
+            group.update(_finding_freshness(row, current, run_id))
+        season, episode = row.get("season_number"), row.get("episode_number")
+        if isinstance(season, int) and isinstance(episode, int):
+            slot = f"S{season:02d}E{episode:02d}"
+            if slot not in group["episode_slots"]:
+                group["episode_slots"].append(slot)
+    return list(groups.values())
+
+
+def _actionable_title_line(group):
+    prefix = f"{group['library'] or 'Global'} | {group['title'] or 'Unknown'} | Findings: {group['finding_count']}"
+    slots = group["episode_slots"]
+    if slots:
+        prefix += f" | Episodes: {', '.join(sorted(slots))}"
+    return f"{prefix} | Last checked: {group['last_checked_at']}" + (
+        "" if group["checked_in_latest_run"] else " | Awaiting recheck"
+    )
 
 
 def export_findings(kind, base_dir, *, path, retention=10, now=None):
@@ -641,7 +675,9 @@ def export_findings(kind, base_dir, *, path, retention=10, now=None):
                 (row for row in records if row["reason_code"] not in PASSIVE_FINDINGS),
                 key=_finding_recent_key, reverse=True,
             )
-            lines.extend(_finding_report_line(row) for row in actionable)
+            data["actionable_by_title"] = _actionable_titles(actionable, current, latest_run_id)
+            lines.extend(_actionable_title_line(group) for group in data["actionable_by_title"])
+            lines.extend(["", "Individual actionable findings", *(_finding_report_line(row) for row in actionable)])
             gaps = data["provider_gaps_by_title"]
             lines.append(f"\nProvider field gaps | Fields {data['provider_field_gaps']} | Titles {gaps['titles']}")
             lines.extend(
@@ -684,9 +720,11 @@ def export_findings(kind, base_dir, *, path, retention=10, now=None):
                             })
             overdue.sort(key=lambda row: row["due_at"])
             data = {"run": history[0], "actionable": active, "waiting_on_provider": passive, "overdue_readback": overdue}
+            data["actionable_by_title"] = _actionable_titles(active, current, latest_run_id)
             lines = [f"MetaFusion action needed | Findings {len(active)} | Overdue Plex readbacks {len(overdue)}",
                      f"Waiting on provider | {sum(passive.values())}", "",
-                     *(_finding_report_line(row) for row in active)]
+                     *(_actionable_title_line(group) for group in data["actionable_by_title"]),
+                     "", "Individual actionable findings", *(_finding_report_line(row) for row in active)]
             for row in overdue:
                 lines.append(f"Plex rating key {row['plex_rating_key']} | {row['output']} | Due {row['due_at']} | Use --kometa-application-audit --rating-key {row['plex_rating_key']}")
     finally:

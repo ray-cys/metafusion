@@ -776,6 +776,11 @@ warnings name the affected Plex season. Episode mapping issues identify the
 affected slots when known. Each item block is one log record at the highest
 severity visible in the block, so concurrent workers cannot interleave its
 lines. Continuation lines share the timestamp and severity on the block header.
+The console and saved log frame sections and item blocks with the same
+100-column boxes. Long text wraps inside the borders. The final summary
+includes per-library timings for measured stages. Item processing includes
+concurrent metadata and artwork work, so the stage rows should not be added
+to the library total.
 For automation, use structured findings or JSON diagnostic reports instead
 of parsing the human-readable log layout.
 
@@ -1133,13 +1138,19 @@ timed-out, and failed probes from classified and season-scoped results. These
 counts explain the retained broad refresh fallback. The previous UTC day
 receives one final pass after its two-hour grace period, even when an earlier
 successful run already moved the checkpoint into today's feed. A failed job
-leaves that final pass outstanding.
+leaves that final pass outstanding. At the UTC rollover, the normal
+change-detail budget can expand for large TV libraries after successful
+proof. Reuse still requires complete dated evidence and a verified cached
+response. Empty or incomplete probes take the normal refresh path.
 
 The `--run-history` report includes 14 calendar days of daily trends from
 retained SQLite jobs, grouped in the container timezone. It reports median
 and p95 duration, TMDb requests, core artwork writes, and the oldest pending
 Plex readback age. New metrics show as unavailable for older jobs without
-those measurements.
+those measurements. The report also compares the latest run with the last
+successful run of the same scope. It shows the recorded trigger and slot,
+TMDb request reasons, metadata outcomes, artwork writes, and findings changes.
+Older records may have an unknown trigger or unavailable counters.
 
 The **TMDb episode recovery** line counts lookups and fields recovered.
 **Queued episode recovery cost** reports show processing time and network

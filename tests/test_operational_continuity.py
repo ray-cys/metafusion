@@ -954,3 +954,28 @@ def test_daily_history_trends_group_local_dates_and_show_missing_measurements(mo
     report = run_history.write_run_history_report({}, base_dir=tmp_path).read_text()
     assert "2026-12-06 | Successful: 0/1 | Median seconds: Unavailable" in report
     assert "TMDb requests: 45 | Artwork writes: 2 | Oldest readback minutes: 3" in report
+
+
+def test_run_history_comparison_explains_scope_triggers_and_changes(monkeypatch, tmp_path):
+    base = {
+        "status": "success", "started_at": "2026-12-10T01:40:00Z", "finished_at": "2026-12-10T01:41:00Z",
+        "library_results": {"Movies": {}},
+        "metrics": {"output_mode": "kometa", "counters": {"tmdb_requests": 10, "tmdb_http_change_feed": 8}},
+    }
+    latest = {**base, "started_at": "2026-12-10T03:40:00Z", "finished_at": "2026-12-10T03:41:30Z",
+              "metrics": {**base["metrics"], "counters": {"tmdb_requests": 31, "tmdb_http_forced_refresh": 21},
+                          "run_trigger": {"kind": "catch_up", "slot": "2026-12-10T03:00:00Z"},
+                          "metadata_updates": 8, "artwork_writes": 2, "finding_changes": {"resolved": 1}}}
+    other = {**base, "library_results": {"Other": {}}}
+    monkeypatch.setattr(run_history, "recent_job_runs", lambda limit: [base, other, latest])
+    analysis = run_history.analyze_run_history({})
+    comparison = analysis["comparison"]
+    assert comparison["previous"]["started_at"] == base["started_at"]
+    assert comparison["delta"] == {"runtime_seconds": 30, "tmdb_requests": 21}
+    report = run_history.write_run_history_report({}, base_dir=tmp_path).read_text()
+    assert "Trigger: catch up" in report and "Scheduled slot:" in report
+    assert "Forced refresh: 21" in report and "Resolved: 1" in report
+    monkeypatch.setattr(run_history, "recent_job_runs", lambda limit: [latest])
+    assert "No comparable successful run" in run_history.write_run_history_report({}, base_dir=tmp_path).read_text()
+    monkeypatch.setattr(run_history, "recent_job_runs", lambda limit: [])
+    assert "No durable jobs" in run_history.write_run_history_report({}, base_dir=tmp_path).read_text()

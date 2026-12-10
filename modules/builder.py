@@ -693,10 +693,12 @@ async def _download_and_compare(
     ):
         _count_artwork_cooldown(config)
         return candidate, True, None, None, (False, "ARTWORK_SOURCE_COOLDOWN", {"source_not_fetched": True})
-    if protection_status == "managed" and _candidate_provider(candidate) == "tmdb":
+    provider = _candidate_provider(candidate)
+    memo_eligible = protection_status == "managed" and provider in {"tmdb", "fanart"}
+    if memo_eligible:
         cached = load_cache().get(cache_key, {})
         entry = cached if season is None else cached.get("seasons", {}).get(str(season), {})
-        if candidate.get("tmdb_canonical") and stale_days > 0 and destination.is_file():
+        if provider == "tmdb" and candidate.get("tmdb_canonical") and stale_days > 0 and destination.is_file():
             canonical = canonical_upgrade_decision(
                 entry, candidate, asset_type=asset_type, source_key=f"{asset_type}_source_path",
                 season=season is not None,
@@ -705,7 +707,7 @@ async def _download_and_compare(
                 if tracker:
                     tracker.increment("artwork_canonical_downloads_avoided")
                 return candidate, True, None, None, (False, canonical[1], {**canonical[2], "source_not_fetched": True})
-    if protection_status == "managed" and _candidate_provider(candidate) == "tmdb" and not candidate.get("tmdb_canonical"):
+    if memo_eligible:
         signature = _quality_rejection_signature(
             config, candidate, destination, asset_type, entry, stale_days, selection["tmdb_id"]
         )

@@ -850,6 +850,8 @@ async def process_library(
     global plex_metadata_dict
 
     library_name = library_section.title
+    timings = config.get("_library_timings", {})
+    processing_started = time.monotonic()
     if ignored_fields is None:
         ignored_fields = {"runtime", "guest"}
     existing_yaml_data = {}
@@ -1693,6 +1695,8 @@ async def process_library(
                         update_library_progress(force=processed_items >= total_items)
                     queue.task_done()
 
+        queue_started = time.monotonic()
+        timings["Loading and planning"] = queue_started - processing_started
         workers = [
             asyncio.create_task(worker())
             for _ in range(min(max_concurrency, total_items))
@@ -1715,6 +1719,7 @@ async def process_library(
             if progress_task is not None:
                 pending_tasks.append(progress_task)
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+            timings["Item processing (metadata and artwork)"] = time.monotonic() - queue_started
         if worker_cancelled:
             raise asyncio.CancelledError
 
@@ -1765,6 +1770,7 @@ async def process_library(
                         config["_provider_retry_state"].checkpoint(receipts)
                     if output_changed:
                         output_config = config.get("output", {})
+                        output_started = time.monotonic()
                         write_kometa_metadata(
                             output_path, consolidated_metadata,
                             validate_schema=output_config.get("validate_schema", True),
@@ -1772,6 +1778,7 @@ async def process_library(
                             library_type=library_type,
                             expected_snapshot=output_snapshot,
                         )
+                        timings["Kometa YAML write"] = time.monotonic() - output_started
                         log_processing_event(
                             "processing_metadata_saved",
                             library_name=library_name, output_path=output_path,

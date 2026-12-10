@@ -698,3 +698,38 @@ def test_run_notices_group_concurrent_items_and_provider_repeats(caplog):
     assert "Plex external IDs unavailable: 3 item(s)" in caplog.text
     assert "[Plex inventory] Plex rating key: 404" in caplog.text
     assert sum(r.levelno == logging.DEBUG and "example response" in r.message for r in caplog.records) == 2
+
+
+def test_boxed_formatter_wraps_and_preserves_debug_tracebacks():
+    import sys
+
+    from helper.logging import _display_width, _log_formatter
+
+    formatter = _log_formatter()
+    for severity in (logging.INFO, logging.DEBUG):
+        try:
+            raise ValueError("example trace")
+        except ValueError:
+            record = logging.LogRecord(
+                "preview", severity, __file__, 1,
+                "[Item] " + "日本" * 80 + "\n    Path: /" + "a" * 160 + "\n\n    Done",
+                (), sys.exc_info(),
+            )
+        result = formatter.format(record)
+        rows = [line for line in result.splitlines() if line.startswith("|")]
+        assert rows and all(len(row) >= 50 and _display_width(row) == 100 and row.endswith("|") for row in rows)
+        assert "Done" in result and "ValueError: example trace" in result
+    record = logging.LogRecord("preview", logging.WARNING, __file__, 1, "Bare warning", (), None)
+    assert "Bare warning" in formatter.format(record)
+    record = logging.LogRecord("preview", logging.INFO, __file__, 1, "[Summary] " + "\u0301" * 110, (), None)
+    assert formatter.format(record).count("|") >= 4
+
+
+def test_cached_artwork_rejection_only_logs_at_debug(caplog):
+    from helper.logging import log_asset_status
+
+    with caplog.at_level(logging.DEBUG):
+        for cached in (False, True):
+            log_asset_status("STALE_CANDIDATE_DOWNGRADE", media_type="Movie", asset_type="poster",
+                             full_title="Example", context={"cached_quality_rejection": cached})
+    assert [record.levelno for record in caplog.records] == [logging.WARNING, logging.DEBUG]

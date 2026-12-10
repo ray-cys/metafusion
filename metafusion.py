@@ -1124,6 +1124,7 @@ def missed_schedule_due(run_times, recent_runs, max_hours=24, now=None):
 
 async def metafusion_main(config, logger):
     unchanged_documents = {}
+    config["_library_timings"] = {}
     retry_state = config.get("_provider_retry_state")
     _plex_cache.clear()
     plex_metadata_dict.clear()
@@ -1387,12 +1388,14 @@ async def metafusion_main(config, logger):
                 found_tmdb_ids = set()
                 for section in sections:
                     try:
+                        discovery_started = time.monotonic()
                         inventory = await timed_plex_inventory(
                             config,
                             section,
                             runtime_config,
                             records_only=True,
                         )
+                        config["_library_timings"].setdefault(section.title, {})["Plex inventory loading"] = time.monotonic() - discovery_started
                         section_inventory_records[section.title] = inventory
                         requested_tmdb = {
                             str(value)
@@ -1744,6 +1747,7 @@ async def metafusion_main(config, logger):
                             scope_key = (scope["server_id"], scope["library_uuid"])
                             config["_verified_movie_destinations"][scope_key] = context["destinations"]
                             config["_verified_movie_live"][scope_key] = context["live"]
+                        inventory_started = time.monotonic()
                         discovery = section_inventory_records[section.title]
                         hydrate = None
                         if (not section_full_scan and not targeted and not explain_selection
@@ -1765,6 +1769,8 @@ async def metafusion_main(config, logger):
                         else:
                             inventory = await timed_plex_inventory(config, section, runtime_config)
                             validate_inventory_snapshot(section.title, inventory, discovery)
+                        library_config["_library_timings"] = config["_library_timings"].setdefault(section.title, {})
+                        library_config["_library_timings"]["Processing inventory setup"] = time.monotonic() - inventory_started
                         # Cleanup still gets the full validated Plex inventory. Only provider work is selective.
                         library_flags = dict(get_feature_flags(library_config))
                         selective = adaptive and tmdb_change_plan.get("status") == "ready"
@@ -1821,6 +1827,7 @@ async def metafusion_main(config, logger):
                             )
                         finally:
                             durations[section.title] = time.monotonic() - library_started
+                            library_config["_library_timings"]["Library processing total"] = durations[section.title]
                             performance = tracker_for(config)
                             if performance:
                                 performance.add_duration(
@@ -2040,6 +2047,15 @@ async def metafusion_main(config, logger):
             config.pop("_readback_documents", None)
             elapsed_time = (datetime.now().astimezone() - start_time).total_seconds()
             config["_summary_run_failed"] = bool(failures)
+            config["_metadata_updates"] = sum(
+                int((record.get("library_summary") or {}).get(field, 0))
+                for record in metadata_summaries.values() if record
+                for field in ("meta_downloaded", "meta_upgraded")
+            )
+            config["_plex_metadata_batches"] = sum(
+                int((record.get("library_summary") or {}).get("plex_metadata_writes", 0))
+                for record in metadata_summaries.values() if record
+            )
             log_final_summary(
                 logger,
                 elapsed_time,
@@ -2150,6 +2166,9 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_native_observations"] = []
     config["_provider_shapes"] = {}
     config["_job_library_results"] = {}
+    config.pop("_metadata_updates", None)
+    config.pop("_plex_metadata_batches", None)
+    config["_library_timings"] = {}
     config["_artwork_gaps"] = []
     config["_run_selection"] = {}
     config["_run_selection_libraries"] = []
@@ -2400,6 +2419,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
             except (OSError, StateDatabaseError) as caught:
                 logger.warning("[Diagnostics] Unable to record run selection: %s", caught)
         try:
+            counts = None
             if not config.get("settings", {}).get("dry_run", False):
                 try:
                     counts = publish_findings(config, success, path=STATE_DATABASE, base_dir=BASE_CONFIG_DIR)
@@ -2424,6 +2444,13 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 cleanup_result = config.get("_cleanup_result")
                 metrics.update(
                     output_mode=config.get("settings", {}).get("mode", "unknown"),
+                    run_trigger=config.get("_run_trigger") or {"kind": "manual"},
+                    targeted=bool(config.get("_execution", {}).get("targeted")),
+                    metadata_updates=config.get("_metadata_updates"),
+                    plex_metadata_batches=config.get("_plex_metadata_batches"),
+                    kometa_yaml_writes=sum("Kometa YAML write" in row for row in config["_library_timings"].values()),
+                    library_timings=config.get("_library_timings", {}),
+                    finding_changes=counts,
                     artwork_writes=sum(
                         row.get("action") in {"downloaded", "upgraded"}
                         for row in config["_artwork_evaluations"]
@@ -3634,12 +3661,15 @@ def main(argv=None):
                 ),
             )
 
-            def scheduled_run(slot):
-                config["_scheduled_slot"] = slot
+            def scheduled_run(slot, kind="scheduled"):
+                if kind == "scheduled":
+                    config["_scheduled_slot"] = slot
+                config["_run_trigger"] = {"kind": kind, "slot": slot}
                 try:
                     return run_metafusion_job(config, logger, runtime_status)
                 finally:
                     config.pop("_scheduled_slot", None)
+                    config.pop("_run_trigger", None)
 
             def register_scheduled_jobs():
                 schedule.clear("metafusion-jobs")
@@ -3667,7 +3697,7 @@ def main(argv=None):
 
             run_on_start = settings.get("run_on_start", False)
             if run_on_start and not shutdown_requested.is_set():
-                run_metafusion_job(config, logger, runtime_status)
+                scheduled_run(None, "startup")
             elif (
                 settings.get("schedule_catch_up", True)
                 and not shutdown_requested.is_set()
@@ -3690,7 +3720,7 @@ def main(argv=None):
                         "[Scheduler] Running missed schedule from %s.",
                         missed_slot.isoformat(),
                     )
-                    run_metafusion_job(config, logger, runtime_status)
+                    scheduled_run(missed_slot.isoformat(), "catch_up")
             scheduled_count = register_scheduled_jobs()
             if not scheduled_count:
                 exit_code = 1

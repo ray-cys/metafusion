@@ -248,6 +248,17 @@ async def classify_change_work(config, plan, inventories, selected, session):
         return lanes, _probe_outcome(response, lanes, season_ids)
 
     results = await asyncio.gather(*(lookup(e) for e in endpoints), return_exceptions=True)
+    window = plan.get("refresh_window") or {}
+    # The first run across midnight can recover much more work from large
+    # shows, but only expand a successful proof pass. Do not spend the extra
+    # budget when the provider returns empty or incomplete evidence.
+    if (plan.get("previous_checkpoint", "").startswith(plan["start_date"])
+            and plan["start_date"] != plan["end_date"] and window.get("previous")
+            and window.get("verified")):
+        already_probed = set(endpoints)
+        extra = [endpoint for endpoint in shows if endpoint not in already_probed and costs[endpoint] >= 2][:DETAIL_BUDGET]
+        endpoints.extend(extra)
+        results.extend(await asyncio.gather(*(lookup(endpoint) for endpoint in extra), return_exceptions=True))
     work = {}
     outcomes = Counter()
     for endpoint, result in zip(endpoints, results, strict=True):
