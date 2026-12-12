@@ -501,11 +501,21 @@ evidence at UTC rollover. Change-detail probes favor titles that have not alread
 returned inconclusive details on the same UTC day. The existing broad refresh
 still applies when the detail evidence is insufficient.
 
-Kometa-mode Plex readback checks newly written outputs first. Extra metadata
-checks can use spare time in the same five-second budget. The final summary
-flags repeated differences and due outputs that have waited at least 24 hours.
-When Plex omits a sort-title attribute, readback checks the displayed title as
-the default. An explicit Plex sort title is compared directly.
+Kometa-mode Plex readback starts with a five-second budget and normally
+prioritizes first checks. When the queue grows, up to two previously checked
+outputs that have waited at least 24 hours move to the front. If Plex confirms
+outputs early without an unverifiable result, the run can spend up to three
+more seconds on the backlog, with extra slots for metadata. Metadata fields
+on the same Plex node share a probe. The final summary flags repeated
+differences and overdue work. A season poster can be confirmed as a Kometa
+overlay when Plex labels the season and the underlying image matches.
+When Plex omits a sort-title attribute, readback checks the displayed title.
+
+For TMDb aired ordering, MetaFusion preserves explicitly labelled local bonus
+episodes with no Plex air date when their episode number is beyond a complete,
+contiguous TMDb season. It clears the corresponding unresolved mapping when
+it has complete Plex evidence. Configured mappings and reviewed bindings
+retain priority. Other unresolved splits still require corroborating evidence.
 
 TMDb, Fanart.tv, and Plex circuit failure counts and unexpired cooldowns are
 retained across scheduled jobs. Connector identities are one-way hashes; URLs,
@@ -1149,7 +1159,8 @@ and p95 duration, TMDb requests, core artwork writes, and the oldest pending
 Plex readback age. New metrics show as unavailable for older jobs without
 those measurements. The report also compares the latest run with the last
 successful run of the same scope. It shows the recorded trigger and slot,
-TMDb request reasons, metadata outcomes, artwork writes, and findings changes.
+TMDb request reasons, change-detail probe outcomes, reused closed change pages,
+metadata outcomes, artwork writes, and findings changes.
 Older records may have an unknown trigger or unavailable counters.
 
 The **TMDb episode recovery** line counts lookups and fields recovered.

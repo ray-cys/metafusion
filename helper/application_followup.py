@@ -36,6 +36,8 @@ HOUR = 3600 * 10**9
 MAX_PROBES = 4
 MAX_METADATA_PROBES = 16
 BUDGET_SECONDS = 5
+BACKLOG_METADATA_PROBES = 28
+BACKLOG_EXTRA_SECONDS = 3
 HISTORY_LIMIT = 2048
 
 
@@ -213,7 +215,7 @@ async def inspect_output(config, session, scope, record, output, inventories, li
         distance = _hash_distance(*hashes)
         if distance is not None and distance <= 8:
             return "confirmed"
-        if asset == "poster" and has_kometa_overlay(node) and overlay_preserves_poster(local, remote):
+        if asset in {"poster", "season"} and has_kometa_overlay(node) and overlay_preserves_poster(local, remote):
             return "confirmed_overlay"
         return "different"
 
@@ -293,17 +295,34 @@ async def verify_changed(config, sections, inventories, session, logger):
                     due.append((
                         all(entry[o].get("last_checked") for o in members),
                         min(entry[o]["due"] for o in members), key, rating, group, members,
+                        min(entry[o]["written"] for o in members),
                     ))
 
         # Cache only for this observation window. The next run must read fresh Plex state.
         probe_config = {
             **config, "_readback_node_cache": {}, "_readback_entry_cache": {}, "_readback_parent_cache": {},
         }
-        # Reserve the original mixed-work allowance. Only metadata can use spare slots.
         ranked = sorted(due)
+        backlog = len(ranked) > MAX_METADATA_PROBES
+        if backlog:
+            # Keep retries for old output from starving behind new writes.
+            overdue = sorted(
+                (row for row in ranked if row[0] and now - row[6] >= 24 * HOUR),
+                key=lambda row: (row[6], row[1]),
+            )[:2]
+            reserved = {row[2:5] for row in overdue}
+            ranked = overdue + [row for row in ranked if row[2:5] not in reserved]
         primary = ranked[:MAX_PROBES]
         extra = [row for row in ranked[MAX_PROBES:] if row[4].startswith("metadata:")]
-        for _, _, key, rating, _, outputs in primary + extra[:MAX_METADATA_PROBES - MAX_PROBES]:
+        planned = primary + extra[:BACKLOG_METADATA_PROBES - MAX_PROBES]
+        inventory_by_rating = {}
+        extended = False
+        for index, (_, _, key, rating, _, outputs, _) in enumerate(planned):
+            if backlog and not extended and counts["confirmed"] >= 2 and not counts["unverifiable"]:
+                deadline += BACKLOG_EXTRA_SECONDS
+                extended = True
+            if index >= (BACKLOG_METADATA_PROBES if extended else MAX_METADATA_PROBES):
+                break
             if time.monotonic() >= deadline:
                 break
             pending, scope, library = queues[key]
@@ -316,9 +335,11 @@ async def verify_changed(config, sections, inventories, session, logger):
                 "library_uuid": scope[1],
                 "rating_key": rating,
             }
-            record = next(
-                (r for r in inventories[library] if str(r.get("rating_key")) == rating), None
-            )
+            if library not in inventory_by_rating:
+                inventory_by_rating[library] = {
+                    str(record.get("rating_key")): record for record in inventories[library]
+                }
+            record = inventory_by_rating[library].get(rating)
             dirty.add(key)
             if record is None:
                 if tuple(scope[:2]) in config.get("_findings_inventory", {}):

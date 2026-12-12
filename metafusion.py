@@ -2455,6 +2455,11 @@ def run_metafusion_job(config, logger, runtime_status=None):
                         row.get("action") in {"downloaded", "upgraded"}
                         for row in config["_artwork_evaluations"]
                     ),
+                    tmdb_change_recheck={
+                        key: value
+                        for key, value in config["_tmdb_change_summary"].items()
+                        if key in {"detail_probes", "probe_outcomes", "closed_pages_reused", "selected_items"}
+                    },
                     plex_readback=config.get("_readback_metrics"),
                     dry_run=bool(config.get("settings", {}).get("dry_run", False)),
                     successful_full_scan_libraries=list(

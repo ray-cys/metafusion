@@ -130,6 +130,12 @@ def test_direct_metadata_and_artwork_readback(tmp_path, monkeypatch):
     assert probe(dest) == "different"
     monkeypatch.setattr(follow, "overlay_preserves_poster", lambda *a: True)
     assert probe(dest) == "confirmed_overlay"
+    claim.update(asset_type="season", season_number=2)
+    monkeypatch.setattr(follow, "cached_node", AsyncMock(return_value=follow.ElementTree.fromstring(
+        '<Directory thumb="/library/poster"><Label tag="Overlay"/></Directory>'
+    )))
+    assert probe(dest) == "confirmed_overlay"
+    assert follow.cached_node.await_args.args[-1] == "season:2"
 
 
 def test_global_budget_restart_and_backoff(tmp_path, monkeypatch):
@@ -454,7 +460,7 @@ def test_readback_distinguishes_repeated_differences_from_first_checks(monkeypat
     assert f"Output: {out} | Consecutive differences: 2 | Age: 240 min" in caplog.text
 
 
-def test_readback_spare_budget_prioritizes_first_checks_and_bounds_artwork(tmp_path, monkeypatch):
+def test_readback_backlog_prioritizes_overdue_retries_and_bounds_artwork(tmp_path, monkeypatch):
     now = 100 * follow.HOUR
     monkeypatch.setattr(follow.time, "time_ns", lambda: now)
     pending = {"1": {
@@ -477,12 +483,12 @@ def test_readback_spare_budget_prioritizes_first_checks_and_bounds_artwork(tmp_p
     asyncio.run(follow.verify_changed(config, [section], {"TV": [{"rating_key": "1"}]}, None, logging.getLogger()))
 
     outputs = [call.args[4] for call in inspect.await_args_list]
-    assert len(outputs) == follow.MAX_METADATA_PROBES
-    assert sum(output.startswith("/poster-") for output in outputs) == follow.MAX_PROBES
-    assert "metadata:item/sort_title" not in outputs
-    assert "Due outputs at least 24 hours old: 11" in config["_readback_attention"]
+    assert len(outputs) == 24
+    assert sum(output.startswith("/poster-") for output in outputs) == follow.MAX_PROBES - 1
+    assert outputs[0] == "metadata:item/sort_title"
+    assert "Due outputs at least 24 hours old: 3" in config["_readback_attention"]
     assert config["_native_observations"][0][4]["overlay_match"] is True
-    assert config["_readback_metrics"]["due_outputs"] == 11
+    assert config["_readback_metrics"]["due_outputs"] == 3
 
 
 def test_kometa_overlay_requires_matching_underlying_artwork():

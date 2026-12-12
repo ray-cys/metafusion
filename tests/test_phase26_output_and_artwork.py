@@ -623,6 +623,21 @@ def test_verify_plex_artwork_plex_unavailable_and_report(monkeypatch, tmp_path):
     )
     assert records[0]["status"] == "plex_unavailable"
 
+    async def selected_image(*_args):
+        return b"plex", None
+
+    item.season = lambda season: SimpleNamespace(labels=[SimpleNamespace(tag="Overlay")] if season == 1 else [])
+    monkeypatch.setattr(verification, "_download_plex_image", selected_image)
+    monkeypatch.setattr(verification, "analyze_image_content", lambda data, **_kwargs: {
+        "content_sha256": data.hex(), "perceptual_hash": "ffff" if data == b"plex" else "0000",
+        "width": 1000, "height": 1500,
+    })
+    monkeypatch.setattr(verification, "overlay_preserves_poster", lambda *_args: True)
+    (overlay,) = asyncio.run(verification.verify_plex_artwork(
+        [section], _config(tmp_path, mode="kometa"), None, object(),
+    ))
+    assert overlay["status"] == "selected" and overlay["overlay_match"]
+
     report = verification.write_plex_artwork_verification_report(
         records, base_dir=tmp_path
     )

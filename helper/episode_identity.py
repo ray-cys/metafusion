@@ -13,6 +13,25 @@ EPISODE_DETAIL_SHOW_LIMIT = 2
 TMDB_AIRED = {"tmdb", "tmdbaired", "tmdbairing", "tmdb_aired"}
 
 
+def has_local_bonus_label(plex):
+    title = str(plex.get("title") or "").strip()
+    return not plex.get("date") and bool(re.search(
+        r"(?:^|:\s*)(?:on location|behind the scenes|featurette)(?=\s*[:–—-]|$)",
+        title,
+        re.IGNORECASE,
+    ))
+
+
+def local_bonus_episode(plex, episode_number, season, expected_count):
+    """Preserve explicitly labelled extras beyond a complete numbered season."""
+    if not has_local_bonus_label(plex) or not isinstance(season, dict):
+        return False
+    rows, conflicts = numbered_episode_rows(season)
+    return bool(rows and not conflicts and len(season["episodes"]) == len(rows)
+                and expected_count in (None, len(rows)) and min(rows) == 1
+                and max(rows) == len(rows) and episode_number > len(rows))
+
+
 def episode_evidence(plex, source):
     if not source:
         return "missing"

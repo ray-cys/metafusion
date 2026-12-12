@@ -169,6 +169,18 @@ def verified_season_numbers(changed_ids, catalogue):
     return frozenset(ids[identifier] for identifier in changed_ids)
 
 
+def _show_probe_cost(planning):
+    for field in ("seasonCount", "childCount", "leafCount"):
+        raw = planning.get(field)
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)) or not str(raw).isascii() or not str(raw).isdigit():
+            continue
+        count = min(int(str(raw)[:6]), 1000)
+        if count:
+            # Leaf count is only a ranking estimate when Plex omitted season count.
+            return (count + 23) // 24 if field == "leafCount" else count
+    return 0
+
+
 async def classify_change_work(config, plan, inventories, selected, session):
     candidates = {}
     costs = {}
@@ -183,9 +195,7 @@ async def classify_change_work(config, plan, inventories, selected, session):
                 kind = "movie" if row["media_type"] == "movie" else "tv"
                 endpoint = f"{kind}/{row['tmdb_id']}"
                 candidates.setdefault(endpoint, []).append((library, rating))
-                counts = row.get("planning") or {}
-                seasons = counts.get("seasonCount") or counts.get("childCount")
-                cost = int(seasons) if isinstance(seasons, int) and seasons > 0 else 0
+                cost = _show_probe_cost(row.get("planning") or {}) if kind == "tv" else 0
                 if kind == "tv" and str(row["tmdb_id"]) in gap_ids:
                     cost += DETAIL_BUDGET
                 costs[endpoint] = max(costs.get(endpoint, 0), cost)

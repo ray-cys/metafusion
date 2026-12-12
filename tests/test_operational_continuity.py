@@ -965,7 +965,9 @@ def test_run_history_comparison_explains_scope_triggers_and_changes(monkeypatch,
     latest = {**base, "started_at": "2026-12-10T03:40:00Z", "finished_at": "2026-12-10T03:41:30Z",
               "metrics": {**base["metrics"], "counters": {"tmdb_requests": 31, "tmdb_http_forced_refresh": 21},
                           "run_trigger": {"kind": "catch_up", "slot": "2026-12-10T03:00:00Z"},
-                          "metadata_updates": 8, "artwork_writes": 2, "finding_changes": {"resolved": 1}}}
+                          "metadata_updates": 8, "artwork_writes": 2, "finding_changes": {"resolved": 1},
+                          "tmdb_change_recheck": {"detail_probes": 12, "closed_pages_reused": 2,
+                                                  "probe_outcomes": {"season_scoped": 4}}}}
     other = {**base, "library_results": {"Other": {}}}
     monkeypatch.setattr(run_history, "recent_job_runs", lambda limit: [base, other, latest])
     analysis = run_history.analyze_run_history({})
@@ -975,6 +977,8 @@ def test_run_history_comparison_explains_scope_triggers_and_changes(monkeypatch,
     report = run_history.write_run_history_report({}, base_dir=tmp_path).read_text()
     assert "Trigger: catch up" in report and "Scheduled slot:" in report
     assert "Forced refresh: 21" in report and "Resolved: 1" in report
+    assert "TMDb detail probes: 12 | Closed pages reused: 2" in report
+    assert "Season scoped: 4" in report
     monkeypatch.setattr(run_history, "recent_job_runs", lambda limit: [latest])
     assert "No comparable successful run" in run_history.write_run_history_report({}, base_dir=tmp_path).read_text()
     monkeypatch.setattr(run_history, "recent_job_runs", lambda limit: [])

@@ -366,7 +366,8 @@ def test_detail_probe_diagnostics_leave_fallback_unchanged(monkeypatch):
 
 def test_rollover_probes_add_bounded_work_only_when_primary_pass_proves_changes(monkeypatch):
     inventory = {"TV": [{"media_type": "tv", "tmdb_id": str(i), "rating_key": str(i),
-                         "planning": {"seasonCount": 10}} for i in range(1, 32)]}
+                         "planning": {"seasonCount": "10"} if i % 2 else {"seasonCount": True, "leafCount": "60"}}
+                        for i in range(1, 32)]}
     keys = {"TV": {row["rating_key"] for row in inventory["TV"]}}
     valid = {"changes": [{"key": "overview", "items": [{"time": "2026-12-08T01:00:00Z"}]}]}
     for answer, checkpoint, expected in (
@@ -380,3 +381,9 @@ def test_rollover_probes_add_bounded_work_only_when_primary_pass_proves_changes(
                 "refresh_window": {"previous": {"query": 123}, "evidence": {}}}
         _, count = asyncio.run(details.classify_change_work({}, plan, inventory, keys, None))
         assert count == request.await_count == expected
+
+
+def test_probe_cost_ignores_invalid_counts_and_prefers_actual_seasons():
+    assert details._show_probe_cost({"seasonCount": "0", "childCount": 4, "leafCount": 370}) == 4
+    assert details._show_probe_cost({"seasonCount": "invalid", "leafCount": "0"}) == 0
+    assert details._show_probe_cost({"seasonCount": "-4", "leafCount": "٣٠"}) == 0

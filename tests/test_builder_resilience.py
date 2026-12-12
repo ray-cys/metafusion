@@ -2631,6 +2631,59 @@ def test_old_episode_outside_catalogue_queues_verified_season_review(monkeypatch
     asyncio.run(test())
 
 
+@pytest.mark.parametrize("extra", [True, False])
+def test_explicit_local_bonus_beyond_complete_season_preserves_existing_output(monkeypatch, tmp_path, extra):
+    from helper.provider_retry import ProviderRetryState
+
+    config = build_config(tmp_path)
+    config["_provider_retry_scope"] = scope = ("server", "library")
+    config["_provider_retry_state"] = retry = ProviderRetryState({}, now=1_800_000_000)
+    evidence = {"title": "Example Show: On Location - Production" if extra else "Unmatched finale",
+                "tmdb_id": "402"}
+    meta = {
+        **tv_meta(), "seasons_episodes": {1: [1, 2]}, "child_inventory_complete": True,
+        "episode_ordering": "tmdb", "episode_evidence": {(1, 2): evidence},
+    }
+    item = (*scope, "s1")
+    key = retry.episodes.observe(
+        item, (1, 2), "prior", (), source=("200", "10", "402"), target=(1, 2),
+        direct=True, kind="mapping", language="en-US", evidence=evidence,
+    )
+    original = season_details(1)["episodes"][0]
+
+    async def fetch(_config, route, **_options):
+        return (
+            {**tv_details(), "status": "Ended", "seasons": [{"season_number": 1}]}
+            if route == "tv/200" else {"id": 10, "episodes": [original]}
+        )
+
+    monkeypatch.setattr(builder, "tmdb_api_request", fetch)
+    async def no_group(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(builder, "resolve_episode_group_mapping", no_group)
+    flags = feature_flags(poster=False, background=False, season=False, dry_run=True)
+    document = {"metadata": {"Example Show (2021)": {
+        "seasons": {1: {"episodes": {2: {"summary": "Existing local text"}}}},
+    }}}
+    output = {"metadata": {}}
+    if extra:
+        config["_episode_gap_only"] = True
+        retry.episodes.reserve([item])
+    asyncio.run(builder.build_tv(
+        config, output, meta=meta, session=object(), feature_flags=flags,
+        existing_yaml_data=document,
+    ))
+    assert output["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][2]["summary"] == "Existing local text"
+    observations = {event[2]: event[3] for event in config["_native_observations"]}
+    if extra:
+        assert observations["local_bonus_material"] is True
+        assert key not in retry.episodes.rows
+    else:
+        assert observations["episode_order_unresolved"] is False
+        assert key in retry.episodes.rows
+
+
 def test_tv_uses_verified_season_scope_and_recovers_guid_across_provider_seasons(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock
 

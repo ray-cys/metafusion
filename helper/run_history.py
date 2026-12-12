@@ -125,6 +125,7 @@ def _run_comparison(runs):
             "measures": changes,
             "tmdb_request_causes": {key.removeprefix("tmdb_http_"): value for key, value in counters.items()
                                    if key.startswith("tmdb_http_")},
+            "tmdb_change_recheck": data.get("tmdb_change_recheck") or {},
             "findings": data.get("finding_changes"),
             "libraries": library_counts,
         }
@@ -155,6 +156,10 @@ def _comparison_lines(comparison):
             lines.append(f"  {name.replace('_', ' ').capitalize()}: {value if value is not None else 'Unavailable'}")
         for cause, count in sorted(row["tmdb_request_causes"].items()):
             lines.append(f"    {cause.replace('_', ' ').capitalize()}: {count}")
+        if recheck := row["tmdb_change_recheck"]:
+            lines.append(f"  TMDb detail probes: {recheck.get('detail_probes', 0)} | Closed pages reused: {recheck.get('closed_pages_reused', 0)}")
+            for outcome, count in sorted(recheck.get("probe_outcomes", {}).items()):
+                lines.append(f"    {outcome.replace('_', ' ').capitalize()}: {count}")
         if findings := row["findings"]:
             lines.append("  Findings")
             lines.extend(f"    {name.replace('_', ' ').capitalize()}: {count}" for name, count in findings.items())

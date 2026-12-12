@@ -216,14 +216,20 @@ async def verify_plex_artwork(sections, config, rating_keys, session):
                 overlay_match = False
                 if (
                     not selected and config.get("settings", {}).get("mode") == "kometa"
-                    and claim.get("asset_type") == "poster"
+                    and claim.get("asset_type") in {"poster", "season"}
                     and await asyncio.to_thread(overlay_preserves_poster, local_content, plex_content)
                 ):
                     # Bulk Plex library responses can omit labels. Only request
                     # them when the underlying image has already matched.
                     try:
+                        def artwork_labels(item=item, claim=claim):
+                            node = item
+                            if claim["asset_type"] == "season":
+                                node = item.season(season=int(claim["season_number"]))
+                            return getattr(node, "labels", []) or []
+
                         labels = await plex_operation(
-                            lambda item=item: getattr(item, "labels", []) or [],
+                            artwork_labels,
                             config.get("runtime", {}),
                             description="Read Plex artwork labels",
                         )

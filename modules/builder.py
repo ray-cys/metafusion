@@ -23,6 +23,8 @@ from helper.episode_identity import (
     episode_layout_holds,
     episode_target,
     fill_episode_detail_gaps,
+    has_local_bonus_label,
+    local_bonus_episode,
     matches_episode_detail,
     normalize_episode,
     numbered_episode_rows,
@@ -3022,7 +3024,12 @@ async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature
             return None
         if row["kind"] == "fields" and str(evidence.get((season, number), {}).get("tmdb_id")) != row["source"][2]:
             return None
-        if row["kind"] == "mapping" and str(meta.get("episode_ordering") or "").casefold() not in TMDB_AIRED:
+        if row["kind"] == "mapping" and (
+            str(meta.get("episode_ordering") or "").casefold() not in TMDB_AIRED
+            or has_local_bonus_label(local)
+        ):
+            # The complete builder can compare labelled bonus material against
+            # the show catalogue and respect reviewed bindings.
             return None
         if kometa:
             seasons = (existing or {}).get("seasons", {})
@@ -4013,10 +4020,28 @@ async def _build_tv(
             for episode in season_data.get("episodes", {})
         }
         missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys() - layout_holds.keys()
+        local_bonus_pairs = set()
+        direct_episode_evidence = (
+            meta.get("child_inventory_complete") and not failed_seasons and not series_mapping
+            and not episode_overrides and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED
+        )
+        if missing_pairs and direct_episode_evidence:
+            local_bonus_pairs = {
+                (season, episode) for season, episode in missing_pairs - reviews.keys()
+                if season > 0 and local_bonus_episode(
+                    (meta.get("episode_evidence") or {}).get((season, episode), {}),
+                    episode, season_details_by_number.get((season, str(tmdb_id), season)),
+                    season_info_by_number.get(season, {}).get("episode_count"),
+                )
+            }
+            missing_pairs.difference_update(local_bonus_pairs)
+            if queue is not None and queue_item is not None:
+                for pair in local_bonus_pairs:
+                    key = queue.key(queue_item, pair)
+                    if queue.rows.get(key, {}).get("kind") == "mapping":
+                        queue.finish(key, recovered=True, confirmed=True)
         displaced_sources = {}
-        if (missing_pairs and meta.get("child_inventory_complete") and not failed_seasons
-                and not series_mapping and not episode_overrides
-                and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED):
+        if missing_pairs and direct_episode_evidence:
             direct_seasons = {
                 season_number: rows for (show_id, season_number), rows in source_indexes.items()
                 if show_id == str(tmdb_id)
@@ -4211,6 +4236,11 @@ async def _build_tv(
             mapped = episode in seasons_data.get(season, {}).get("episodes", {})
             if (season, episode) in split_pairs:
                 config.setdefault("_native_observations", []).append((subject, "episode_mapping", "split_preserved", True, {}))
+            elif (season, episode) in local_bonus_pairs:
+                config.setdefault("_native_observations", []).append((
+                    subject, "episode_mapping", "local_bonus_material", True,
+                    {"existing_metadata_preserved": True},
+                ))
             elif (season, episode) in layout_holds:
                 config.setdefault("_native_observations", []).append((
                     subject, "episode_mapping", "episode_layout_conflict", False,
