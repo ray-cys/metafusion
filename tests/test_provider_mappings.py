@@ -2,7 +2,6 @@ from helper.provider_mappings import (
     provider_identity_keys,
     resolve_episode_overrides,
     resolve_split_series_mapping,
-    split_series_season_sources,
     validate_provider_mapping_config,
 )
 
@@ -123,10 +122,9 @@ def test_provider_mapping_normalization_rejects_ambiguous_and_malformed_values()
     resolved = resolve_split_series_mapping(config, tvdb_id="one")
     assert resolved["show_policy"] == "preserve"
     assert resolved["seasons"] == {2: {"tmdb_id": "10", "season_number": 1}}
-    sources = split_series_season_sources(config, tvdb_id="one")
-    sources[2]["tmdb_id"] = "changed"
-    assert split_series_season_sources(config, tvdb_id="one")[2]["tmdb_id"] == "10"
-    assert split_series_season_sources(config, tvdb_id="missing") == {}
+    resolved["seasons"][2]["tmdb_id"] = "changed"
+    assert resolve_split_series_mapping(config, tvdb_id="one")["seasons"][2]["tmdb_id"] == "10"
+    assert resolve_split_series_mapping(config, tvdb_id="missing") is None
 
 
 def test_episode_override_and_validation_shape_matrix():

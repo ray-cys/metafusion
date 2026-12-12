@@ -471,3 +471,40 @@ def test_module_entrypoint_executes_main(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["metafusion.py", "--version"])
     with pytest.raises(SystemExit, match="0"):
         runpy.run_path(metafusion.__file__, run_name="__main__")
+
+
+def test_metafusion_reserves_verified_gaps_for_the_discovered_library(monkeypatch, tmp_path):
+    from helper.performance import PerformanceTracker
+    from helper.provider_retry import ProviderRetryState
+
+    section = _Section("Shows", "show", [_item("20", "show")])
+    _patch_runtime(
+        monkeypatch, [section], ["Shows"], [{"title": "Shows", "type": "show"}],
+        inventory={"Shows": [_record("20", "tv")]},
+    )
+    _orchestration_defaults(monkeypatch)
+    monkeypatch.setattr(metafusion, "library_full_scan_decisions", lambda *_a, **_kw: {("server", "uuid-Shows"): False})
+    previous = ProviderRetryState({}, now=500)
+    gap = previous.episodes.observe(
+        ("server", "uuid-Shows", "20"), (1, 1), "verified", ("overview",),
+        source=("100", "501", "401"),
+    )
+    previous.episodes.finish(gap, recovered=False, confirmed=True)
+    retry = ProviderRetryState({"episodes": previous.episodes.snapshot()}, now=1000)
+    tracker = PerformanceTracker()
+    monkeypatch.setattr(metafusion, "tracker_for", lambda _config: tracker)
+    monkeypatch.setattr(metafusion, "prepare_tmdb_change_plan", lambda *_a, **_kw: {
+        "status": "disabled", "episode_gap_changes": {("100", "501", "401"): 900},
+    })
+    config = _config(tmp_path)
+    config["_provider_retry_state"] = retry
+    seen = []
+
+    async def process(**kwargs):
+        seen.append(kwargs["config"]["_episode_gap_due"])
+        assert kwargs["config"]["_provider_retry_scope"] == ("server", "uuid-Shows")
+
+    monkeypatch.setattr(metafusion, "process_library", process)
+    asyncio.run(metafusion.metafusion_main(config, logging.getLogger("provider-retry")))
+    assert seen == [{"20"}]
+    assert tracker.snapshot()["counters"]["episode_gaps_woken"] == 1

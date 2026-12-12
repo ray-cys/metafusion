@@ -296,3 +296,35 @@ def test_database_write_error_falls_back_to_job_memory(tmp_path):
     assert cache["available"] == {"id": 1}
     assert cache._connection is None
     assert cache.flush() is False
+
+
+def test_tmdb_touch_budget_responds_to_both_limits_without_renewing_expiry(monkeypatch, tmp_path):
+    clock = [100.]
+    monkeypatch.setattr(cache_module.time, "time", lambda: clock[0])
+    cache = PersistentTTLCache(adaptive_touches=True)
+    cache.configure(tmp_path / "tmdb", ttl_hours=48, max_entries=5)
+    cache["one"] = {"value": 1}
+    cache.flush()
+    def timestamp():
+        return cache._connection.execute("SELECT touched_at, expires_at FROM tmdb_cache WHERE cache_key='one'").fetchone()
+    initial = timestamp()
+    clock[0] += 4 * 3600
+    assert cache["one"] == {"value": 1}
+    assert not cache.flush() and timestamp() == initial
+    clock[0] += 8 * 3600
+    assert cache["one"] == {"value": 1} and cache.flush()
+    assert tuple(timestamp()) == (clock[0], initial[1])
+    for name in ["two", "three", "four"]:
+        cache[name] = name
+    cache.flush()
+    clock[0] += 3600
+    assert cache["one"] == {"value": 1} and cache.flush()
+    assert tuple(timestamp()) == (clock[0], initial[1])
+    cache.max_entries = 100
+    cache.max_bytes = cache.stats()["stored_bytes"]
+    clock[0] += 3600
+    assert cache["one"] == {"value": 1} and cache.flush()
+    assert tuple(timestamp()) == (clock[0], initial[1])
+    assert cache.stats()["touch_rows_written"] == 3
+    clock[0] = initial[1]
+    assert "one" not in cache

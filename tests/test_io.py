@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import yaml
 
@@ -83,28 +85,14 @@ def test_atomic_bytes_write_preserves_existing_asset_identity_and_mode(tmp_path)
     assert after.st_mode & 0o777 == 0o660
 
 
-def test_json_read_recovers_from_backup_and_returns_default(tmp_path):
-    target = tmp_path / "state.json"
-    backup = io_module.backup_path_for(target)
-    target.write_text("broken", encoding="utf-8")
-    backup.write_text('{"recovered": true}', encoding="utf-8")
-
-    assert io_module.read_json_with_backup(target) == {"recovered": True}
-    target.unlink()
-    backup.unlink()
-    assert io_module.read_json_with_backup(target, default={"empty": True}) == {
-        "empty": True
-    }
-
-
 def test_atomic_json_write_keeps_last_valid_backup(tmp_path):
     target = tmp_path / "state.json"
     target.write_text('{"version": 1}\n', encoding="utf-8")
 
     io_module.atomic_write_json(target, {"version": 2}, backup=True)
 
-    assert io_module.read_json_with_backup(target) == {"version": 2}
-    assert io_module.read_json_with_backup(io_module.backup_path_for(target)) == {
+    assert json.loads(target.read_text()) == {"version": 2}
+    assert json.loads(io_module.backup_path_for(target).read_text()) == {
         "version": 1
     }
     assert list(tmp_path.glob("*.tmp")) == []
@@ -116,7 +104,7 @@ def test_atomic_json_does_not_backup_invalid_previous_document(tmp_path):
 
     io_module.atomic_write_json(target, {"valid": True}, backup=True)
 
-    assert io_module.read_json_with_backup(target) == {"valid": True}
+    assert json.loads(target.read_text()) == {"valid": True}
     assert not io_module.backup_path_for(target).exists()
 
 

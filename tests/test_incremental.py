@@ -6,7 +6,6 @@ from helper.incremental import (
     artwork_schedule_summary,
     child_inventory_fingerprint,
     config_fingerprint,
-    image_upgrade_due,
     image_upgrade_reasons,
     item_updated_at,
     library_full_scan_decisions,
@@ -16,9 +15,12 @@ from helper.incremental import (
     plan_items,
     same_source_verification_days,
     same_source_verification_due,
-    select_items,
     should_run_full_scan,
 )
+
+
+def _selected_items(*args, **kwargs):
+    return [planned.item for planned in plan_items(*args, **kwargs)]
 
 
 def incremental_config():
@@ -61,11 +63,11 @@ def test_incremental_selection_skips_only_matching_successful_fingerprints():
         },
     }
 
-    selected = select_items(items, cache, fingerprint)
+    selected = _selected_items(items, cache, fingerprint)
 
     assert [item.ratingKey for item in selected] == ["2", "3"]
-    assert select_items(items, cache, fingerprint, rating_keys=["1"])[0].ratingKey == "1"
-    assert len(select_items(items, cache, fingerprint, full_scan=True)) == 3
+    assert _selected_items(items, cache, fingerprint, rating_keys=["1"])[0].ratingKey == "1"
+    assert len(_selected_items(items, cache, fingerprint, full_scan=True)) == 3
 
 
 def test_tv_child_inventory_change_selects_show_without_updated_at_change():
@@ -92,9 +94,9 @@ def test_tv_child_inventory_change_selects_show_without_updated_at_change():
         **{**vars(original), "childCount": 3, "seasonCount": 3}
     )
 
-    assert select_items([original], cached, fingerprint) == []
-    assert select_items([new_episode], cached, fingerprint) == [new_episode]
-    assert select_items([new_season], cached, fingerprint) == [new_season]
+    assert _selected_items([original], cached, fingerprint) == []
+    assert _selected_items([new_episode], cached, fingerprint) == [new_episode]
+    assert _selected_items([new_season], cached, fingerprint) == [new_season]
 
     planned = plan_items([new_episode], cached, fingerprint)
     assert planned[0].selection_causes == frozenset(
@@ -125,7 +127,7 @@ def test_tv_child_inventory_fingerprint_is_lightweight_and_backward_safe():
 
     assert child_inventory_fingerprint(show) == child_inventory_fingerprint(watched)
     assert child_inventory_fingerprint(SimpleNamespace(type="movie", leafCount=20)) is None
-    assert select_items([show], legacy_cache, fingerprint) == [show]
+    assert _selected_items([show], legacy_cache, fingerprint) == [show]
     assert plan_items([show], legacy_cache, fingerprint)[0].selection_causes == (
         frozenset({"tv_child_inventory_baseline"})
     )
@@ -133,7 +135,7 @@ def test_tv_child_inventory_fingerprint_is_lightweight_and_backward_safe():
     unavailable = SimpleNamespace(
         ratingKey="show", updatedAt=updated, type="show"
     )
-    assert select_items([unavailable], legacy_cache, fingerprint) == []
+    assert _selected_items([unavailable], legacy_cache, fingerprint) == []
 
 
 def test_selection_causes_distinguish_triggers_from_selected_work():
@@ -450,7 +452,7 @@ def test_per_type_artwork_intervals_select_only_due_unchanged_items():
         },
     }
 
-    selected = select_items(
+    selected = _selected_items(
         items,
         cache,
         fingerprint,
@@ -470,14 +472,14 @@ def test_artwork_schedule_respects_disabled_features_and_zero_intervals():
     )
     missing_timestamps = {"media_type": "tv"}
 
-    assert image_upgrade_due(
+    assert not image_upgrade_reasons(
         missing_timestamps,
         "show",
         config,
         feature_flags={"poster": True, "background": True, "season": True},
         now=now,
-    ) is False
-    assert image_upgrade_due(
+    )
+    assert not image_upgrade_reasons(
         missing_timestamps,
         "show",
         incremental_config(),
@@ -488,7 +490,7 @@ def test_artwork_schedule_respects_disabled_features_and_zero_intervals():
             "season": False,
         },
         now=now,
-    ) is False
+    )
 
 
 def test_pending_episode_metadata_uses_short_recheck_queue():
@@ -537,21 +539,21 @@ def test_artwork_schedule_uses_legacy_upgrade_timestamp_during_migration():
         "poster_last_upgraded": (now - timedelta(days=29)).isoformat(),
     }
 
-    assert image_upgrade_due(
+    assert not image_upgrade_reasons(
         cached,
         "movie",
         config,
         feature_flags={"poster": True, "background": False, "season": False},
         now=now,
-    ) is False
+    )
     cached["poster_last_upgraded"] = (now - timedelta(days=31)).isoformat()
-    assert image_upgrade_due(
+    assert image_upgrade_reasons(
         cached,
         "movie",
         config,
         feature_flags={"poster": True, "background": False, "season": False},
         now=now,
-    ) is True
+    )
 
 
 def test_planner_preserves_independent_artwork_reasons():
@@ -678,6 +680,7 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
     )
 
     assert schedule["poster"] == {
+        "planned": 2, "planned_unverified": 0,
         "destinations": 4,
         "due": 1,
         "required": 1,
@@ -685,6 +688,7 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
         "not_due": 2,
     }
     assert schedule["background"] == {
+        "planned": 0, "planned_unverified": 0,
         "destinations": 0,
         "due": 0,
         "required": 0,
@@ -692,6 +696,7 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
         "not_due": 0,
     }
     assert schedule["season_poster"] == {
+        "planned": 0, "planned_unverified": 0,
         "destinations": 3,
         "due": 0,
         "required": 1,
@@ -718,6 +723,7 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
         now=now,
     )
     assert forced_schedule["poster"] == {
+        "planned": 4, "planned_unverified": 0,
         "destinations": 4,
         "due": 1,
         "required": 1,
@@ -725,12 +731,13 @@ def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():
         "not_due": 0,
     }
     assert forced_schedule["season_poster"] == {
+        "planned": 3, "planned_unverified": 3,
         "destinations": 3,
         "due": 0,
         "required": 1,
         "forced": 2,
         "not_due": 0,
-        "inventory_unknown": 0,
+        "inventory_unknown": 1,
     }
 
 
@@ -773,6 +780,7 @@ def test_artwork_schedule_summary_handles_legacy_seasons_and_plural_movies():
     assert schedule["poster"]["destinations"] == 2
     assert schedule["poster"]["not_due"] == 2
     assert schedule["season_poster"] == {
+        "planned": 0, "planned_unverified": 0,
         "destinations": 2,
         "due": 0,
         "required": 0,
@@ -794,6 +802,7 @@ def test_artwork_schedule_summary_reports_unavailable_season_inventory():
     )
 
     assert schedule["season_poster"] == {
+        "planned": 0, "planned_unverified": 0,
         "destinations": 0,
         "due": 0,
         "required": 0,
@@ -917,3 +926,28 @@ def test_metadata_schedule_summary_reconciles_all_selection_states():
         "forced": 0,
         "not_due": 0,
     }
+
+
+def test_selective_metadata_verification_and_pending_backoff():
+    from helper.incremental import due_selection_causes
+
+    now = datetime(2026, 12, 3, tzinfo=timezone.utc)
+    config = {"_tmdb_selective_planning": True, "incremental": {"metadata_pending_recheck_hours": 24}}
+    flags = {"metadata_basic": True}
+    cached = {
+        "metadata_provider_checked_at": (now - timedelta(days=30)).isoformat(),
+        "metadata_pending_at": (now - timedelta(hours=25)).isoformat(),
+        "metadata_pending_count": 1, "metadata_pending_backoff": 2,
+    }
+
+    def causes():
+        return due_selection_causes(cached, "tv", config, flags, now)
+
+    assert causes() == {"tmdb_periodic_verification"}
+    cached["metadata_provider_checked_at"] = now.isoformat()
+    assert not causes()
+    cached["metadata_pending_backoff"] = "legacy"
+    assert causes() == {"metadata_pending_recheck"}
+    cached["metadata_pending_backoff"] = 8
+    cached["metadata_pending_at"] = (now - timedelta(days=7)).isoformat()
+    assert causes() == {"metadata_pending_recheck"}

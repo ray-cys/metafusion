@@ -261,7 +261,7 @@ def test_tmdb_change_selection_rechecks_unchanged_item():
 
 
 def test_tmdb_changed_detail_requests_refresh_instead_of_reading_stale_cache():
-    config = {"_tmdb_refresh_ids": {"movie": [100], "tv": [200]}}
+    config = {"_tmdb_refresh_ids": {"movie": frozenset({"100"}), "tv": frozenset({"200"})}}
     assert _change_refresh_requested(config, "movie/100")
     assert _change_refresh_requested(config, "tv/200/season/1")
     assert not _change_refresh_requested(config, "movie/101")
@@ -503,6 +503,12 @@ def test_kometa_comparison_checks_generated_subset_and_reloads_each_child_once()
     assert item.reload_count == episode.reload_count == 1
     assert season.reload_count == 0
 
+    del item.titleSort
+    assert kometa_application_verification.compare_kometa_entry(entry, item, "show")["status"] == "applied"
+    custom_entry = {**entry, "sort_title": "Example, The"}
+    result = kometa_application_verification.compare_kometa_entry(custom_entry, item, "show")
+    assert [mismatch["field"] for mismatch in result["mismatches"]] == ["sort_title"]
+
     episode.title = "Different"
     result = kometa_application_verification.compare_kometa_entry(entry, item, "show")
     assert result["status"] == "partial"
@@ -626,6 +632,9 @@ def test_kometa_application_runner_matches_yaml_and_reports_missing_key(monkeypa
         yaml.safe_dump({"metadata": {"Example (2020)": {"title": "Example"}}}),
         encoding="utf-8",
     )
+    log = metadata_dir.parent / "logs" / "meta.log"
+    log.parent.mkdir()
+    log.write_text("audio_language zh Not Found for rating key: 1")
     section = SimpleNamespace(title="Movies")
     item = Reloadable(ratingKey="1", title="Example", reload_count=0)
 
@@ -663,6 +672,8 @@ def test_kometa_application_runner_matches_yaml_and_reports_missing_key(monkeypa
             [section], config, ["1", "999"], object(), base_dir=tmp_path
         )
     )
+    assert metadata_records[0]["kometa_audio_language_warning"] == "zh"
+    assert "Plex item exists" in report.read_text()
     assert metadata_records[0]["status"] == "applied"
     assert metadata_records[1]["status"] == "not_found"
     assert artwork_records[0]["status"] == "selected"
@@ -876,7 +887,7 @@ def test_successful_job_commits_canary_and_change_checkpoint_last(monkeypatch, t
     monkeypatch.setattr(
         metafusion, "finish_run_file_logging", lambda *_args, **_kwargs: None
     )
-    monkeypatch.setattr(metafusion, "finish_plex_metadata_run", lambda _config: None)
+    monkeypatch.setattr(metafusion, "finish_plex_metadata_run", lambda _config, **kwargs: None)
     monkeypatch.setattr(metafusion, "write_artwork_gap_report", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         metafusion, "write_destination_history_report", lambda *_args, **_kwargs: None
@@ -906,3 +917,143 @@ def test_successful_job_commits_canary_and_change_checkpoint_last(monkeypatch, t
     config["settings"]["dry_run"] = False
     assert metafusion.run_metafusion_job(config, metafusion.logging.getLogger("phase25"))
     assert [record[0] for record in committed] == ["canary", "tmdb"]
+
+
+def test_change_checkpoint_only_carries_recent_refresh_evidence(tmp_path, monkeypatch):
+    clock = datetime(2026, 12, 2, 2, tzinfo=UTC)
+    now = clock.timestamp()
+    monkeypatch.setattr(tmdb_changes.time, "time", lambda: now)
+    db = tmp_path / "state"
+    initial = {"status": "baseline_full_scan", "checkpoint_candidate": clock.isoformat()}
+    assert tmdb_changes.commit_tmdb_change_checkpoint(initial, {}, path=db)
+
+    def plan(date):
+        return tmdb_changes.prepare_tmdb_change_plan({}, {"Movies": False}, now=date, path=db)
+
+    window = plan(clock)
+    window["refresh_window"]["refreshed"].update(
+        current=now, expired=now - tmdb_changes.CHANGE_REFRESH_REUSE_SECONDS - 1, malformed="invalid"
+    )
+    assert tmdb_changes.commit_tmdb_change_checkpoint(window, {}, path=db)
+    assert plan(clock)["refresh_window"]["previous"] == {"current": now}
+    assert plan(clock + timedelta(days=1))["refresh_window"]["previous"] == {}
+    from helper.state_db import save_application_record
+    save_application_record(tmdb_changes.CHANGE_STATE_KEY, {
+        "completed_at": clock.isoformat(), "refresh_end_date": clock.date().isoformat(),
+        "refresh_queries": [],
+    }, path=db)
+    assert plan(clock)["refresh_window"]["previous"] == {}
+
+
+def test_requested_full_run_takes_precedence_over_an_available_feed(tmp_path):
+    now = datetime(2026, 12, 3, 2, tzinfo=UTC)
+    db = tmp_path / "db"
+    assert tmdb_changes.commit_tmdb_change_checkpoint(
+        {"status": "baseline_full_scan", "checkpoint_candidate": now.isoformat()}, {}, path=db,
+    )
+    selective = tmdb_changes.prepare_tmdb_change_plan({}, {"Movies": True}, now=now, path=db)
+    assert selective["status"] == "ready"
+    requested = tmdb_changes.prepare_tmdb_change_plan(
+        {}, {"Movies": True}, now=now, path=db, force_provider_baseline=True,
+    )
+    assert requested["status"] == "baseline_full_scan"
+
+
+def test_closed_change_day_reuse_retains_live_day_and_retry_safety(monkeypatch, tmp_path):
+    db = tmp_path / "state.sqlite3"
+    config = complete_config(tmp_path)
+    yesterday = datetime(2026, 12, 3, 23, tzinfo=UTC)
+    inventory = {"Movies": [
+        {"media_type": "movie", "tmdb_id": "100", "rating_key": "1"},
+        {"media_type": "movie", "tmdb_id": "200", "rating_key": "2"},
+    ]}
+    assert tmdb_changes.commit_tmdb_change_checkpoint(
+        {"status": "baseline_full_scan", "checkpoint_candidate": yesterday.isoformat()}, {}, path=db
+    )
+    calls = []
+
+    async def request(_config, endpoint, params, **_kwargs):
+        assert endpoint == "movie/changes"
+        day = params["start_date"]
+        assert day == params["end_date"]
+        calls.append(day)
+        return {"results": [{"id": "100" if day.endswith("03") else "200"}], "total_pages": 1}
+
+    monkeypatch.setattr(tmdb_changes, "tmdb_api_request", request)
+    async def no_detail(*_args):
+        return {}, 0
+    monkeypatch.setattr(tmdb_changes, "classify_change_work", no_detail)
+
+    def scan(hours):
+        plan = tmdb_changes.prepare_tmdb_change_plan(
+            config, {}, now=yesterday + timedelta(hours=hours), path=db
+        )
+        return asyncio.run(tmdb_changes.collect_tmdb_change_rechecks(config, plan, inventory, None))
+
+    assert scan(2)["closed_pages_reused"] == 0  # Still inside late-arrival overlap.
+    assert scan(4)["closed_pages_reused"] == 0
+    assert scan(5)["closed_pages_reused"] == 1  # Failed job retry did not advance the checkpoint.
+    expired = scan(12)
+    assert expired["closed_pages_reused"] == 0
+    assert expired["rating_keys"] == {"Movies": {"1", "2"}}
+    assert calls.count("2026-12-04") == 4
+    assert calls.count("2026-12-03") == 3
+
+    load = tmdb_changes.load_application_record
+    save = tmdb_changes.save_application_record
+
+    def load_broken(key, **kwargs):
+        if key == tmdb_changes.CLOSED_FEED_KEY:
+            raise tmdb_changes.StateDatabaseError("invalid snapshot")
+        return load(key, **kwargs)
+
+    def save_broken(key, *args, **kwargs):
+        if key == tmdb_changes.CLOSED_FEED_KEY:
+            raise tmdb_changes.StateDatabaseError("unwritable snapshot")
+        return save(key, *args, **kwargs)
+
+    monkeypatch.setattr(tmdb_changes, "load_application_record", load_broken)
+    monkeypatch.setattr(tmdb_changes, "save_application_record", save_broken)
+    assert scan(13)["rating_keys"] == {"Movies": {"1", "2"}}
+
+
+def test_previous_day_finalizes_after_grace_even_after_successful_early_run(tmp_path, monkeypatch):
+    db = tmp_path / "db"
+    before = datetime(2026, 12, 3, 23, tzinfo=UTC)
+    assert tmdb_changes.commit_tmdb_change_checkpoint(
+        {"status": "baseline_full_scan", "checkpoint_candidate": before.isoformat()}, {}, path=db,
+    )
+    inventory = {"Movies": [
+        {"media_type": "movie", "tmdb_id": "100", "rating_key": "1"},
+        {"media_type": "movie", "tmdb_id": "200", "rating_key": "2"},
+    ]}
+    calls = []
+    visible = [{"id": 100}]
+
+    async def fetch(_config, endpoint, params, **kwargs):
+        day = params["start_date"]
+        calls.append(day)
+        return {"results": list(visible) if day.endswith("03") else [], "total_pages": 1}
+
+    async def no_details(*args):
+        return {}, 0
+
+    monkeypatch.setattr(tmdb_changes, "tmdb_api_request", fetch)
+    monkeypatch.setattr(tmdb_changes, "classify_change_work", no_details)
+
+    def run(hours, commit):
+        plan = tmdb_changes.prepare_tmdb_change_plan({}, {}, now=before + timedelta(hours=hours), path=db)
+        result = asyncio.run(tmdb_changes.collect_tmdb_change_rechecks({}, plan, inventory, None))
+        if commit:
+            assert tmdb_changes.commit_tmdb_change_checkpoint(plan, result, path=db)
+        return result
+
+    assert run(2, True)["finalized_closed_day"] is None
+    visible.append({"id": 200})
+    final = run(4, False)
+    assert final["finalized_closed_day"] == "2026-12-03"
+    assert final["rating_keys"] == {"Movies": {"1", "2"}}
+    assert run(5, True)["closed_pages_reused"] == 1
+    calls.clear()
+    assert not run(6, True)["rating_keys"]
+    assert calls == ["2026-12-04"]

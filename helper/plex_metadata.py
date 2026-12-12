@@ -5,11 +5,14 @@ from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from plexapi.exceptions import NotFound
+
 from helper.concurrency import runtime_slot
 from helper.config import BASE_CONFIG_DIR, mode_check, report_retention
 from helper.identity import cache_key_for_meta
-from helper.logging import format_fields
+from helper.logging import add_item_notice, format_fields
 from helper.metadata_provenance import provenance_record
+from helper.report_archive import record_report
 from helper.report_identity import item_report_record
 from helper.reporting import retain_diagnostic_reports, write_diagnostic_report
 from helper.state_db import (
@@ -27,10 +30,10 @@ TAG_ATTRIBUTES = {
 }
 
 
-def _clean_scalar(value):
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    return str(value or "").strip()
+def _clean_scalar(value, field=None):
+    text = value.isoformat() if isinstance(value, (datetime, date)) else str(value or "").strip()
+    # PlexAPI returns a datetime for the date-only originallyAvailableAt field.
+    return text.partition("T")[0] if field == "originallyAvailableAt" else text
 
 
 def _clean_tags(values):
@@ -219,7 +222,7 @@ class PlexMetadataReporter:
     def writes(self):
         return self._writes
 
-    def write(self, base_dir=None):
+    def write(self, base_dir=None, *, record_only=False):
         if not self.enabled:
             return None
         if self.audit_mode:
@@ -251,22 +254,21 @@ class PlexMetadataReporter:
                 lines.append(
                     f"- [{library}] {title} | {child} | {field}: {action}{suffix}"
                 )
-        written_path = write_diagnostic_report(
-            path,
-            "\n".join(lines),
-            report_type="plex_metadata",
-            data={
-                "policy": self.policy,
-                "dry_run": self.dry_run,
-                "writes": self.writes,
-                "write_limit": self.max_writes,
-                "summary": dict(self.counts),
-                "items": self.item_entries,
-            },
-        )
-        if written_path.suffix == ".json":
-            path = written_path
-        retain_diagnostic_reports(report_dir, "plex-metadata", self.retention)
+        data = {
+            "policy": self.policy,
+            "dry_run": self.dry_run,
+            "writes": self.writes,
+            "write_limit": self.max_writes,
+            "summary": dict(self.counts),
+            "items": self.item_entries,
+        }
+        if record_only:
+            if not self.dry_run:
+                record_report("plex-metadata", "\n".join(lines), data)
+            path = None
+        else:
+            path = write_diagnostic_report(path, "\n".join(lines), report_type="plex_metadata", data=data)
+            retain_diagnostic_reports(report_dir, "plex-metadata", self.retention)
         logger = logging.getLogger(__name__)
         logger.debug(
             "[Metadata] Plex report | %s",
@@ -282,7 +284,7 @@ class PlexMetadataReporter:
                 ),
                 ("Source missing", self.counts.get("source_missing", 0)),
                 ("Failed", self.counts.get("failed", 0)),
-                ("Report", path),
+                ("Report", path or "--export-report plex-metadata"),
             ),
         )
         safety_counts = {
@@ -300,7 +302,7 @@ class PlexMetadataReporter:
                         safety_counts["conflicts preserved"],
                     ),
                     ("Write-limit skips", safety_counts["write-limit skips"]),
-                    ("Report", path),
+                    ("Report", path or "--export-report plex-metadata"),
                 ),
             )
         if self.dry_run:
@@ -323,14 +325,14 @@ def begin_plex_metadata_run(config):
     return _reporter
 
 
-def finish_plex_metadata_run(config):
+def finish_plex_metadata_run(config, *, record_only=False):
     global _reporter
     reporter = _reporter
     _reporter = None
     if reporter is None:
         reporter = PlexMetadataReporter(config)
     reporter.queue_provenance(config)
-    return reporter.write()
+    return reporter.write(record_only=record_only)
 
 
 def get_plex_metadata_reporter(config):
@@ -424,6 +426,7 @@ def _apply_object(
     reporter,
     title,
     dry_run,
+    policy_holds=None,
 ):
     if hasattr(obj, "reload"):
         obj.reload()
@@ -435,6 +438,8 @@ def _apply_object(
     library = identity.get("library_name")
 
     def report(field, action, detail="", *, value=None, source_provider=None):
+        if policy_holds is not None and action in {"locked_skipped", "existing_skipped", "policy_excluded", "conflict"}:
+            policy_holds[field] = action
         reporter.record(
             library,
             title,
@@ -452,8 +457,8 @@ def _apply_object(
         if not _field_enabled(field, settings):
             report(field, "policy_excluded")
             continue
-        desired = _clean_scalar(desired_raw)
-        current = _clean_scalar(getattr(obj, field, ""))
+        desired = _clean_scalar(desired_raw, field)
+        current = _clean_scalar(getattr(obj, field, ""), field)
         owner = ownership.get((child_key, field))
         locked = bool(obj.isLocked(field)) if hasattr(obj, "isLocked") else False
         if current == desired:
@@ -471,11 +476,11 @@ def _apply_object(
         if policy == "overwrite":
             allowed = True
         elif owner:
-            previous = _clean_scalar(owner["applied_value"].get("value"))
+            previous = _clean_scalar(owner["applied_value"].get("value"), field)
             if current == previous:
                 allowed = policy == "managed"
                 if allowed and not desired:
-                    target_value = _clean_scalar(owner["original_value"].get("value"))
+                    target_value = _clean_scalar(owner["original_value"].get("value"), field)
             else:
                 report(field, "conflict")
                 records.append(
@@ -648,7 +653,7 @@ def _apply_object(
         obj.reload()
     for kind, field, _value, _locked, remove in changes:
         if kind == "field":
-            if _clean_scalar(getattr(obj, field, "")) != _clean_scalar(_value):
+            if _clean_scalar(getattr(obj, field, ""), field) != _clean_scalar(_value, field):
                 raise RuntimeError(f"Plex did not retain the {field} field update")
             continue
         attribute = TAG_ATTRIBUTES.get(field, f"{field}s")
@@ -659,7 +664,7 @@ def _apply_object(
     for kind, field, _value, _locked, remove in changes:
         action = "removed" if remove else ("tags_added" if kind == "tag" else "filled")
         retained = (
-            _clean_scalar(getattr(obj, field, ""))
+            _clean_scalar(getattr(obj, field, ""), field)
             if kind == "field"
             else _clean_tags(getattr(obj, TAG_ATTRIBUTES.get(field, f"{field}s"), []))
         )
@@ -675,7 +680,7 @@ def _rollback_untracked_write(obj, records):
         locked = bool(record.get("original_locked"))
         original = record["original_value"].get("value")
         if record["field_kind"] == "scalar":
-            obj.editField(field, _clean_scalar(original), locked=locked)
+            obj.editField(field, _clean_scalar(original, field), locked=locked)
             continue
         attribute = TAG_ATTRIBUTES.get(field, f"{field}s")
         current = _clean_tags(getattr(obj, attribute, []))
@@ -689,6 +694,48 @@ def _rollback_untracked_write(obj, records):
     obj.saveEdits()
     if hasattr(obj, "reload"):
         obj.reload()
+
+
+def _scoped_episode_children(item, candidate, meta):
+    """Fetch a verified Plex child by rating key, with one fallback query per season."""
+    evidence = meta.get("episode_evidence") or {}
+    fetch_item = getattr(getattr(item, "_server", None), "fetchItem", None)
+    fetch_season = getattr(item, "season", None)
+    for season_number, season in candidate.get("seasons", {}).items():
+        season_number = int(season_number)
+        season_children = None
+        for number, payload in season.get("episodes", {}).items():
+            number = int(number)
+            rating_key = str(evidence.get((season_number, number), {}).get("rating_key") or "")
+            try:
+                if callable(fetch_item) and rating_key.isascii() and rating_key.isdecimal():
+                    child = fetch_item(f"/library/metadata/{rating_key}")
+                    if (
+                        str(getattr(child, "ratingKey", "")) != rating_key
+                        or _media_index(child, "seasonNumber", "parentIndex") != season_number
+                        or _media_index(child, "index", "episodeNumber") != number
+                        or str(getattr(child, "grandparentRatingKey", "")) != str(meta.get("ratingKey"))
+                    ):
+                        continue
+                else:
+                    if season_children is None:
+                        seasons = [fetch_season(season=season_number)] if callable(fetch_season) else item.seasons()
+                        season_children = [
+                            episode for source in seasons
+                            if _media_index(source, "index", "seasonNumber") == season_number
+                            for episode in source.episodes()
+                        ]
+                    matching = [
+                        episode for episode in season_children
+                        if _media_index(episode, "index", "episodeNumber") == number
+                        and (not rating_key or str(getattr(episode, "ratingKey", "")) == rating_key)
+                    ]
+                    if len(matching) != 1:
+                        continue
+                    child = matching[0]
+            except NotFound:
+                continue
+            yield f"episode:{season_number}:{number}", child, payload
 
 
 def _apply_candidate(item, candidate, config, meta, reporter):
@@ -714,11 +761,17 @@ def _apply_candidate(item, candidate, config, meta, reporter):
         identity["server_id"], identity["library_uuid"], identity["rating_key"]
     )
     writes = 0
+    episode_writes = 0
     failures = 0
+    scoped = candidate.get("_episode_scope_only")
+    expected_recoveries = candidate.get("_episode_recovery_slots", {})
+    confirmed_recoveries = set()
+    held_recoveries = {}
     try:
-        existing_children = _existing_children(item)
+        existing_children = {} if scoped else _existing_children(item)
         children = list(
-            _children_for_candidate(item, candidate, existing=existing_children)
+            _scoped_episode_children(item, candidate, meta) if scoped
+            else _children_for_candidate(item, candidate, existing=existing_children)
         )
     except Exception as error:
         reporter.record(
@@ -736,6 +789,7 @@ def _apply_candidate(item, candidate, config, meta, reporter):
     rollback_batches = []
     for child_key, child, child_candidate in children:
         try:
+            blocked_fields = {} if child_key in expected_recoveries else None
             child_writes, child_records = _apply_object(
                 child,
                 child_candidate,
@@ -746,8 +800,20 @@ def _apply_candidate(item, candidate, config, meta, reporter):
                 reporter,
                 meta.get("title") or getattr(item, "title", "Unknown"),
                 config.get("settings", {}).get("dry_run", False),
+                blocked_fields,
             )
             writes += child_writes
+            if blocked_fields is not None:
+                unmatched = {
+                    field for field, expected in expected_recoveries[child_key].items()
+                    if _clean_scalar(getattr(child, field, ""), field) != _clean_scalar(expected, field)
+                }
+                if not unmatched:
+                    confirmed_recoveries.add(child_key)
+                elif unmatched <= blocked_fields.keys():
+                    held_recoveries[child_key] = {field: blocked_fields[field] for field in sorted(unmatched)}
+            if child_key.startswith("episode:") and child_writes:
+                episode_writes += 1
             if child_records and not config.get("settings", {}).get("dry_run", False):
                 pending_deleted.extend(
                     record["_delete_key"]
@@ -771,18 +837,23 @@ def _apply_candidate(item, candidate, config, meta, reporter):
                 type(error).__name__,
                 identity=identity,
             )
-            logging.getLogger(__name__).error(
-                "[Metadata] Plex | %s | Failed %s | Error type: %s",
-                meta.get("title") or getattr(item, "title", "Unknown"),
-                child_key or "item",
-                type(error).__name__,
-            )
+            if not add_item_notice(
+                "error", "Plex metadata API failures",
+                f"Plex metadata write failed for {child_key or 'item'}",
+                f"Error type: {type(error).__name__}",
+            ):
+                logging.getLogger(__name__).error(
+                    "[Metadata] Plex | %s | Failed %s | Error type: %s",
+                    meta.get("title") or getattr(item, "title", "Unknown"),
+                    child_key or "item",
+                    type(error).__name__,
+                )
     if not config.get("settings", {}).get("dry_run", False):
         try:
             save_plex_metadata_ownership(
                 pending_records,
                 deleted=pending_deleted,
-                prune_scope=(
+                prune_scope=None if scoped else (
                     identity["server_id"],
                     identity["library_uuid"],
                     identity["rating_key"],
@@ -808,6 +879,12 @@ def _apply_candidate(item, candidate, config, meta, reporter):
                 identity=identity,
             )
     result = {"writes": writes, "failures": failures}
+    if candidate.get("_count_episode_writes"):
+        result["episode_writes"] = episode_writes
+    if expected_recoveries and not failures and not config.get("settings", {}).get("dry_run", False):
+        result["confirmed_episode_recoveries"] = confirmed_recoveries
+        if held_recoveries:
+            result["held_episode_recoveries"] = held_recoveries
     deferred = max(
         0, reporter.counts.get("write_limit", 0) - write_limit_before
     )
@@ -827,6 +904,7 @@ async def apply_plex_metadata(item, candidate, config, meta):
     retries = max(1, int(runtime.get("plex_retries", 3)))
     delay = max(0.0, float(runtime.get("plex_retry_delay", 1.0)))
     total_writes = 0
+    total_episode_writes = 0
     result = {"writes": 0, "failures": 0}
     title = meta.get("title") or getattr(item, "title", "Unknown")
     for attempt in range(1, retries + 1):
@@ -837,6 +915,7 @@ async def apply_plex_metadata(item, candidate, config, meta):
             if result.get("failures"):
                 concurrency.failure("operation_failure")
         total_writes += result.get("writes", 0)
+        total_episode_writes += result.get("episode_writes", 0)
         if not result.get("failures"):
             if total_writes:
                 logging.getLogger(__name__).debug(
@@ -857,8 +936,13 @@ async def apply_plex_metadata(item, candidate, config, meta):
                     title,
                 )
             response = {"writes": total_writes, "failures": 0}
+            if candidate.get("_count_episode_writes"):
+                response["episode_writes"] = total_episode_writes
             if result.get("deferred", 0):
                 response["deferred"] = result["deferred"]
+            for key in ("confirmed_episode_recoveries", "held_episode_recoveries"):
+                if key in result:
+                    response[key] = result[key]
             return response
         if attempt < retries and delay:
             await asyncio.sleep(delay * attempt)
@@ -867,10 +951,9 @@ async def apply_plex_metadata(item, candidate, config, meta):
         title,
         retries,
     )
-    response = {
-        "writes": total_writes,
-        "failures": result.get("failures", 0),
-    }
+    response = {"writes": total_writes, "failures": result.get("failures", 0)}
+    if candidate.get("_count_episode_writes"):
+        response["episode_writes"] = total_episode_writes
     if result.get("deferred", 0):
         response["deferred"] = result["deferred"]
     return response
@@ -948,8 +1031,8 @@ def _restore_candidate(item, config, meta, reporter, unlock_only=False):
             field = record["field_name"]
             original_locked = bool(record.get("original_locked"))
             if record["field_kind"] == "scalar":
-                current = _clean_scalar(getattr(child, field, ""))
-                applied = _clean_scalar(record["applied_value"].get("value"))
+                current = _clean_scalar(getattr(child, field, ""), field)
+                applied = _clean_scalar(record["applied_value"].get("value"), field)
                 if current != applied:
                     report(
                         child_key,
@@ -962,7 +1045,7 @@ def _restore_candidate(item, config, meta, reporter, unlock_only=False):
                 value = (
                     current
                     if unlock_only
-                    else _clean_scalar(record["original_value"].get("value"))
+                    else _clean_scalar(record["original_value"].get("value"), field)
                 )
                 if unlock_only and not record.get("metafusion_locked"):
                     report(child_key, field, "unchanged", value=current)
@@ -1044,8 +1127,8 @@ def _restore_candidate(item, config, meta, reporter, unlock_only=False):
                     else record["original_value"].get("value")
                 )
                 if record["field_kind"] == "scalar":
-                    retained = _clean_scalar(getattr(child, field, ""))
-                    if retained != _clean_scalar(expected):
+                    retained = _clean_scalar(getattr(child, field, ""), field)
+                    if retained != _clean_scalar(expected, field):
                         raise RuntimeError(f"Plex did not retain the {field} restore")
                 else:
                     attribute = TAG_ATTRIBUTES.get(field, f"{field}s")
@@ -1062,7 +1145,7 @@ def _restore_candidate(item, config, meta, reporter, unlock_only=False):
             for record in successful_records:
                 field = record["field_name"]
                 if record["field_kind"] == "scalar":
-                    retained_value = _clean_scalar(getattr(child, field, ""))
+                    retained_value = _clean_scalar(getattr(child, field, ""), field)
                 else:
                     attribute = TAG_ATTRIBUTES.get(field, f"{field}s")
                     retained_value = _clean_tags(getattr(child, attribute, []))
@@ -1100,6 +1183,7 @@ async def restore_plex_metadata(item, config, meta, unlock_only=False):
     retries = max(1, int(runtime.get("plex_retries", 3)))
     delay = max(0.0, float(runtime.get("plex_retry_delay", 1.0)))
     total_writes = 0
+    total_episode_writes = 0
     result = {"writes": 0, "failures": 0}
     for attempt in range(1, retries + 1):
         async with runtime_slot(config, "plex") as concurrency:
@@ -1109,6 +1193,7 @@ async def restore_plex_metadata(item, config, meta, unlock_only=False):
             if result.get("failures"):
                 concurrency.failure("operation_failure")
         total_writes += result.get("writes", 0)
+        total_episode_writes += result.get("episode_writes", 0)
         if not result.get("failures"):
             return {"writes": total_writes, "failures": 0}
         if attempt < retries and delay:

@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -108,15 +109,18 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
             "tmdb_id": str(100 + int(item.ratingKey)),
             "show_path": item.title,
             "seasons_episodes": {1: [1]},
+            "plex_seasons": [1],
+            "child_inventory_complete": True,
         }
 
     async def process_item(plex_item, **_kwargs):
         index = int(plex_item.ratingKey)
         action = actions[index]
         stats = {
-            "metadata_action": ["downloaded", "upgraded", "skipped", "failed"][
-                index % 4
-            ],
+            "metadata_action": (
+                "deferred" if index == 9 else "not_due" if index == 10
+                else ["downloaded", "upgraded", "skipped", "failed"][index % 4]
+            ),
             "poster_action": action,
             "background_action": actions[-index - 1],
             "season_poster_actions": {index: action},
@@ -159,6 +163,13 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
             stats["season_poster"] = {"size": 30}
         return stats
 
+    build_plan = processing.plan_items
+
+    def plan(*args, **kwargs):
+        entries = build_plan(*args, **kwargs)
+        return [*entries[:-1], replace(entries[-1], reasons=entries[-1].reasons - {"metadata"})]
+
+    monkeypatch.setattr(processing, "plan_items", plan)
     monkeypatch.setattr(processing, "get_plex_metadata", metadata)
     monkeypatch.setattr(processing, "process_item", process_item)
     monkeypatch.setattr(processing, "load_item_exceptions", lambda *_args: [])
@@ -195,7 +206,7 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
     assert len(result) == len(actions)
     assert counts == {"TV Shows": len(actions)}
     summary = summaries["TV Shows"]
-    assert summary["complete"] == 6
+    assert summary["complete"] == 5
     assert summary["incomplete"] == 5
     assert summary["season_count"] == len(actions)
     assert summary["episode_count"] == len(actions)
@@ -213,6 +224,7 @@ def test_processing_summary_accounts_for_every_action(monkeypatch, tmp_path):
     assert library["metadata_schedule_destinations"] == len(actions)
     assert library["metadata_schedule_required"] == len(actions)
     assert library["metadata_schedule_not_due"] == 0
+    assert library["meta_deferred"] == library["meta_not_scheduled"] == 1
     assert library["season_poster_schedule_inventory_unknown"] == 0
     assert library["artwork_deferred"] == 3
     assert library["artwork_automatic_relaxed"] >= 1
@@ -461,8 +473,9 @@ def test_processing_uses_storage_inventory_and_clears_retries(monkeypatch, tmp_p
     assert summaries["Movies"]["library_summary"]["storage_scope"] == "full inventory"
 
 
+@pytest.mark.parametrize("poster_status", ["present", "permission_denied", "directory"])
 def test_item_artwork_reconciliation_is_independent_of_action_counters(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, poster_status
 ):
     item = SimpleNamespace(
         ratingKey="1",
@@ -497,8 +510,22 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
             "artwork_providers": {"poster": "fanart"},
         }
 
+    probes = []
+    class Destination:
+        def stat(self):
+            probes.append(poster_status)
+            if poster_status == "permission_denied":
+                raise PermissionError("denied")
+            return (tmp_path if poster_status == "directory" else poster).stat()
+
+        def resolve(self):
+            return poster
+
+        def __fspath__(self):
+            return str(poster)
+
     def asset_path(_config, _meta, *, asset_type, **_kwargs):
-        return poster if asset_type == "poster" else background
+        return Destination() if asset_type == "poster" else background
 
     events = []
     monkeypatch.setattr(processing, "get_plex_metadata", metadata)
@@ -515,7 +542,8 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
             }
         },
     )
-    monkeypatch.setattr(processing, "log_item_outcomes", lambda *_a, **_k: None)
+    outcomes = []
+    monkeypatch.setattr(processing, "log_item_outcomes", lambda _library, _title, stats, _flags, **fields: outcomes.append((stats, fields)))
     monkeypatch.setattr(
         processing,
         "log_processing_event",
@@ -539,23 +567,27 @@ def test_item_artwork_reconciliation_is_independent_of_action_counters(
         )
     )
 
+    assert probes == [poster_status]
+    assert outcomes == [(stats, {"rating_key": "1", "work": "Configured work", "notices": {}})]
+    if poster_status != "present":
+        assert stats["artwork_file_counts"] == {"expected": 2, "absent": 1, "unreadable": 1}
+        assert stats["file_counts_by_type"]["poster_unreadable"] == 1
+        return
     assert stats["artwork_file_counts"] == {
         "expected": 2,
         "present": 1,
         "absent": 1,
     }
     assert stats["artwork_current_providers"] == {"tmdb": 1}
-    assert events[-1][0] == "processing_artwork_reconciliation"
-    assert events[-1][1]["absent"] == 1
 
 
 def test_processing_identity_failure_and_inventory_helpers(monkeypatch, tmp_path):
     missing = tmp_path / "missing.yml"
-    assert processing._output_snapshot(missing) == (False, None)
+    assert processing._read_existing_metadata(missing, True) == ({}, (False, None))
     existing = tmp_path / "metadata.yml"
     existing.write_text("metadata: {}\n", encoding="utf-8")
-    assert processing._output_snapshot(existing)[0] is True
-    assert processing._read_existing_metadata(existing, True) == {"metadata": {}}
+    document, snapshot = processing._read_existing_metadata(existing, True)
+    assert snapshot[0] and document == {"metadata": {}}
 
     assert not processing.apply_cached_tmdb_recovery(None, {})
     meta = {"title": "Movie", "year": 2020, "library_type": "movie", "tmdb_id": "1"}
@@ -610,14 +642,6 @@ def test_processing_identity_failure_and_inventory_helpers(monkeypatch, tmp_path
     ]
     assert "... and 2 more" in processing.format_item_failures(failures)
 
-    ambiguous = processing.find_ambiguous_editions(
-        [
-            {"library_type": "movie", "title": "Movie", "year": 2020, "edition_title": None},
-            {"library_type": "movie", "title": "Movie", "year": 2020, "edition_title": None},
-            {"library_type": "tv", "title": "Show", "year": 2020},
-        ]
-    )
-    assert "duplicate editions blank" in ambiguous[0]
     errors = processing.cleanup_inventory_errors(
         [
             {"library_type": "movie", "title": "Movie"},
@@ -649,6 +673,7 @@ def test_process_item_applies_exceptions_retry_class_and_storage(monkeypatch, tm
 
     async def build(_config, _consolidated, **kwargs):
         received.update(kwargs["feature_flags"])
+        assert _config["_episode_gap_only"]
         config["_artwork_gaps"].append(
             {"category": "path_invalid", "detail": "mapping required"}
         )
@@ -674,6 +699,7 @@ def test_process_item_applies_exceptions_retry_class_and_storage(monkeypatch, tm
         "_artwork_gaps": [
             {"category": "path_invalid", "detail": "mapping required"}
         ],
+        "_coverage_items": {},
         "_item_exceptions_by_rating_key": {
             "1": [
                 {"output_type": "background"},
@@ -696,8 +722,10 @@ def test_process_item_applies_exceptions_retry_class_and_storage(monkeypatch, tm
                 "dry_run": False,
             },
             work_reasons={"metadata", "poster", "background", "season"},
+            episode_gap_only=True,
         )
     )
+    assert config["_coverage_items"]["Movies", "1"]["metadata_deferred"]
     assert received["background"] is False
     assert stats["_incremental_success"] is False
     assert stats["_retry_failure_class"] == "permanent"
@@ -758,6 +786,17 @@ def test_process_item_plex_write_reload_cache_and_builder_failures(monkeypatch, 
     )
     assert result["metadata_action"] == "upgraded" and cached
 
+    async def api_failure(*_args, **_kwargs):
+        return {"writes": 0, "failures": 1}
+
+    monkeypatch.setattr(processing, "apply_plex_metadata", api_failure)
+    result = asyncio.run(processing.process_item(
+        item, {}, {"plex": {}, "settings": {"mode": "plex"}},
+        feature_flags={"plex_metadata": True},
+    ))
+    assert result["metadata_action"] == "failed"
+    assert result["metadata_failure_reason"] == result["_retry_error"] == "Plex metadata API failures: 1"
+
     async def no_result(*_args, **_kwargs):
         return None
 
@@ -768,6 +807,16 @@ def test_process_item_plex_write_reload_cache_and_builder_failures(monkeypatch, 
                 item, {}, {"plex": {}}, feature_flags={"dry_run": True}
             )
         )
+
+    async def interrupted_builder(*_args, **_kwargs):
+        from helper.logging import add_item_notice
+
+        add_item_notice("warning", "TMDb review", "Identity title differs")
+        raise ValueError("Artwork destination unavailable")
+
+    monkeypatch.setattr(processing, "build_tv", interrupted_builder)
+    with pytest.raises(processing.ItemProcessingError, match="Failed to process"):
+        asyncio.run(processing.process_item(item, {}, {"plex": {}}, feature_flags={}))
 
     async def unsupported_metadata(*_args, **_kwargs):
         value = await metadata()

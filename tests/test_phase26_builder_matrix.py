@@ -195,8 +195,17 @@ def test_movie_missing_provider_preserves_only_existing_artwork(monkeypatch, tmp
     assert str(poster.resolve()) in assets
 
 
-def test_tv_missing_provider_tracks_show_and_season_outcomes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("air_date", ["2030-05-01", "2030-05-16", None, "unknown"])
+def test_tv_missing_provider_tracks_show_and_season_outcomes(monkeypatch, tmp_path, air_date):
     _patch_identity(monkeypatch)
+
+    writes = []
+    async def cache(*args, **kwargs):
+        writes.append(kwargs)
+    async def season(_config, endpoint, **kwargs):
+        return {"air_date": air_date, "images": {"posters": []}}
+    monkeypatch.setattr(builder, "meta_cache_async", cache)
+    monkeypatch.setattr(builder, "tmdb_api_request", season)
 
     async def no_candidate(*_args, attempts_out=None, **_kwargs):
         if attempts_out is not None:
@@ -222,6 +231,7 @@ def test_tv_missing_provider_tracks_show_and_season_outcomes(monkeypatch, tmp_pa
     assert result["poster_action"] == "preserved"
     assert result["background_action"] == "missing"
     assert result["season_poster_actions"] == {0: "preserved", 1: "missing"}
+    assert writes[-1]["season_gap_air_dates"] == ({"1": air_date} if air_date and air_date != "unknown" else {})
     assert result["season_artwork_attempts"][0][0]["status"] == "missing"
 
 
@@ -1016,7 +1026,7 @@ def test_tmdb_only_show_processes_artwork_in_both_modes(monkeypatch, tmp_path, m
     if mode == "kometa":
         assert document == {"metadata": {}}
         assert result["metadata_action"] == "failed"
-        assert result["percent"] == 0
+        assert "No TVDb or IMDb match ID" in result["metadata_failure_reason"]
     else:
         assert result["plex_candidate"]
         assert result["metadata_action"] == "downloaded"

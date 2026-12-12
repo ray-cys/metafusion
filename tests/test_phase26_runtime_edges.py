@@ -166,12 +166,15 @@ def test_lane_half_open_collision_and_adjustment_messages(caplog):
         controller._record_adjustment("tmdb", 2, 2, "circuit_closed")
         controller._record_adjustment("tmdb", 2, 3, "healthy_window")
 
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         asyncio.run(run())
     assert "circuit opened" in caplog.text
     assert "circuit closed" in caplog.text
-    assert "Lane: tmdb" in caplog.text
-    assert "Previous limit: 2 | Current limit: 3 | Reason: healthy_window" in caplog.text
+    assert "Lane: TMDb" in caplog.text
+    [adjustment] = [r for r in caplog.records if "Recent requests were healthy" in r.message]
+    assert "Previous limit: 2 | Current limit: 3" in adjustment.message
+    assert adjustment.levelno == logging.DEBUG
+    assert next(r for r in caplog.records if "circuit opened" in r.message).levelno == logging.WARNING
 
 
 def _incremental_config():
@@ -251,7 +254,7 @@ def test_incremental_due_matrix_and_state_wrappers(tmp_path, monkeypatch):
         "season_refresh_due",
     }
     assert incremental.due_selection_causes(cached, "clip", config) == set()
-    assert incremental.image_upgrade_due(
+    assert incremental.image_upgrade_reasons(
         cached, "tv", config, feature_flags=flags, now=now
     )
     assert incremental.enabled_work_reasons(

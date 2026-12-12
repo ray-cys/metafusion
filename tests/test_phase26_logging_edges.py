@@ -452,7 +452,7 @@ def test_storage_helpers_and_full_summary_cover_plex_provider_paths(tmp_path, mo
 
 def test_storage_helpers_tolerate_os_errors_and_missing_mounts(monkeypatch, tmp_path):
     class BrokenFile:
-        def is_file(self):
+        def stat(self):
             raise OSError("unreadable")
 
     class BrokenMount:
@@ -469,3 +469,65 @@ def test_storage_helpers_tolerate_os_errors_and_missing_mounts(monkeypatch, tmp_
         lambda _path: BrokenMount(),
     )
     assert app_logging._storage_mounts({"settings": {"mode": "kometa"}}) == []
+
+
+@pytest.mark.parametrize(("run_failed", "outcome"), [
+    (False, "Completed with items to review"),
+    (True, "Failed"),
+])
+def test_attention_summary_keeps_metadata_failures_and_missing_files_separate(monkeypatch, run_failed, outcome):
+    monkeypatch.setattr(app_logging, "_storage_mounts", lambda config: [])
+    logger = CaptureLogger()
+    reason = "Episode mapping unresolved: S01E04, S01E05"
+    app_logging.log_item_outcomes("TV", "Example", {
+        "metadata_action": "failed", "percent": 100, "incomplete_percent": 0,
+        "metadata_failure_reason": reason,
+    }, {}, logger=logger)
+    assert "Reason: " + reason in logger.records[-1][1]
+    assert "Field coverage: 100%" in logger.records[-1][1]
+    counts = {"meta_failed": 1, "metadata_complete": 1, "metadata_failure_examples": [("Example", reason)],
+              "season_poster_schedule_destinations": 816, "season_poster_skipped": 806,
+              "season_poster_schedule_planned": 807,
+              "season_poster_schedule_not_due": 9,
+              "file_counts_by_type": {"season_checked": 806, "season_present": 805, "season_unreadable": 1}}
+    app_logging.log_final_summary(logger, 3, {"TV": {"library_type": "tv", "total_items": 1,
+        "library_summary": counts}}, {}, None, None, ["TV"], [{"title": "TV"}],
+        {"settings": {}, "_summary_run_failed": run_failed, "_readback_attention": "Plex readback backlog | Due outputs at least 24 hours old: 2", "_scan_summary": [("TV", "incremental", "none", "none", "2026-12-02T11:35:00+00:00", "")]},
+        {"metadata_basic": True, "season": True})
+    info = [line.strip() for level, message in logger.records if level == "info" for line in message.splitlines()]
+    assert any(f"[Summary] Run | {outcome} |" in line for line in info)
+    assert info.index("[Summary] ── Needs attention ──") < info.index("[Summary] ── Metadata · Kometa YAML ──")
+    assert "Plex readback backlog | Due outputs at least 24 hours old: 2" in info
+    assert any("Example | " + reason in line for line in info)
+    assert any("Planned outcomes missing: 1" in line for line in info)
+    debug = [message for level, message in logger.records if level == "debug"]
+    assert any(line.split()[-10:] == ["816", "807", "9", "806", "0", "806", "805", "0", "1", "0"] for line in debug)
+    assert any(line.split() == ["TV", "0", "806", "805", "0", "0"] for line in info)
+    assert not any("In inventory" in line for line in info)
+    assert not any("Metadata schedule |" in line for line in info)
+
+
+def test_partial_metadata_summary_reports_held_and_updated_episodes(monkeypatch):
+    monkeypatch.setattr(app_logging, "_storage_mounts", lambda _config: [])
+    logger = CaptureLogger()
+    reason = "Conflicting TMDb episode records: S02E01"
+    app_logging.log_item_outcomes("TV", "Example", {
+        "metadata_action": "partial", "metadata_episodes_held": 1, "metadata_episodes_updated": 2,
+        "metadata_recovery_only": True, "metadata_failure_reason": reason,
+    }, {}, logger=logger)
+    assert logger.records[-1][0] == "warning"
+    assert "Episodes held: 1\n          Episodes updated: 2\n          Scope: Queued episode recovery" in logger.records[-1][1]
+    counts = {"meta_partial": 1, "meta_not_scheduled": 1, "meta_deferred": 1,
+              "metadata_episodes_held": 1, "metadata_episodes_updated": 2,
+              "metadata_partial_examples": [("Example", reason)]}
+    app_logging.log_final_summary(logger, 3, {"TV": {"library_type": "tv", "total_items": 4,
+        "library_summary": counts}}, {}, None, None, ["TV"], [{"title": "TV"}],
+        {"settings": {}}, {"metadata_basic": True})
+    info = [line.strip() for level, message in logger.records if level == "info" for line in message.splitlines()]
+    assert any("Titles partially processed: 1 | Episodes held: 1 | Episodes updated: 2" in line for line in info)
+    assert any("Partial" in line for line in info)
+    assert any("Below threshold" in line and "Not scheduled" in line for line in info)
+    assert any("Metadata outcome difference: +1" in line for line in info)
+    assert any(line.split() == ["TV", "4", "0", "0", "0", "1", "0"] for line in info)
+    assert any(line.startswith("TV") and line.split()[1:4] == ["1", "1", "1"] for line in info)
+    assert not any("Metadata failed:" in line for line in info)

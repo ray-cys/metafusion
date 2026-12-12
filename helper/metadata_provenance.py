@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+from helper.cache import current_cache_scope
 from helper.identity import cache_key_for_meta
 
 _KOMETA_UNORDERED_FIELDS = {
@@ -64,6 +65,17 @@ def _child_and_field(field_path):
     return "item", field_path
 
 
+def kometa_coverage_delta(existing, merged):
+    """Compare populated output fields and episode keys on both sides of a merge."""
+    before = {path for path, value in _flatten_fields(existing) if value not in (None, "", [])}
+    after = {path for path, value in _flatten_fields(merged) if value not in (None, "", [])}
+    def episodes(paths):
+        children = {_child_and_field(path)[0] for path in paths}
+        return {child for child in children if child.startswith("episode:")}
+    before_episodes, after_episodes = episodes(before), episodes(after)
+    return {"new_episodes": len(after_episodes - before_episodes), "lost_fields": len(before - after)}
+
+
 def _kometa_effective_value(field_path, value):
     field = field_path.rsplit(".", 1)[-1].removesuffix(".sync")
     if field not in _KOMETA_UNORDERED_FIELDS or not isinstance(value, list):
@@ -110,17 +122,21 @@ def provenance_record(
 ):
     """Build the normalized record accepted by the durable provenance ledger."""
     identity = identity if isinstance(identity, dict) else {}
+    scope = current_cache_scope()
+    if scope.get("server_id") == "unknown":
+        scope = {}
     normalized_child = str(child_key or "item")
     normalized_field = str(field_name or "unknown")
     return {
         "cache_key": str(identity.get("cache_key") or cache_key_for_meta(identity)),
-        "server_id": str(identity.get("server_id") or "unknown"),
+        "server_id": str(scope.get("server_id") or identity.get("server_id") or "unknown"),
         "library_uuid": str(
-            identity.get("library_uuid")
+            scope.get("library_uuid")
+            or identity.get("library_uuid")
             or identity.get("library_name")
             or "unknown"
         ),
-        "library_name": str(identity.get("library_name") or "Unknown library"),
+        "library_name": str(scope.get("library_name") or identity.get("library_name") or "Unknown library"),
         "rating_key": str(
             identity.get("rating_key")
             or identity.get("ratingKey")

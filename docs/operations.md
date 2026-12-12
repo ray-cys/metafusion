@@ -100,9 +100,10 @@ or `config.yml` values.
 | Diagnostics | `--library-audit` | None | Inventory selected and available Plex libraries and audit enabled artwork, provider attempts, ownership, quality, and rejected candidates in either output mode. Includes held disappearances and TV episode ordering. For each show, up to three episodes are compared by title and air date after configured split and episode mappings. Unknown means evidence was unavailable. A difference can also reflect a localized title. |
 | Diagnostics | `--mapping-diagnose` | None | Run a standalone comparison of Plex TV inventory with TMDb ordering, overrides, split-series mappings, and episode groups. Requires `--rating-key`; writes guidance only. |
 | Diagnostics | `--identity-inspect` | None | Run a standalone explanation of Plex-to-TMDb identity, learned binding/history, warnings, edition, and destinations. Requires `--rating-key`; writes only a report. |
-| Diagnostics | `--explain-item` | None | Run a standalone unified item explanation covering identity, scheduled selection, policies, TV mapping, retries, cached artwork source, and destinations. Requires `--rating-key`; writes only a report. |
+| Diagnostics | `--explain-item` | None | Run a standalone unified item explanation covering identity, scheduled selection, policies, TV mapping, retries, cached artwork source, destinations, and per-output Kometa verification history. Requires `--rating-key`; writes only a report. |
 | Diagnostics | `--compatibility-check` | None | Test connectors, paths, and the configured Kometa/Plex output contract, write a compatibility report, and exit. |
 | Diagnostics | `--status` | None | Print current runtime status and recent durable job history as JSON, then exit. |
+| Diagnostics | `--export-report` | `artwork-gaps`, `adoption-audit`, `destination-history`, `plex-metadata`, `run-selection`, `unresolved-work`, `findings`, `action-needed` | Export recorded evidence from SQLite. See [on-demand exports and retention](diagnostics.md#on-demand-exports-and-retention). |
 | Diagnostics | `--problems` | None | Print the persistent open unresolved-work ledger as JSON without contacting Plex or an artwork provider. |
 | Diagnostics | `--support-report` | None | Perform a local value-free configuration/build/state inventory, write it under `/config/reports`, and exit without contacting providers. |
 | Diagnostics | `--capture-replay` | None | Capture sanitized support data for items selected by `--rating-key`; writes a text manifest and JSON companion without changing metadata, artwork, or state. |
@@ -232,12 +233,42 @@ selected again when its Plex update marker changes, a metadata/artwork recheck
 becomes due, required generated output is missing, or a full reconciliation is
 required.
 
+MetaFusion tracks each Plex library separately in SQLite. The configured full-scan
+interval is measured from its last verified full scan, including time the
+container was stopped. The next scheduled opportunity after the interval runs
+a full scan. With several daily slots, MetaFusion can bring that scan forward
+by up to 10% of the interval (at most six hours). It compares the last four
+scheduled incremental processing durations per library and slot. It needs at
+least two samples in each slot, a healthy current slot and either a 20% faster
+median or evidence of failure in the following slot. It never postpones an
+already-due scan to learn timings. No additional configuration is needed.
+
+When an ordinary incremental inventory loses a previously seen Plex movie or
+show key, it queues a confirmation for that library. If the key is still
+absent on the next successful observation, that library gets a full scan.
+Reappearance cancels the early scan. An episode removal changes the parent
+show's child inventory rather than removing a top-level key. The existing
+large-disappearance guard, confirmation count and cleanup grace period apply.
+The INFO summary shows each library's scan reason and next eligible scheduled
+slot. At DEBUG, the scan line also shows the last verified full scan, routine
+due time, and cleanup scope.
+
+Plex show ordering overrides and configured show mappings are checked per
+show. Changing the library default selects shows that inherit it. A recreated
+movie can recover its former asset ownership on an incremental run when the
+previous key has disappeared and the destination, library, TMDb identity
+and file checksum all agree. An installation with an existing non-default
+ordering or mapping fingerprint may take one full scan to establish the new
+baseline.
+
 With `TMDB_CHANGE_RECHECKS=True`, an incremental job also reads TMDb's bounded
 movie and TV change feeds from the last successfully committed checkpoint. A
 locally known TMDb ID returned by that feed selects its Plex item even when
-Plex's update marker is unchanged. Its TMDb detail and season requests refresh
-the corresponding cached responses before normal metadata and artwork policy
-checks run. IDs that are not present in the selected Plex inventory are ignored.
+Plex's update marker is unchanged. Verified change details can narrow provider
+work to affected operations or seasons, and eligible requests can reuse a
+recent verified refresh. Normal metadata and artwork policies still apply.
+IDs outside the selected Plex inventory are ignored. See
+[TMDb change rechecks](runtime-safeguards.md#tmdb-change-aware-rechecks).
 
 The first eligible job establishes an authoritative full-scan baseline. A
 missing, corrupt, future, or older-than-13-days checkpoint also forces a safe
@@ -248,7 +279,7 @@ advance it. The new checkpoint is committed only when the complete MetaFusion
 job succeeds.
 
 See [TMDb change-aware rechecks](runtime-safeguards.md#tmdb-change-aware-rechecks)
-for the full selection, refresh, and checkpoint contract.
+for scoped change checks, missing season poster retries on premiere day, and checkpoint recovery.
 
 For TV libraries, MetaFusion also fingerprints the show-level `childCount`,
 `seasonCount`, and `leafCount` values returned with the normal Plex library
@@ -273,16 +304,24 @@ scan for each Plex server/library, not the current Docker runtime. The default
 `168` is seven days. Restarting the container does not force or postpone this
 deadline.
 
-Cleanup is considered only on a complete reconciliation. Incremental and
-targeted runs explicitly report that cleanup was skipped; they do not print a
-misleading `0 Titles Removed` result.
+Cleanup requires a complete, validated Plex inventory. With a healthy TMDb
+change feed, a scheduled full Plex inventory can select provider work
+independently. Stable titles use their saved state until a change, retry,
+artwork interval, or 30-day metadata verification is due. A missing Kometa
+output document during reconciliation, an explicit full scan, or a required
+TMDb baseline still selects every title. Incremental and targeted inventory
+runs report that cleanup was skipped.
 
 Future episodes whose Plex records arrive before TMDb publishes episode data
 are marked pending in SQLite. They are selected for metadata-only evaluation
 after `METADATA_PENDING_RECHECK_HOURS` even if Plex's update timestamp is
-unchanged; the marker clears automatically once every pending episode resolves.
+unchanged. Repeated checks with the same pending slots back off to at most
+seven days, or to the configured interval if it is longer. A change to the
+pending slots resets the backoff. The marker clears when every slot resolves.
 
 ### One-time upgrade canary
+
+When every selected library routes to the Formula 1 extension, MetaFusion checks the connectors and runs the extension. It skips the core upgrade canary and leaves its SQLite qualification record untouched. The next eligible movie or TV run qualifies the build. A mixed run samples the regular libraries.
 
 `UPGRADE_CANARY=True` qualifies each new published image commit once for the
 current Plex server, output mode, and compatibility profile. After connector
@@ -365,8 +404,10 @@ The values are adaptive bases, not a filesystem age scan:
 - A different candidate or successful upgrade resets the unchanged backoff.
 - TMDb's localized canonical `poster_path`/`backdrop_path` is preferred when it
   passes absolute validation. A changed canonical path for existing managed
-  artwork is confirmed on two provider observations; a built-in 24-hour
-  follow-up prevents a long library interval from delaying that confirmation.
+  artwork is confirmed with two fresh TMDb responses. Reading the same cached
+  response again does not count. A built-in 24-hour follow-up requests a new
+  response without waiting for the full library interval. MetaFusion leaves the
+  managed file in place and downloads the candidate only after confirmation.
   Missing artwork installs a valid canonical image immediately. Setting the
   applicable interval to `0` also disables the timed confirmation follow-up.
 - Under the default `managed` policy, an unchanged provider image identifier
@@ -394,8 +435,10 @@ and do not contaminate an individual job file.
 remains an emergency size limit for one unusually verbose run; additional parts
 use the same filename followed by a timestamp suffix and are retained or removed
 with their parent run. Set `LOG_MAX_MB=0` when every run must remain in exactly
-one file regardless of size. Dry runs continue to write only to Docker output so
-that their no-persistent-write contract is preserved. A legacy
+one file regardless of size. For example, after two scheduled jobs you will
+see two timestamped files in `/config/logs`. The previous log is already closed
+and retained, so you can open it while the new job is running. Dry runs write
+only to Docker output. A legacy
 `/config/logs/metafusion.log` from an older release is left untouched and is no
 longer appended.
 
@@ -448,6 +491,22 @@ new work is preserved or skipped during the cooldown, then a single half-open
 probe decides whether the circuit closes. Identical concurrent TMDb requests
 share one in-flight request, response, and cache write.
 
+INFO shows starting and final lane limits, slowdowns, and circuit recovery.
+Routine healthy increases and lane timing details are at DEBUG. A circuit
+opening remains a warning. The INFO performance line names the slowest
+measured stage, TMDb cache hit rate, and key provider totals. Detailed endpoint
+timings, cache statistics, and measured response sizes are at DEBUG.
+DEBUG also counts why a prior TMDb refresh could not be reused, including missing
+evidence at UTC rollover. Change-detail probes favor titles that have not already
+returned inconclusive details on the same UTC day. The existing broad refresh
+still applies when the detail evidence is insufficient.
+
+Kometa-mode Plex readback checks newly written outputs first. Extra metadata
+checks can use spare time in the same five-second budget. The final summary
+flags repeated differences and due outputs that have waited at least 24 hours.
+When Plex omits a sort-title attribute, readback checks the displayed title as
+the default. An explicit Plex sort title is compared directly.
+
 TMDb, Fanart.tv, and Plex circuit failure counts and unexpired cooldowns are
 retained across scheduled jobs. Connector identities are one-way hashes; URLs,
 tokens, API keys, response bodies, and metadata values are not stored. An
@@ -478,13 +537,20 @@ DRY_RUN=True
 ```
 
 Run one job and review the final report. Restore normal values afterward. A
-dry run does not update YAML, artwork, cache, or durable state. Direct Plex
-metadata dry runs retain one redacted audit report as the deliberate exception.
+dry run leaves YAML, artwork, cache and durable state untouched. Use
+`--metadata-audit` to generate a detailed preview.
+
+Full Plex inventory protects every live title, even when provider work is
+selective. Child cleanup requires verified Plex seasons or episodes for that
+show. The final summary counts pending title-removal records cancelled when the
+verified inventory still contains those titles.
 
 Real cleanup moves eligible checksum-proven managed artwork to
 `/config/quarantine/cleanup` instead of deleting it immediately. The default
-14-day retention is controlled by `CLEANUP_QUARANTINE_DAYS`; expired matching
-files are purged during later cleanup runs or with `--cleanup-purge`. See
+seven-day retention for new entries is controlled by `CLEANUP_QUARANTINE_DAYS`.
+The settings in effect when a file is quarantined determine its stored expiry.
+Expired matching files are purged during eligible cleanup runs or with
+`--cleanup-purge`. See
 [cleanup quarantine and restoration](lifecycle-management.md#cleanup-quarantine-and-restoration).
 
 Cleanup uses the same outcome-oriented logging style as metadata and artwork.
@@ -493,7 +559,9 @@ At the normal INFO level, each affected title receives one consolidated
 separates stale title/season/episode scope, cache and Kometa YAML entries,
 managed artwork quarantined, protected artwork preserved, unchanged valid artwork,
 and failures. On full runs, the scope lines identify excluded libraries and
-show the pending record count for each media type. A retained ownership record
+show the pending record count for each media type. The total also shows how
+many candidates still need another authoritative scan or remain in the grace
+period. A candidate can be waiting for both. A retained ownership record
 allows checksum verification after disabled artwork is enabled again. Use
 `metafusion --cleanup-history-report` to inspect the pending reason. Dry-run state/YAML removals are listed as `Would remove`, while
 managed artwork is listed as `Would quarantine`.
@@ -631,8 +699,8 @@ Shared reports and logs are:
 ```
 
 Artwork-gap reports identify missing/rejected artwork and identity failures.
-A successful non-dry job always writes one, including when the open count is
-zero. It combines current-run observations with open SQLite-ledger records and
+A processing run records the snapshot in SQLite, including a zero open count.
+Use `--export-report artwork-gaps` to write it to the reports directory. It combines current-run observations with open SQLite-ledger records and
 pre-ledger missing evidence already recorded in media state. Current,
 carried-forward, not-due, and recently resolved counts are logged and retained;
 the report also records the last check, next recheck, and recorded destination
@@ -656,8 +724,7 @@ Automatic HTML-dashboard refresh is disabled by default. Set
 `output.dashboard_enabled: true` or `DASHBOARD_ENABLED=True` to refresh it
 after successful non-dry runs; `--dashboard-report` always works on demand.
 
-Post-write artwork verification always runs. `ADOPTION_AUDIT=anomalies` writes
-an adoption report only for checksum mismatches, missing destinations, or
+Post-write artwork verification always runs. `ADOPTION_AUDIT=anomalies` records evidence for the on-demand adoption export only for checksum mismatches, missing destinations, or
 verification failures; `all` also reports successful verified writes and
 adoptions; `off` suppresses only this report. An abnormal verification is also
 added to the persistent artwork-gap/unresolved-work ledger regardless of this
@@ -681,23 +748,53 @@ Modified, unproven, symlinked, and out-of-scope files are preserved. Plex
 metadata reports identify fields and outcomes. `REPORT_RETENTION` retains the
 newest logical reports for each report type; its default is `10`.
 
-At the default `LOG_LEVEL=INFO`, each changed item uses the same compact
-`[Component] Library | Title | Outcome | Source | Target` structure. Metadata
-uses `Source: TMDb` with `Target: Kometa YAML` or `Target: Plex`; artwork names
-TMDb, Fanart.tv, or Plex and targets Kometa assets or Plex local media.
-`Field coverage` describes populated expected fields; it does not decide the
-update outcome. A 100% record that genuinely changed remains `INFO` and names
-the changed field categories. An unchanged 100% record remains `DEBUG`; every
-unchanged record below 100% is promoted to `INFO` with its missing percentage
-so incomplete movie and TV records are not hidden during a normal run.
+At the default `LOG_LEVEL=INFO`, library headings and progress checkpoints
+frame the run. A changed item gets one block headed by the library, title and
+Plex rating key, with separate lines for metadata, posters, backgrounds and
+season posters. Outcomes identify their source and destination. For example,
+metadata can go from TMDb to Kometa YAML or Plex, and artwork can come from TMDb,
+Fanart.tv or Plex. The first observed metadata gap or a later improvement can
+appear at INFO. A coverage regression is a warning. Field coverage measures
+populated expected fields independently of the update outcome.
 
-Routine accepted identities, successful mappings, unchanged/preserved checks,
-provider requests, cache details, and internal API batches remain at `DEBUG`.
-Missing or deferred outcomes are warnings and failed outcomes are errors.
-Season-poster warnings name the missing Plex season and summarize the provider
-attempts. One final summary combines only the libraries processed by that run.
-Metadata and every enabled artwork lane have separate schedule and result
-lines. Schedule states are mutually exclusive and always reconcile with the
+```text
+[Item] Movies · Example (2024) · Plex rating key: 52
+    Metadata  Created · TMDb → Kometa YAML
+        Field coverage: 100%
+        Missing fields: 0%
+    Poster  Downloaded · Fanart.tv → Kometa assets
+        Provider attempts: TMDb: no candidates, Fanart.tv: selected
+```
+
+`LOG_LEVEL=DEBUG` uses the same blocks in the console and run file. It adds
+routine unchanged, preserved and not-due results, selection reasons, provider
+attempts by asset or season, and verified local paths. Low-level provider
+requests and internal API traces are still searchable as separate DEBUG
+records. Items skipped before evaluation contribute to library totals. Missing
+or deferred outcomes are warnings and failed outcomes are errors. Season-poster
+warnings name the affected Plex season. Episode mapping issues identify the
+affected slots when known. Each item block is one log record at the highest
+severity visible in the block, so concurrent workers cannot interleave its
+lines. Continuation lines share the timestamp and severity on the block header.
+The console and saved log frame sections and item blocks with the same
+100-column boxes. Long text wraps inside the borders. The final summary
+includes per-library timings for measured stages. Item processing includes
+concurrent metadata and artwork work, so the stage rows should not be added
+to the library total.
+For automation, use structured findings or JSON diagnostic reports instead
+of parsing the human-readable log layout.
+
+Item-specific warnings and errors use separate headings below the title.
+A failure that stops the item is printed immediately. Provider notices
+show the first warning or error of each kind during a run and count
+repeats in the provider summary. DEBUG retains individual request and
+retry details. The final summary groups item warnings and errors by
+cause with counts and up to three example titles. These counts are per
+cause, so one item can contribute to multiple groups.
+
+The detailed artwork scheduling table is at DEBUG, and INFO flags missing
+outcomes or checks that found unreadable files. Metadata and artwork have
+separate scheduling states. Schedule states are mutually exclusive and always reconcile with the
 reported destination count:
 
 | State | Metadata meaning | Artwork meaning |
@@ -748,8 +845,31 @@ move to `DEBUG`. Final library and overall summaries retain evaluated, threshold
 improvement, regression, and first-incomplete counts, so `INFO` remains concise
 without hiding coverage state.
 
-A Kometa library summary therefore reads as three separate questions rather
-than treating `100%` coverage as proof that a write occurred:
+At INFO the final summary leads with failures and unexplained metadata or
+artwork count differences. Separate sections show metadata, artwork, cleanup,
+scan schedule, Plex verification and storage. The metadata and artwork totals
+are tables by library. The needs-attention section shows up to five affected
+metadata titles per library with the recorded reason. Performance and
+concurrency also use indented fields, with stage timings and lane statistics at DEBUG.
+In the metadata table, `Selected` counts titles admitted to the run across
+enabled tasks. `Not scheduled` counts selected titles that had no metadata
+work, such as an artwork-only refresh or an item excluded by policy. `Deferred` counts metadata work
+explicitly postponed by processing. `No outcome` flags selected titles
+without an accounted result. The below-threshold percentage uses only
+titles whose field coverage was assessed.
+
+Artwork planned and evaluated totals describe processing. Checked,
+present and absent describe checks at the destination. A planned season
+with no recorded outcome is not counted as an absent file. The next eligible
+scan time uses the container timezone.
+
+TV field coverage is rounded across eligible show fields and the episodes the
+builder could evaluate. A season fetch failure or unresolved episode mapping can
+leave that score at 100% while the item remains eligible for recovery. The item
+log identifies the affected seasons or episodes when known.
+
+DEBUG adds the detailed scheduling, outcome, coverage and storage breakdowns.
+For example:
 
 ```text
 [Summary] Movies | Metadata schedule | Destinations: 2,000 | Required: 12 | Due: 31 | Forced: 7 | Not due: 1,950
@@ -789,7 +909,7 @@ The run summary also reconciles artwork destinations evaluated during that run
 as present or absent and separates current installed sources from write sources
 for the run. The older standalone per-library summary
 blocks are intentionally omitted. Plex locked-field, conflict, and write-limit
-totals are warnings; the corresponding `plex-metadata-*.txt` report retains
+totals are warnings; `--export-report plex-metadata` exports
 field-level audit details.
 
 Startup records use human-readable `Label: value` fields and are not padded or
@@ -901,3 +1021,195 @@ runtime/cleanup, or feature request. Attach only the redacted report and log
 section relevant to the selected form; explain when requested evidence is not
 available. Never attach `config.yml`, tokens, API keys, Docker inspection
 output, or unredacted host paths.
+
+For automated weekly reviews, read the [native findings snapshot](diagnostics.md#native-findings-for-weekly-reviews)
+after a scheduled run. It includes unresolved items, verified recoveries and the libraries actually checked.
+
+When changing a Plex TV library or show to TMDb episode ordering, use the
+[TV ordering and artwork ownership guide](diagnostics.md#tv-ordering-and-artwork-ownership-after-a-plex-change)
+to compare the episode source with the Plex destination. The same guide covers
+poster ownership after Plex recreates an edition and interpreting Kometa language
+warnings against an existing Plex rating key.
+
+### Recovery points on schema changes
+
+Core state and Formula 1 state use SQLite online backups before upgrading a supported older schema. MetaFusion independently opens the copy, runs `quick_check`, and verifies the original schema version before publishing it beside the database. The filename records the old schema, UTC time and build commit (or `unknown` for an unidentified build). The newest two recovery points per database are retained. A backup or verification failure stops the migration. Routine starts at the current schema create no snapshot. Restore remains an explicit administrator action.
+
+### TV identity in Kometa and Plex
+
+MetaFusion gets TV metadata from TMDb. Plex mode applies eligible metadata to
+each Plex item by rating key. Kometa mode uses the TVDb ID exposed by Plex for
+show matching, with Plex's IMDb ID as a fallback. If Plex exposes neither ID,
+MetaFusion checks TMDb's linked external IDs for TVDb and then IMDb. A numeric
+TV `mapping_id` is interpreted as a TVDb ID by Kometa.
+
+Plex episode ordering is separate from Kometa's YAML matching. Plex's transition
+from TVDb metadata to TMDb does not change which IDs Kometa accepts in its
+[metadata files](https://kometa.wiki/en/latest/files/metadata/#matching-items).
+Generated entries adopt this matching rule when their metadata is reprocessed.
+
+### Interpreting TMDb cache efficiency
+
+The INFO hit rate covers ordinary hits and misses, including cached 404s.
+Forced refreshes and the refresh lookups they avoid have separate counters.
+After a successful refresh, another library or edition can reuse the same
+query. Locale and artwork-language variants have independent cache entries.
+An incomplete or failed refresh remains eligible for another attempt.
+
+Movie, show, and season detail requests include TMDb's image lists when the corresponding artwork is scheduled for evaluation. Metadata-only requests keep the same metadata fields and locale. They can reuse a fresh combined response from the same locale and artwork-language configuration. An artwork lookup always requires the image-bearing variant. For a TMDb change recheck, combined cache reuse also requires valid refresh evidence. Existing combined cache entries age out through normal cache retention.
+
+TV show lookups request content ratings and linked IDs. Season lookups use the
+episode metadata included in the season response, including each episode's crew.
+Image lists are included when artwork is due. Compatible cache entries from
+earlier builds can still serve these smaller requests.
+
+Coverage uses the Plex library being processed to identify field evidence.
+MetaFusion can recover older unscoped evidence when its durable item and TMDb
+identity still match the current inventory. Recovered evidence counts as
+verified on an earlier run.
+
+MetaFusion validates primary episode titles, summaries and air dates before
+matching or merging them. Missing or invalid values preserve existing metadata.
+For a verified episode with a gap, MetaFusion can check the individual episode.
+It fills only missing values after the episode ID and source slot agree, with
+up to two lookups per show and 24 per job. A verified episode missing only its
+overview can wait for its announced premiere. A newer, dated provider event
+can wake that retry earlier.
+
+If TMDb repeats an identical episode record for the same numbered slot,
+MetaFusion processes it once. Conflicting rows and reused episode IDs leave
+affected episode metadata in place. Other verified episodes can still update.
+In the summary, **Partial** counts titles with held episodes, separate from
+failed titles, and the attention section shows how many episodes were held and
+updated. Mapping findings and diagnosis report the affected slots and
+competing TMDb episode IDs.
+
+Verified gaps and conflicts get a turn across jobs through the SQLite retry
+queue. A valid response with fields or mappings still unresolved backs off
+from six hours up to seven days. Temporary failures retry sooner. A new, dated
+TMDb change that identifies the same season or episode can wake the gap early.
+A change to a competing TMDb episode ID can also wake a mapping conflict.
+When a fresh conflict check returns a partial season, a cached copy can preserve
+previous evidence but cannot resolve the conflict.
+
+MetaFusion saves newly recovered queue entries before starting an output write.
+It closes a retry only after the expected fields are present in the saved Kometa
+YAML or confirmed in Plex. If a run is interrupted during output, the next run
+can retry it. A missing or unreachable Plex episode uses temporary backoff.
+Locked fields, preserved values, and fields excluded by Plex metadata settings
+are recorded as policy holds. A hold can recheck Plex on a policy or observed
+show update, or on the first eligible run after 24 hours. A policy recheck
+can reuse verified fields while the episode binding matches. A newer TMDb
+change invalidates that reuse and calls for fresh provider evidence.
+
+Core state schema 10 stores episode retries as individual SQLite rows.
+Existing entries migrate on the first writable run, and the normal schema
+upgrade backup is created first. Checkpointing updates only the affected rows.
+A trusted full library scan retires retries for removed shows. It also retires
+retries for removed or rebound episodes when the child inventory is complete.
+Incomplete and ambiguous child snapshots preserve those retries.
+
+When a queued retry is the only scheduled work and the source identity still
+matches Plex, a field gap uses the individual episode endpoint. A mapping
+conflict refreshes its affected season to verify uniqueness. This scoped
+path keeps the rest of the show untouched and doesn't reconcile inventory.
+In Plex mode the writer looks up the target episode by rating key when available,
+or reads only the relevant season when it has to resolve the slot.
+Older queue entries and shows with custom or ambiguous ordering use the
+regular path.
+
+For Plex libraries using TMDb Aired ordering, MetaFusion checks available media
+part information before writing episode metadata. Adjacent split files need
+matching part titles, a corroborated TMDb episode, and compatible runtimes.
+When numbering has shifted, the affected slots keep their existing metadata
+until the file layout is corrected or the numbering is verified again.
+An additional Plex slot for the same file is held when it lacks a matching
+TMDb episode. These cases appear in findings as episode layout conflicts.
+MetaFusion reads this evidence from Plex's inventory without opening media files.
+
+When a dated Plex episode is beyond a complete TMDb season list and has no
+TMDb episode ID, MetaFusion reports that it is awaiting a provider episode.
+Retried catalogue gaps start at one day and back off to seven days. A relevant
+TMDb change or changed Plex item can bring the next check forward. Confirmed
+recoveries record the Plex binding and TMDb source in findings.
+
+The **Change-detail outcomes** line separates empty, unsupported, incomplete,
+timed-out, and failed probes from classified and season-scoped results. These
+counts explain the retained broad refresh fallback. The previous UTC day
+receives one final pass after its two-hour grace period, even when an earlier
+successful run already moved the checkpoint into today's feed. A failed job
+leaves that final pass outstanding. At the UTC rollover, the normal
+change-detail budget can expand for large TV libraries after successful
+proof. Reuse still requires complete dated evidence and a verified cached
+response. Empty or incomplete probes take the normal refresh path.
+
+The `--run-history` report includes 14 calendar days of daily trends from
+retained SQLite jobs, grouped in the container timezone. It reports median
+and p95 duration, TMDb requests, core artwork writes, and the oldest pending
+Plex readback age. New metrics show as unavailable for older jobs without
+those measurements. The report also compares the latest run with the last
+successful run of the same scope. It shows the recorded trigger and slot,
+TMDb request reasons, metadata outcomes, artwork writes, and findings changes.
+Older records may have an unknown trigger or unavailable counters.
+
+The **TMDb episode recovery** line counts lookups and fields recovered.
+**Queued episode recovery cost** reports show processing time and network
+attempts for queue-only work. **TMDb forced refresh triggers** separates
+provider changes, artwork confirmation, season premieres, episode retries,
+episode conflicts, and other explicit refreshes. The cost lines also show HTTP
+attempts, cumulative network time and measured decoded response bytes by trigger.
+The separate HTTP attempts line breaks out ordinary misses, forced refreshes,
+feed pages, detail probes, image downloads and other uncached work. The cache
+maintenance line reports expired and evicted rows separately from cache hits
+and misses. Expiry and eviction totals count removed rows, which may include
+rows the job never requested. Cached and coalesced reads do not add network
+attempts. Movie metadata gap totals distinguish absent provider fields from
+existing YAML values the merge retained.
+
+Recent change-aware TMDb responses can be reused across midnight UTC within
+the existing six-hour window when a complete, dated record proves the
+resource has no newer relevant change. A missing detail probe, a partial
+change response, or a newer event calls for a fresh request. Detail sampling
+prioritizes shows with more seasons or queued gaps within the same request
+budget. A verified top-level TV change leaves unrelated season and episode
+responses eligible for ordinary cache use. When every dated TV change
+is a recognized show-level edit or identifies a season ID, and the show's
+catalogue confirms the affected IDs and any supplied season numbers, only
+those seasons and episode endpoints are forced to refresh. Other seasons reuse compatible cached responses when
+available. Independent retries, artwork deadlines, missing cache entries,
+custom mappings and incomplete change evidence can still require a fetch.
+Across adjacent UTC dates, the active day is always fetched live. A complete
+snapshot of the closed day can be reused for up to eight hours on overlapping
+runs, after a two-hour late-arrival window. Check the change-aware recheck log
+for the number of closed pages reused.
+
+Managed artwork comparisons remember a confirmed byte mismatch while the
+destination file, selected source and ownership policy remain the same.
+Negative adoption comparisons expire after 24 hours so a provider can replace
+an image at the same URL. A changed or removed destination is evaluated
+again. A saved negative comparison can only preserve artwork.
+
+A confirmed HTTP 404 or 410 puts that artwork URL on a one-hour cooldown.
+An empty destination can try the next eligible candidate, and an existing
+image is preserved during the cooldown. Timeouts, rate limits, and server
+errors keep their regular retry behavior.
+
+For managed artwork, MetaFusion can reuse a quality rejection of the same TMDb
+image for up to 24 hours. The comparison is invalidated by changes to the
+candidate, installed file, scoring preferences, or upgrade eligibility.
+Canonical TMDb changes and failed downloads go through their normal checks.
+The **Artwork comparisons** line includes the number of repeat downloads
+avoided. **Metadata provenance write** tracks the time spent validating items
+in batches and writing their field evidence to SQLite.
+
+The **TMDb detail fetches** line reports HTTP attempts and elapsed time separately
+for movies, TV shows, TV seasons, and TV episodes and groups. Standard episode
+records arrive within season responses, so their fetch time appears under TV
+seasons. Requests for episode details or alternate episode groups appear in the
+episode bucket. These are accumulated request times, excluding cache hits,
+concurrency waits and retry delays. Parallel requests can overlap, so the totals
+can exceed the wall-clock library processing time.
+
+The response bodies line reports decoded JSON bytes separately from artwork bytes across measured successful TMDb responses. Combined cache hits count metadata-only requests served by an image-bearing cache entry. Compare bytes alongside the number of measured responses and the work performed in each run.
+
+The uncached lookups line separates image downloads, change tracking, section repairs, lookups with caching disabled, and other direct requests. These counters count logical lookups. Requests count attempts, including retries. Expired entries removed and evictions describe cache housekeeping across the run. Neither proves that a removed entry was requested again. Compare ordinary incremental runs with similar work before changing the response lifetime or capacity. Hit rates from builds that counted forced refreshes as misses have a different denominator.

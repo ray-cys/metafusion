@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from test_phase26_processing_matrix import _Section
 
+from helper.performance import PerformanceTracker
 from modules import processing
 
 
@@ -119,7 +120,6 @@ def test_process_item_retry_and_storage_path_matrix(monkeypatch, tmp_path):
 
 
 def test_failure_helpers_exception_records_and_show_inventory_failure(monkeypatch, tmp_path):
-    assert processing.find_ambiguous_editions([_meta(_item())]) == []
     section = _Section([_item(None, media_type="show", title="Show")])
     section.title = "TV Shows"
     section.type = "show"
@@ -247,8 +247,9 @@ def test_item_failure_tracking_retry_and_background_relaxation(monkeypatch, tmp_
             "_retry_failure_class": "transient",
         }
 
-    class Tracker:
+    class Tracker(PerformanceTracker):
         def __init__(self):
+            super().__init__()
             self.calls = []
 
         def record_item(self, *args):
@@ -399,3 +400,44 @@ def test_kometa_dry_run_metadata_stat_failure_and_generic_wrapping(monkeypatch, 
                 feature_flags=_flags(),
             )
         )
+
+
+@pytest.mark.parametrize("failures", [0, 1])
+def test_partial_episode_results_report_actual_plex_writes(monkeypatch, tmp_path, failures):
+    _patch_library_defaults(monkeypatch)
+    show = _item(media_type="show", title="Show")
+    section = _Section([show])
+    section.type = "show"
+    section.title = "TV Shows"
+    section.uuid = "tv"
+    section._server = SimpleNamespace(machineIdentifier="server")
+    reason = "Conflicting TMDb episode records: S01E02"
+
+    async def metadata(*_args, **_kwargs):
+        return _meta(show)
+
+    async def build(*_args, **_kwargs):
+        return {"metadata_action": "partial", "metadata_episodes_held": 1,
+                "metadata_failure_reason": reason, "plex_candidate": {"seasons": {}},
+                "poster_action": "not_due", "background_action": "not_due",
+                "is_complete": False, "percent": 100, "incomplete_percent": 0}
+
+    async def apply(*_args, **_kwargs):
+        return {"writes": 2, "episode_writes": 1, "failures": failures}
+
+    monkeypatch.setattr(processing, "get_plex_metadata", metadata)
+    monkeypatch.setattr(processing, "build_tv", build)
+    monkeypatch.setattr(processing, "apply_plex_metadata", apply)
+    flags = _flags(metadata_basic=True, plex_metadata=True)
+    config = _config(tmp_path)
+    item_stats = asyncio.run(processing.process_item(show, {}, config, feature_flags=flags))
+    assert item_stats["metadata_episodes_updated"] == 1
+    assert item_stats["metadata_action"] == ("failed" if failures else "partial")
+    assert ("Plex metadata API failures" in item_stats["metadata_failure_reason"]) == bool(failures)
+
+    summaries = {}
+    asyncio.run(processing.process_library(section, config, feature_flags=flags, metadata_summaries=summaries))
+    summary = summaries["TV Shows"]["library_summary"]
+    assert summary["metadata_episodes_updated"] == summary["metadata_episodes_held"] == 1
+    assert summary["meta_partial"] == 1 - failures
+    assert summary["meta_failed"] == failures

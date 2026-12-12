@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7,13 +8,14 @@ from typing import Optional
 
 import yaml
 
-from helper.cache import load_cache, mark_cache_dirty
+from helper.cache import load_cache
 from helper.identity import cache_key_for_meta, metadata_key_for_meta
 from helper.io import sha256_file
 from helper.logging import log_cleanup_event
 from helper.quarantine import purge_expired_quarantine, quarantine_managed_asset
 from helper.state_db import (
     cancel_cleanup_candidate,
+    cancel_live_cleanup_candidates,
     complete_cleanup_candidate,
     load_cleanup_candidates,
     load_item_exceptions,
@@ -40,7 +42,10 @@ class CleanupResult:
     assets_preserved: int = 0
     assets_skipped: int = 0
     candidates_pending: int = 0
+    live_candidates_cancelled: int = 0
     pending_by_type: dict = field(default_factory=dict)
+    pending_confirmations: int = 0
+    pending_grace: int = 0
     ownership_deferred: int = 0
     failures: int = 0
     dry_run: bool = False
@@ -96,6 +101,7 @@ async def cleanup_title_orphans(
     preloaded_plex_metadata=None,
     safe_library_types=None,
     partial_scopes=None,
+    verified_inventory=None,
 ):
     mode = config.get("settings", {}).get("mode", "kometa")
     dry_run = feature_flags.get("dry_run", False)
@@ -132,7 +138,7 @@ async def cleanup_title_orphans(
         1, int(cleanup_config.get("confirmation_scans", 2))
     )
     grace_hours = max(0.0, float(cleanup_config.get("grace_hours", 48.0)))
-    if not dry_run and not config.get("_held_inventory_scopes"):
+    if not dry_run and not config.get("_held_inventory_scopes") and not config.get("_partial_inventory_run"):
         try:
             purged = purge_expired_quarantine(config, source="automated")
             purge_count = sum(
@@ -158,11 +164,30 @@ async def cleanup_title_orphans(
         for meta in preloaded_plex_metadata.values()
         if normalize_library_type(meta.get("library_type")) in safe_library_types
     ]
-    if "tv" in safe_library_types and (run_metadata or run_season):
+    def identity_key(title, year):
+        return str(title or "").strip().casefold(), safe_int(year)
+
+    live_keys = set()
+    live_titles = set()
+    for item in verified_inventory or ():
+        kind = normalize_library_type(item.get("media_type"))
+        live_keys.add((kind, str(item["rating_key"])))
+        live_titles.add((kind, identity_key(item.get("title"), item.get("year"))))
+
+    def live_title(kind, rating_key, title, year):
+        return (kind, str(rating_key)) in live_keys or (kind, identity_key(title, year)) in live_titles
+
+    def has_child_inventory(meta):
+        return isinstance(meta.get("seasons_episodes"), dict) and (
+            verified_inventory is None or meta.get("child_inventory_complete") is True
+        )
+
+    if verified_inventory is None and "tv" in safe_library_types and (run_metadata or run_season):
         incomplete_shows = [
             metadata_key_for_meta(meta)
             for meta in safe_metadata
             if normalize_library_type(meta.get("library_type")) == "tv"
+            and not (partial_scopes.get("tv") and str(meta.get("ratingKey")) in partial_scopes["tv"].protected_keys)
             and not isinstance(meta.get("seasons_episodes"), dict)
         ]
         if incomplete_shows:
@@ -306,6 +331,15 @@ async def cleanup_title_orphans(
             "reason": reason,
         }
 
+    def record_asset_cleanup(path, records, status):
+        for owner in records:
+            key = owner["cache_key"]
+            subject = candidate_record(key, cache.get(key))
+            subject["season_number"] = owner.get("season")
+            config.setdefault("_native_observations", []).append((
+                subject, "cleanup/" + str(path), status, status == "removed", {"destination": str(path)},
+            ))
+
     def observe(key, record, scope, *, season=None, episode=None):
         decision = observe_cleanup_candidate(
             key,
@@ -316,24 +350,33 @@ async def cleanup_title_orphans(
             confirmations_required=confirmations_required,
             grace_hours=grace_hours,
             observation_id=observation_id,
+            now=observation_id,
             writable=not dry_run,
         )
         if not decision.get("eligible"):
             result.candidates_pending += 1
+            result.pending_confirmations += decision.get("confirmations", 0) < confirmations_required
+            result.pending_grace += decision.get("eligible_after", observation_id) > observation_id
             kind = record.get("media_type")
             result.pending_by_type[kind] = result.pending_by_type.get(kind, 0) + 1
         return decision
 
     if not dry_run:
+        live_candidates = []
         inventory_by_cache_key = {
             cache_key_for_meta(meta): meta for meta in safe_metadata
         }
         for candidate in load_cleanup_candidates():
             cache_key = candidate.get("cache_key")
             meta = inventory_by_cache_key.get(cache_key)
-            if not meta:
-                continue
             scope = str(candidate.get("scope") or "")
+            if scope in {"title", "metadata"} and live_title(
+                candidate.get("media_type"), candidate.get("rating_key"), candidate.get("title"), candidate.get("year")
+            ):
+                live_candidates.append(candidate["candidate_key"])
+                continue
+            if not meta or (scope not in {"title", "metadata"} and not has_child_inventory(meta)):
+                continue
             inventory = meta.get("seasons_episodes") or {}
             season = candidate.get("season_number")
             episode = candidate.get("episode_number")
@@ -351,6 +394,8 @@ async def cleanup_title_orphans(
                 cancel_cleanup_candidate(
                     candidate["candidate_key"], reason="media returned to Plex"
                 )
+        if live_candidates:
+            result.live_candidates_cancelled = cancel_live_cleanup_candidates(live_candidates)
 
     cache_keys_to_remove = []
     eligible_title_keys = set()
@@ -385,7 +430,9 @@ async def cleanup_title_orphans(
         if cached_media_type(key, entry) not in safe_library_types or key in valid_cache_keys or not authorized(key, entry):
             continue
         record = candidate_record(key, entry, reason="media is absent from the authoritative Plex inventory")
-        if str(record.get("rating_key")) in cleanup_exceptions:
+        if str(record.get("rating_key")) in cleanup_exceptions or live_title(
+            record["media_type"], record.get("rating_key"), record.get("title"), record.get("year")
+        ):
             continue
         disabled = disabled_outputs.get((key, None))
         if disabled:
@@ -401,7 +448,7 @@ async def cleanup_title_orphans(
     for meta in safe_metadata:
         if normalize_library_type(meta.get("library_type")) != "tv":
             continue
-        if not (run_metadata or run_season):
+        if not (run_metadata or run_season) or not has_child_inventory(meta):
             continue
         cache_key = cache_key_for_meta(meta)
         cache_entry = cache.get(cache_key)
@@ -471,14 +518,12 @@ async def cleanup_title_orphans(
                 result.cache_entries += 1
                 log_cleanup_event("cleanup_dry_run", description="cache entry", path=key)
             return
-        changed = False
         for key in cache_keys_to_remove:
             if key in cache and key not in held_titles:
                 identity = _cache_identity(key, cache.get(key))
                 del cache[key]
                 result.cache_entries += 1
                 record_title(identity, removal_type="cache", title_removed=True)
-                changed = True
                 log_cleanup_event("cleanup_removed_cache_entry", key=key)
                 record = title_candidate_records.get(key) or candidate_record(
                     key, None, reason="confirmed stale title"
@@ -500,7 +545,6 @@ async def cleanup_title_orphans(
                 removed_seasons.add((*identity, str(removal["season"])))
                 record_title(identity, removal_type="cache")
             result.cache_entries += 1
-            changed = True
             log_cleanup_event(
                 "cleanup_removed_orphaned_season_cache",
                 show=removal["show"],
@@ -513,8 +557,6 @@ async def cleanup_title_orphans(
                 reason="confirmed absent from Plex",
             )
             complete_cleanup_candidate(removal["candidate_key"])
-        if changed:
-            mark_cache_dirty()
 
     def apply_cache_changes():
         try:
@@ -557,11 +599,13 @@ async def cleanup_title_orphans(
                 primary_key = eligible_records[0]["cache_key"]
                 scope = partial_scopes.get(cached_media_type(primary_key, cache[primary_key]))
                 if scope and any(resolved_path.is_relative_to(root.resolve(strict=False)) for root in scope.protected_dirs):
+                    record_asset_cleanup(path, eligible_records, "protected_output")
                     result.assets_preserved += 1
                     continue
                 if not plex_roots or not any(
                     resolved_path.is_relative_to(root) for root in plex_roots
                 ):
+                    record_asset_cleanup(path, eligible_records, "protected_output")
                     result.assets_preserved += 1
                     continue
                 enabled = (
@@ -576,14 +620,17 @@ async def cleanup_title_orphans(
                     if record.get("checksum")
                 }
                 if path.is_symlink() or not checksums:
+                    record_asset_cleanup(path, eligible_records, "protected_output")
                     result.assets_preserved += 1
                     continue
                 try:
                     actual_checksum = await asyncio.to_thread(sha256_file, path)
                 except OSError:
+                    record_asset_cleanup(path, eligible_records, "protected_output")
                     result.assets_preserved += 1
                     continue
                 if actual_checksum not in checksums:
+                    record_asset_cleanup(path, eligible_records, "protected_output")
                     result.assets_preserved += 1
                     continue
                 if dry_run:
@@ -610,6 +657,7 @@ async def cleanup_title_orphans(
                         season_number=primary.get("season"),
                         checksum=actual_checksum,
                     )
+                    record_asset_cleanup(path, eligible_records, "removed")
                     log_cleanup_event(
                         "cleanup_removing_asset",
                         description="Plex managed artwork",
@@ -694,6 +742,11 @@ async def cleanup_title_orphans(
                     identity = extract_title_year(yaml_key)
                     scope = partial_scopes.get(file_media_type)
                     owners = owners_by_identity.get((file_media_type, identity), [])
+                    lookup_title = re.sub(r" \[.*\]$", "", yaml_key)
+                    if live_title(file_media_type, None, *extract_title_year(lookup_title)) or any(
+                        (file_media_type, cached_rating_key(key, cache[key])) in live_keys for key in owners
+                    ):
+                        continue
                     if scope and (
                         len(owners) != 1 or owners[0] in valid_cache_keys
                         or not authorized(owners[0], cache[owners[0]])
@@ -744,7 +797,7 @@ async def cleanup_title_orphans(
                             continue
                     if not plex_meta or normalize_library_type(
                         plex_meta.get("library_type")
-                    ) != "tv":
+                    ) != "tv" or not has_child_inventory(plex_meta):
                         continue
                     identity = (
                         plex_meta.get("title"),
@@ -992,6 +1045,7 @@ async def cleanup_title_orphans(
                 result.assets_skipped += 1
                 return
             if path.is_symlink():
+                record_asset_cleanup(path, eligible_records, "protected_output")
                 result.assets_preserved += 1
                 log_cleanup_event(
                     "cleanup_preserving_modified_asset",
@@ -1006,6 +1060,7 @@ async def cleanup_title_orphans(
                 if record.get("checksum")
             }
             if not expected_checksums:
+                record_asset_cleanup(path, eligible_records, "protected_output")
                 result.assets_preserved += 1
                 log_cleanup_event(
                     "cleanup_preserving_modified_asset",
@@ -1017,6 +1072,7 @@ async def cleanup_title_orphans(
             try:
                 current_checksum = await asyncio.to_thread(sha256_file, path)
             except OSError as error:
+                record_asset_cleanup(path, eligible_records, "protected_output")
                 result.assets_preserved += 1
                 log_cleanup_event(
                     "cleanup_preserving_modified_asset",
@@ -1026,6 +1082,7 @@ async def cleanup_title_orphans(
                 )
                 return
             if current_checksum not in expected_checksums:
+                record_asset_cleanup(path, eligible_records, "protected_output")
                 result.assets_preserved += 1
                 log_cleanup_event(
                     "cleanup_preserving_modified_asset",
@@ -1054,6 +1111,7 @@ async def cleanup_title_orphans(
                         season_number=primary.get("season"),
                         checksum=current_checksum,
                     )
+                    record_asset_cleanup(path, eligible_records, "removed")
                     deleted_dirs.add(_path_key(path.parent))
                     log_cleanup_event(
                         "cleanup_removing_asset", description=description, path=path

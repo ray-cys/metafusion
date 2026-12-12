@@ -443,3 +443,19 @@ def test_plex_reporter_queues_value_free_provenance():
     )
     dry.provenance_entries = reporter.provenance_entries
     assert dry.queue_provenance({}) == 0
+
+
+def test_provenance_batches_across_item_lookup_limit(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    with closing(state_db._connect(path, writable=True)) as db, db:
+        db.executemany(
+            "INSERT INTO media_state(cache_key,payload) VALUES(?, '{}')",
+            [(f"movie:plex:{key}",) for key in range(501)],
+        )
+    records = [
+        {"cache_key": f"movie:plex:{key}", "target": "kometa_yaml", "field_path": field}
+        for key in range(502) for field in ("summary", "studio")
+    ]
+    assert state_db.save_metadata_provenance(records, path=path) == 1002
+    assert state_db.save_metadata_provenance(records, path=path) == 0
+    assert not state_db.load_metadata_provenance(cache_keys=["movie:plex:501"], path=path)

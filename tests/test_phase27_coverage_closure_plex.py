@@ -288,6 +288,15 @@ def test_plex_metadata_child_failure_rollback_failure_and_retry_exhaustion(monke
     result = plex_metadata._apply_candidate(item, {"root": {}}, config, {}, reporter)
     assert result["failures"] == 1
 
+    from helper.logging import capture_item_notices
+
+    with capture_item_notices() as notices:
+        result = plex_metadata._apply_candidate(item, {"root": {}}, config, {}, reporter)
+    assert result["failures"] == 1
+    assert list(notices) == [(
+        "error", "Plex metadata API failures", ("Plex metadata write failed for item", "Error type: RuntimeError"),
+    )]
+
     monkeypatch.setattr(
         plex_metadata,
         "_apply_object",

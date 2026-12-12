@@ -10,6 +10,7 @@ from aiolimiter import AsyncLimiter
 
 from helper.concurrency import CircuitOpenError, runtime_slot
 from helper.config import CACHE_DIR
+from helper.extraction import outcome
 from helper.logging import log_fanart_event, redact_secrets
 from helper.performance import tracker_for
 from helper.provider_credentials import fanart_project_api_key
@@ -109,20 +110,25 @@ async def fanart_api_request(
     _coalesced_owner=False,
 ):
     """Return one value-safe Fanart.tv response, or ``None`` on absence/outage."""
+    lookup = f"fanart/{resource_type}/{resource_id}"
+    def absent(reason="provider_unavailable"):
+        outcome(config, lookup, reason)
+        return None
+
     key = fanart_project_api_key()
     loop = asyncio.get_running_loop()
     if not key:
         if loop not in _missing_key_logged:
             _missing_key_logged.add(loop)
             log_fanart_event("fanart_disabled")
-        return None
+        return absent("disabled")
     if loop in _authorization_disabled or session is None:
-        return None
+        return absent()
 
     resource_type = "tv" if str(resource_type).lower() == "tv" else "movies"
     resource_id = str(resource_id or "").strip()
     if not resource_id.isdigit():
-        return None
+        return absent()
     url = f"{BASE_URL}/{resource_type}/{resource_id}"
     cache_identity = hashlib.sha256(
         f"v3.2:{resource_type}:{resource_id}".encode("utf-8")
@@ -142,12 +148,13 @@ async def fanart_api_request(
                 resource_type=resource_type,
                 resource_id=resource_id,
             )
-            return None
+            return absent("source_empty")
         log_fanart_event(
             "fanart_cache_hit",
             resource_type=resource_type,
             resource_id=resource_id,
         )
+        outcome(config, lookup)
         return cached
 
     if not _coalesced_owner:
@@ -219,7 +226,7 @@ async def fanart_api_request(
                                     resource_id=resource_id,
                                     error=f"unexpected content type {content_type}",
                                 )
-                                return None
+                                return absent()
                             try:
                                 payload = json.loads(
                                     (await _read_limited(response, max_bytes)).decode(
@@ -233,7 +240,7 @@ async def fanart_api_request(
                                     resource_id=resource_id,
                                     error=redact_secrets(error, key),
                                 )
-                                return None
+                                return absent()
                             except ValueError as error:
                                 event = (
                                     "fanart_response_too_large"
@@ -247,8 +254,7 @@ async def fanart_api_request(
                                 if event == "fanart_invalid_response":
                                     values["error"] = redact_secrets(error, key)
                                 log_fanart_event(event, **values)
-                                return None
-                                return None
+                                return absent()
                             if not isinstance(payload, dict):
                                 log_fanart_event(
                                     "fanart_invalid_response",
@@ -256,7 +262,7 @@ async def fanart_api_request(
                                     resource_id=resource_id,
                                     error="response root is not an object",
                                 )
-                                return None
+                                return absent()
                             if cache:
                                 fanart_response_cache[cache_identity] = payload
                             log_fanart_event(
@@ -264,6 +270,7 @@ async def fanart_api_request(
                                 resource_type=resource_type,
                                 resource_id=resource_id,
                             )
+                            outcome(config, lookup)
                             return payload
                         if response.status == 404:
                             if cache:
@@ -285,14 +292,14 @@ async def fanart_api_request(
                                 resource_type=resource_type,
                                 resource_id=resource_id,
                             )
-                            return None
+                            return absent("source_empty")
                         if response.status in {401, 403}:
                             concurrency.failure(
                                 "authorization_error", immediate_open=True, cooldown=300
                             )
                             _authorization_disabled.add(loop)
                             log_fanart_event("fanart_authorization_failed")
-                            return None
+                            return absent()
                         if response.status == 429:
                             try:
                                 retry_after = min(
@@ -319,7 +326,7 @@ async def fanart_api_request(
                                 retries=retries,
                                 error=f"HTTP {response.status}",
                             )
-                            return None
+                            return absent()
             if rate_limit_waited and attempt < retries:
                 await asyncio.sleep(retry_after)
                 continue
@@ -329,7 +336,7 @@ async def fanart_api_request(
             log_fanart_event(
                 "fanart_circuit_open", retry_after=error.retry_after
             )
-            return None
+            return absent()
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -356,7 +363,7 @@ async def fanart_api_request(
         resource_type=resource_type,
         resource_id=resource_id,
     )
-    return None
+    return absent()
 
 
 def _normalize_candidate(record, *, asset_type):
@@ -422,12 +429,13 @@ async def fanart_artwork_candidates(
         return []
     records = response.get(key, [])
     if not isinstance(records, list):
+        outcome(config, f"fanart/{'tv' if is_tv else 'movies'}/{resource_id}", "provider_unavailable")
         return []
     normalized = []
     for record in records:
-        if asset_type == "season" and str(record.get("season")) != str(
+        if asset_type == "season" and (not isinstance(record, dict) or str(record.get("season")) != str(
             int(season_number or 0)
-        ):
+        )):
             continue
         candidate = _normalize_candidate(record, asset_type=asset_type)
         if candidate is not None:

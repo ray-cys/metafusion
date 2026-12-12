@@ -1,13 +1,28 @@
 """Private SQLite state for the Formula 1 extension."""
 
 import json
+import logging
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+from helper.migration_snapshot import migration_snapshot
+
+SCHEMA_VERSION = 2
 FILE_MODE = 0o664
+
+EPISODE_CHECK_PROVIDER = "local_episode_artwork"
+EPISODE_CHECK_TTL_HOURS = 168
+_CACHE_UPSERT = """INSERT INTO provider_cache(provider, cache_key, payload, fetched_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(provider, cache_key) DO UPDATE SET
+                     payload=excluded.payload, fetched_at=excluded.fetched_at,
+                     expires_at=excluded.expires_at"""
+
+
+def verification_artwork_key(item):
+    return f"{item.get('child_key') or ''}/{item['asset_type']}"
 
 
 def utc_now():
@@ -24,6 +39,8 @@ class Formula1State:
     def __init__(self, path):
         memory = str(path) == ":memory:"
         self.path = Path(path)
+        self._episode_checks = {}
+        self.episode_checksum_reuses = 0
         if not memory:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         existed = False if memory else self.path.exists()
@@ -37,6 +54,10 @@ class Formula1State:
             self.connection.row_factory = sqlite3.Row
             self.connection.execute("PRAGMA busy_timeout = 10000")
             self.connection.execute("PRAGMA journal_mode = WAL")
+            if existed and self.connection.execute("SELECT 1 FROM sqlite_master WHERE name='schema_info'").fetchone():
+                previous = self.connection.execute("SELECT version FROM schema_info").fetchone()
+                if previous and previous[0] == 1:
+                    migration_snapshot(self.connection, self.path, 1, "SELECT version FROM schema_info")
             self._initialize()
         except Formula1StateError:
             self.connection.close()
@@ -53,6 +74,7 @@ class Formula1State:
         with self.connection:
             self.connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS inventory_acceptance(scope TEXT PRIMARY KEY, token TEXT);
                 CREATE TABLE IF NOT EXISTS schema_info (
                     version INTEGER NOT NULL
                 );
@@ -123,6 +145,13 @@ class Formula1State:
                     created_at TEXT NOT NULL,
                     UNIQUE(logical_key, trigger_round, source)
                 );
+                CREATE TABLE IF NOT EXISTS library_binding (
+                    id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL, names TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS championship_outputs (
+                    year INTEGER PRIMARY KEY, scope TEXT NOT NULL, rating_key TEXT NOT NULL,
+                    metadata_dir TEXT NOT NULL, yaml_digest TEXT, missing_since TEXT, missing_scans INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS show_bindings (
                     season_year INTEGER PRIMARY KEY,
                     plex_rating_key TEXT NOT NULL,
@@ -179,13 +208,47 @@ class Formula1State:
                 self.connection.execute(
                     "INSERT INTO schema_info(version) VALUES (?)", (SCHEMA_VERSION,)
                 )
+            elif int(row["version"]) == 1:
+                self.connection.execute("UPDATE schema_info SET version=?", (SCHEMA_VERSION,))
             elif int(row["version"]) != SCHEMA_VERSION:
                 raise Formula1StateError(
                     f"Unsupported Formula 1 state schema {row['version']}; expected {SCHEMA_VERSION}"
                 )
 
+    def load_preview(self, path):
+        """Copy existing state into the in-memory dry run without migrating the live file."""
+        if Path(path).is_file():
+            source = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                source.backup(self.connection)
+            finally:
+                source.close()
+            self._initialize()
+
     def close(self):
+        if self._episode_checks:
+            try:
+                with self.connection:
+                    self.connection.executemany(_CACHE_UPSERT, (
+                        (EPISODE_CHECK_PROVIDER, key, json.dumps(payload), checked.isoformat(),
+                         (checked + timedelta(hours=EPISODE_CHECK_TTL_HOURS)).isoformat())
+                        for key, (checked, payload) in self._episode_checks.items()
+                    ))
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning("[Formula 1] Episode artwork checksum cache could not be saved")
         self.connection.close()
+
+    def episode_checksum_proof(self, logical_key):
+        in_run = self._episode_checks.get(logical_key)
+        if in_run:
+            return in_run[1]
+        try:
+            return self.cache_get(EPISODE_CHECK_PROVIDER, logical_key)
+        except (sqlite3.Error, ValueError):
+            return None
+
+    def remember_episode_checksum(self, logical_key, proof):
+        self._episode_checks[logical_key] = (utc_now(), proof)
 
     def cache_get(self, provider, key, *, allow_expired=False, now=None):
         row = self.connection.execute(
@@ -205,11 +268,7 @@ class Formula1State:
         expires = current + timedelta(hours=float(ttl_hours))
         with self.connection:
             self.connection.execute(
-                """INSERT INTO provider_cache(provider, cache_key, payload, fetched_at, expires_at)
-                   VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT(provider, cache_key) DO UPDATE SET
-                     payload=excluded.payload, fetched_at=excluded.fetched_at,
-                     expires_at=excluded.expires_at""",
+                _CACHE_UPSERT,
                 (
                     provider,
                     key,
@@ -261,8 +320,11 @@ class Formula1State:
             )
 
     def remove_artwork(self, logical_key):
+        self._episode_checks.pop(logical_key, None)
         with self.connection:
             self.connection.execute("DELETE FROM artwork_state WHERE logical_key=?", (logical_key,))
+            self.connection.execute("DELETE FROM provider_cache WHERE provider=? AND cache_key=?",
+                                    (EPISODE_CHECK_PROVIDER, logical_key))
 
     def show_rotation(self, logical_key):
         row = self.connection.execute(
@@ -543,6 +605,22 @@ class Formula1State:
     ):
         current = now or utc_now()
         due_at = current + timedelta(hours=float(delay_hours))
+        previous = self.connection.execute(
+            "SELECT plex_rating_key, payload, due_at FROM application_verification_queue WHERE season_year=?",
+            (int(season_year),),
+        ).fetchone()
+        fresh = [dict(item, due_at=due_at.isoformat()) for item in payload.get("artwork", [])]
+        payload = {**payload, "artwork": fresh, "metadata_due": due_at.isoformat()}
+        if previous and previous["plex_rating_key"] == str(rating_key):
+            pending = json.loads(previous["payload"])
+            identities = {verification_artwork_key(item) for item in fresh}
+            payload["artwork"] = fresh + [
+                {**item, "due_at": item.get("due_at", previous["due_at"])}
+                for item in pending.get("artwork", [])
+                if verification_artwork_key(item) not in identities
+            ]
+            payload["unmatched_keys"] = sorted(set(pending.get("unmatched_keys", [])) - identities)
+            due_at = min(due_at, datetime.fromisoformat(previous["due_at"]))
         with self.connection:
             self.connection.execute(
                 """INSERT INTO application_verification_queue(
@@ -574,6 +652,13 @@ class Formula1State:
             value["payload"] = json.loads(value["payload"])
             values.append(value)
         return values
+
+    def save_application_verification_progress(self, season_year, payload, due_at):
+        with self.connection:
+            self.connection.execute(
+                "UPDATE application_verification_queue SET payload=?, due_at=? WHERE season_year=?",
+                (json.dumps(payload, sort_keys=True), due_at, int(season_year)),
+            )
 
     def complete_application_verification(self, season_year):
         with self.connection:

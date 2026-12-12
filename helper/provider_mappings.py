@@ -134,15 +134,6 @@ def resolve_split_series_mapping(
     return None
 
 
-def split_series_season_sources(
-    config=None, *, tmdb_id=None, tvdb_id=None, imdb_id=None
-):
-    mapping = resolve_split_series_mapping(
-        config or {}, tmdb_id=tmdb_id, tvdb_id=tvdb_id, imdb_id=imdb_id
-    )
-    return copy.deepcopy(mapping.get("seasons", {})) if mapping else {}
-
-
 def _episode_pair(value):
     if isinstance(value, str):
         match = EPISODE_KEY.match(value.strip())
@@ -163,8 +154,16 @@ def _episode_pair(value):
     return None
 
 
-def resolve_episode_overrides(
-    config, *, tmdb_id=None, tvdb_id=None, imdb_id=None
+def resolve_episode_overrides(config, **ids):
+    return _episode_rules(config, **ids)
+
+
+def reviewed_episode_bindings(config, **ids):
+    return _episode_rules(config, reviewed=True, **ids)
+
+
+def _episode_rules(
+    config, *, tmdb_id=None, tvdb_id=None, imdb_id=None, reviewed=False
 ):
     """Return Plex episode -> TMDb episode overrides for one show."""
     configured = config.get("tmdb", {}).get("episode_overrides", {})
@@ -193,7 +192,10 @@ def resolve_episode_overrides(
         source_pair = _episode_pair(source)
         target_pair = _episode_pair(target)
         if source_pair and target_pair:
-            normalized[source_pair] = target_pair
+            if not reviewed:
+                normalized[source_pair] = target_pair
+            elif isinstance(target, dict) and "review" in target:
+                normalized[source_pair] = target["review"]
     return normalized
 
 
@@ -285,6 +287,13 @@ def validate_provider_mapping_config(tmdb_config):
                         "equivalent season/episode mapping"
                     )
                     continue
+                if isinstance(target, dict) and "review" in target:
+                    review = target["review"]
+                    if not isinstance(review, dict) or any(
+                        not str(review.get(field) or "").strip()
+                        for field in ("rating_key", "plex_tmdb_id", "tmdb_id", "title", "air_date")
+                    ):
+                        errors.append(f"{prefix}.{source}.review requires rating_key, plex_tmdb_id, tmdb_id, title and air_date")
                 previous_source = targets.setdefault(target_pair, source_pair)
                 if previous_source != source_pair:
                     errors.append(

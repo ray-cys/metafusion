@@ -381,9 +381,11 @@ def test_logging_setup_system_checks_and_full_summaries(monkeypatch, tmp_path):
         feature_flags=flags,
     )
 
-    assert "Season poster result | Evaluated: 1 | Downloaded: 0" in (
-        run_log.read_text(encoding="utf-8")
-    )
+    text = run_log.read_text(encoding="utf-8")
+    assert any(line.strip("| ") == "Artwork · This run" for line in text.splitlines())
+    assert any(line.strip("| ").split() == ["TV", "Shows", "2", "0", "0", "0", "0"] for line in text.splitlines())
+    assert "TV Shows / season posters" not in text
+    assert {"Dry run", "Completed", "Files written: 0"} <= {line.strip("| ") for line in text.splitlines()}
     logging_module.finish_run_file_logging(config, logger, run_handler)
     for handler in list(logger.handlers):
         handler.close()

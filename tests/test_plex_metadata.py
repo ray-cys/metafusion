@@ -556,7 +556,9 @@ def test_reporter_empty_report_retention_and_run_lifecycle(tmp_path, monkeypatch
     config["output"] = {"report_retention": 1}
     reports = tmp_path / "reports"
     reports.mkdir()
-    stale = reports / "plex-metadata-old.txt"
+    personal = reports / "plex-metadata-old.txt"
+    personal.write_text("personal notes", encoding="utf-8")
+    stale = reports / "plex-metadata-20200101-120000.txt"
     stale.write_text("old", encoding="utf-8")
 
     reporter = begin_plex_metadata_run(config)
@@ -568,6 +570,7 @@ def test_reporter_empty_report_retention_and_run_lifecycle(tmp_path, monkeypatch
     assert "no eligible metadata fields" in contents
     assert "No items required metadata changes" in contents
     assert not stale.exists()
+    assert personal.read_text() == "personal notes"
     replacement = get_plex_metadata_reporter(config)
     assert replacement is not reporter
     plex_metadata_module._reporter = None
@@ -709,3 +712,25 @@ def test_apply_plex_metadata_noop_when_disabled():
     assert asyncio.run(
         apply_plex_metadata(EditableItem(), {"root": {}}, config, identity())
     ) == {"writes": 0, "failures": 0}
+
+
+def test_scoped_plex_episode_updates_only_count_episodes_and_keep_other_ownership(tmp_path, monkeypatch):
+    monkeypatch.setattr(state_db, "STATE_DATABASE", tmp_path / "db.sqlite3")
+    config = plex_config()
+    episode = EditableItem(index=1, summary="")
+    next_episode = EditableItem(index=2, summary="")
+    season = EditableItem(index=1, summary="", episodes=lambda: [episode, next_episode])
+    show = EditableItem(summary="", seasons=lambda: [season])
+    candidate = {
+        "root": {"fields": {"summary": "Do not write"}},
+        "seasons": {1: {"fields": {"summary": "Do not write"}, "episodes": {1: {"fields": {"summary": "TMDb"}}}}},
+        "_episode_scope_only": True, "_count_episode_writes": True,
+    }
+    result = asyncio.run(apply_plex_metadata(show, candidate, config, identity()))
+    assert result == {"writes": 1, "episode_writes": 1, "failures": 0}
+    assert episode.summary == "TMDb" and show.summary == season.summary == next_episode.summary == ""
+    config["runtime"] = {"plex_retries": 1}
+    monkeypatch.setattr(plex_metadata_module, "_apply_candidate",
+                        lambda *_args: {"writes": 1, "episode_writes": 1, "failures": 1})
+    result = asyncio.run(apply_plex_metadata(show, candidate, config, identity()))
+    assert result == {"writes": 1, "episode_writes": 1, "failures": 1}

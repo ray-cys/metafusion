@@ -79,9 +79,7 @@ def test_cleanup_reconciles_yaml_cache_and_specials_with_complete_inventory(
             "seasons": {"0": {}, "1": {}},
         },
     }
-    dirty = []
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: dirty.append(True))
     inventory = {
         "movie": {
             "library_type": "movie",
@@ -114,7 +112,6 @@ def test_cleanup_reconciles_yaml_cache_and_specials_with_complete_inventory(
     ) == {1}
     assert set(cache) == {"movie:Keep Movie:2020", "tv:Keep Show:2021"}
     assert set(cache["tv:Keep Show:2021"]["seasons"]) == {"0"}
-    assert dirty
     assert removed.titles == 1
     assert removed.seasons == 1
     assert removed.episodes == 1
@@ -152,7 +149,6 @@ def test_cleanup_removes_only_cache_managed_assets_and_empty_directory(
         }
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     removed = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -183,7 +179,6 @@ def test_cleanup_preserves_asset_confirmed_by_current_run(monkeypatch, tmp_path)
         }
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -305,7 +300,6 @@ def test_cleanup_asset_permission_failure_is_recoverable(monkeypatch, tmp_path):
         return original_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
     monkeypatch.setattr(Path, "unlink", guarded_unlink)
 
     with pytest.raises(
@@ -365,7 +359,6 @@ def test_cleanup_waits_for_all_asset_results_before_failure_summary(
         return original_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
     monkeypatch.setattr(Path, "unlink", guarded_unlink)
 
     with pytest.raises(cleanup_module.CleanupError) as raised:
@@ -406,7 +399,6 @@ def test_cleanup_preserves_managed_path_replaced_by_symlink(
         }
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -456,7 +448,6 @@ def test_cleanup_removes_orphaned_season_poster_from_valid_show(
         }
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -501,7 +492,6 @@ def test_cleanup_preserves_manually_replaced_artwork(monkeypatch, tmp_path):
         }
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -539,7 +529,6 @@ def test_cleanup_preserves_legacy_managed_artwork_without_checksum(
         }
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -583,7 +572,6 @@ def test_cleanup_scopes_same_named_asset_directories_by_media_type(
         },
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -648,9 +636,7 @@ def test_cleanup_aborts_before_writes_for_incomplete_episode_inventory(
     monkeypatch, tmp_path
 ):
     cache = {"tv:Old Show:2000": {"media_type": "tv"}}
-    dirty = []
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: dirty.append(True))
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -670,7 +656,6 @@ def test_cleanup_aborts_before_writes_for_incomplete_episode_inventory(
 
     assert result.skipped_reason == "Plex season/episode inventory was incomplete"
     assert cache == {"tv:Old Show:2000": {"media_type": "tv"}}
-    assert dirty == []
 
 
 def test_cleanup_plex_mode_removes_only_stale_cache_and_no_yaml(monkeypatch, tmp_path):
@@ -683,7 +668,6 @@ def test_cleanup_plex_mode_removes_only_stale_cache_and_no_yaml(monkeypatch, tmp
         "tv:Keep Show:2020": {"media_type": "tv"},
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     asyncio.run(
         cleanup_module.cleanup_title_orphans(

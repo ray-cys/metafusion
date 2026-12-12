@@ -4,10 +4,15 @@ import os
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import requests
+from plexapi.exceptions import PlexApiException
+from plexapi.library import ShowSection
 from plexapi.server import PlexServer
 
 from helper.concurrency import CircuitOpenError, runtime_slot
+from helper.episode_identity import plex_episode_layout_evidence
 from helper.logging import log_plex_event, redact_secrets
 from helper.plex_paths import translate_plex_path
 
@@ -299,6 +304,24 @@ def get_plex_country(code):
     return PLEX_COUNTRY_OVERRIDES.get(code) or ISO_COUNTRY_NAMES.get(code) or code
 
 
+async def read_library_order(section):
+    try:
+        settings = await asyncio.to_thread(section.settings)
+        return next((s.value for s in settings if s.id in {"showOrdering", "episodeOrdering"}), None)
+    except (AttributeError, OSError, requests.RequestException, PlexApiException):
+        return None
+
+
+def show_ordering(item):
+    data = getattr(item, "_data", None)
+    pref = data.find(".//Setting[@id='showOrdering']") if data is not None else None
+    value = (pref.get("value") if pref is not None else data.get("showOrdering")) if data is not None else (
+        getattr(item, "showOrdering", None) or getattr(item, "episodeOrdering", None)
+        or getattr(item, "episodeOrder", None)
+    )
+    return None if value in (None, "", "default", "-1") else str(value)
+
+
 def _external_ids(item):
     """Read modern and legacy Plex agent GUID formats."""
     values = []
@@ -418,6 +441,13 @@ def connect_plex_library(config, selected_libraries=None, plex=None):
                 time.sleep(retry_delay * attempt)
     else:
         raise RuntimeError("Unable to retrieve Plex libraries") from last_error
+
+    from extensions.formula1.config import formula1_requested
+    from extensions.formula1.routing import select_sports_library
+    from helper.config import BASE_CONFIG_DIR
+
+    if formula1_requested(config):
+        selected_libraries = select_sports_library(config, sections, selected_libraries, BASE_CONFIG_DIR)
 
     libraries = [
         {
@@ -579,6 +609,14 @@ def _library_total(section):
         return None
 
 
+def plex_listed_edition(item):
+    """Read an edition already present in a Plex listing without a detail reload."""
+    fields = vars(item)
+    data = fields.get("_data")
+    listed_edition = (data.get("editionTitle") or data.get("edition")) if data is not None else None
+    return listed_edition or fields.get("editionTitle") or fields.get("edition")
+
+
 def plex_inventory_record(item):
     """Keep only fields needed for cross-library identity reconciliation."""
     ids = _external_ids(item)
@@ -587,21 +625,59 @@ def plex_inventory_record(item):
         media_type = "tv"
     elif media_type == "movies":
         media_type = "movie"
+    movie_dirs = {str(Path(part.file).parent) for media in getattr(item, "media", []) or []
+                  for part in getattr(media, "parts", []) or [] if getattr(part, "file", None)} if media_type == "movie" else set()
+    attributes = vars(item)
+    updated_at = attributes.get("updatedAt")
     return {
+        **({"movie_dir": next(iter(movie_dirs))} if len(movie_dirs) == 1 else {}),
         "rating_key": (
             None
             if getattr(item, "ratingKey", None) is None
             else str(item.ratingKey)
         ),
+        "planning": {
+            "updatedAt": str(updated_at) if updated_at is not None else None,
+            "childCount": attributes.get("childCount"),
+            "seasonCount": attributes.get("seasonCount"),
+            "leafCount": attributes.get("leafCount"),
+            "showOrdering": show_ordering(item),
+        },
         "title": getattr(item, "title", None),
         "year": getattr(item, "year", None),
         "media_type": media_type,
-        "edition": getattr(item, "editionTitle", None)
-        or getattr(item, "edition", None),
+        "edition": plex_listed_edition(item),
         "tmdb_id": ids.get("tmdb"),
         "tvdb_id": ids.get("tvdb"),
         "imdb_id": ids.get("imdb"),
     }
+
+
+def plex_planning_item(record):
+    """Expose only the fields needed to plan work from a discovery record."""
+    return SimpleNamespace(
+        ratingKey=record["rating_key"], title=record["title"], year=record["year"],
+        type="show" if record["media_type"] == "tv" else record["media_type"],
+        editionTitle=record["edition"],
+        guids=tuple(f"{name}://{record[name + '_id']}" for name in ("tmdb", "imdb", "tvdb") if record[name + "_id"]),
+        **record["planning"],
+    )
+
+
+async def load_selected_plex_items(section, wanted, runtime):
+    """Read full Plex objects in bounded batches, in the requested key order."""
+    result = []
+    for offset in range(0, len(wanted), 100):
+        batch = [int(key) for key in wanted[offset:offset + 100]]
+        result.extend(await plex_operation(
+            lambda batch=batch: section._server.fetchItems(batch, params={"includeGuids": 1, "includePreferences": 1}),
+            runtime,
+            description=f"Load selected titles for {section.title}",
+        ))
+    by_key = {str(item.ratingKey): item for item in result}
+    if len(result) != len(wanted) or set(by_key) != set(wanted):
+        raise RuntimeError(f"Plex selected inventory for {section.title} changed during loading")
+    return [by_key[key] for key in wanted]
 
 
 async def load_plex_library_inventory(section, runtime=None, *, records_only=False):
@@ -630,16 +706,19 @@ async def load_plex_library_inventory(section, runtime=None, *, records_only=Fal
     seen_rating_keys = set()
     results = []
 
+    def page_items(start):
+        paging = {"container_start": start, "container_size": page_size, "maxresults": page_size}
+        if isinstance(section, ShowSection):
+            return section.fetchItems(
+                f"/library/sections/{section.key}/all?type=2&includeGuids=1&includePreferences=1",
+                **paging,
+            )
+        return section.all(**paging)
+
     while True:
         if supports_paging:
             page = await plex_operation(
-                lambda start=offset: list(
-                    section.all(
-                        container_start=start,
-                        container_size=page_size,
-                        maxresults=page_size,
-                    )
-                ),
+                lambda start=offset: list(page_items(start)),
                 runtime,
                 description=(
                     f"List library {library_name} page starting at {offset}"
@@ -726,7 +805,10 @@ async def get_plex_metadata(
     try:
         item_key = getattr(item, 'ratingKey', id(item))
         if item_key in _plex_cache:
-            return _plex_cache[item_key]
+            cached = _plex_cache[item_key]
+            if cached.get("library_type") in {"tv", "show"} and "_library_order" in _plex_config:
+                cached["episode_ordering"] = show_ordering(item) or _plex_config["_library_order"]
+            return cached
     except Exception as e:
         log_plex_event("plex_failed_extract_item_id", title=title, year=year, error=e)
 
@@ -744,8 +826,14 @@ async def get_plex_metadata(
     title_year = f"{title} ({year})" if title and year else None
     ratingKey = getattr(item, "ratingKey", None)
 
+    tmdb_ids = []
     try:
         ids = _external_ids(item)
+        if library_type in {"tv", "show"}:
+            tmdb_ids = list(dict.fromkeys(
+                match.group(1) for guid in getattr(item, "guids", []) or []
+                if (match := re.search(r"(?:tmdb|themoviedb)(?:://|/)(\d+)", str(getattr(guid, "id", guid)), re.I))
+            ))
         tmdb_id = ids["tmdb"]
         imdb_id = ids["imdb"]
         tvdb_id = ids["tvdb"]
@@ -801,6 +889,7 @@ async def get_plex_metadata(
     season_path_errors = {}
     seasons = []
     episodes = []
+    child_inventory_complete = True
     if library_type in ("show", "tv") or hasattr(item, "episodes"):
         try:
             if item_key in _episode_cache:
@@ -851,6 +940,7 @@ async def get_plex_metadata(
                     "ambiguous artwork destination"
                 )
         except Exception as e:
+            child_inventory_complete = False
             log_plex_event(
                 "plex_failed_extract_show_path",
                 title=title,
@@ -858,6 +948,8 @@ async def get_plex_metadata(
                 error=e,
             )
     
+    episode_ordering = show_ordering(item) or _plex_config.get("_library_order")
+    episode_evidence = {}
     seasons_episodes = None
     plex_season_artwork = {}
     plex_seasons = set()
@@ -878,12 +970,21 @@ async def get_plex_metadata(
                 if season_number is None or episode_number is None:
                     continue
                 season_number = int(season_number)
+                episode_evidence[(season_number, int(episode_number))] = {
+                    "tmdb_id": _external_ids(episode)["tmdb"],
+                    "rating_key": getattr(episode, "ratingKey", None),
+                    "date": str(getattr(episode, "originallyAvailableAt", "") or "")[:10],
+                    "title": getattr(episode, "title", None),
+                    "updated_at": str(getattr(episode, "updatedAt", "") or ""),
+                    **plex_episode_layout_evidence(episode, episode_ordering),
+                }
                 plex_seasons.add(season_number)
                 seasons_episodes.setdefault(season_number, []).append(episode_number)
                 season_thumb = getattr(episode, "parentThumb", None)
                 if season_thumb and season_number not in plex_season_artwork:
                     plex_season_artwork[season_number] = str(season_thumb)
         except Exception as e:
+            child_inventory_complete = False
             log_plex_event("plex_failed_extract_seasons_episodes", title=title, year=year, error=e)
         missing_explicit_artwork = plex_seasons - set(plex_season_artwork)
         if hasattr(item, "seasons") and (not plex_seasons or missing_explicit_artwork):
@@ -914,6 +1015,7 @@ async def get_plex_metadata(
                             str(season_thumb),
                         )
             except Exception as e:
+                child_inventory_complete = False
                 log_plex_event(
                     "plex_failed_extract_seasons",
                     title=title,
@@ -938,6 +1040,8 @@ async def get_plex_metadata(
             )
         ),
         "edition_title": edition_title,
+        "episode_evidence": episode_evidence,
+        "plex_tmdb_ids": tmdb_ids,
         "plex_provider_tmdb_id": tmdb_id,
         "tmdb_id": tmdb_id,
         "identity_source": "plex_tmdb_guid" if tmdb_id else None,
@@ -950,16 +1054,14 @@ async def get_plex_metadata(
         "season_dirs": season_dirs,
         "season_path_errors": season_path_errors,
         "seasons_episodes": seasons_episodes,
+        "child_inventory_complete": child_inventory_complete,
         "plex_seasons": sorted(plex_seasons),
         "plex_artwork": {
             "poster": getattr(item, "thumb", None),
             "background": getattr(item, "art", None),
             "seasons": plex_season_artwork,
         },
-        "episode_ordering": (
-            getattr(item, "episodeOrdering", None)
-            or getattr(item, "episodeOrder", None)
-        ),
+        "episode_ordering": episode_ordering,
         "server_id": getattr(
             getattr(getattr(item, "librarySection", None), "_server", None),
             "machineIdentifier",

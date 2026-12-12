@@ -2,21 +2,26 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 import unicodedata
 import weakref
+from contextlib import nullcontext
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiolimiter import AsyncLimiter
 
 from helper.concurrency import CircuitOpenError, runtime_slot
 from helper.config import CACHE_DIR
+from helper.extraction import outcome, repair_sections
 from helper.logging import log_tmdb_event, redact_secrets
 from helper.performance import tracker_for
+from helper.provider_shape import protect_tmdb
 from helper.tmdb_cache import tmdb_response_cache
 
 _tmdb_limiter = None
 _tmdb_limiter_loop = None
 _CACHE_MISS = object()
+CHANGE_REFRESH_REUSE_SECONDS = 6 * 3600
 _NEGATIVE_STATUS_KEY = "__metafusion_negative_http_status__"
 _inflight_requests = weakref.WeakKeyDictionary()
 
@@ -28,10 +33,14 @@ def _change_refresh_requested(config, endpoint_or_url):
     parts = str(endpoint_or_url).strip("/").split("/")
     if len(parts) < 2 or parts[0] not in {"movie", "tv"}:
         return False
+    if parts[0] == "tv" and len(parts) > 2:
+        if parts[1] in config.get("_tmdb_top_level_change_ids", ()):
+            return False
+        scope = config.get("_tmdb_season_refresh")
+        if scope and parts[1] == scope[0] and len(parts) >= 4 and parts[2] == "season":
+            return parts[3] in scope[1]
     configured = config.get("_tmdb_refresh_ids", {})
-    return str(parts[1]) in {
-        str(value) for value in configured.get(parts[0], []) if value is not None
-    }
+    return parts[1] in configured.get(parts[0], ())
 
 
 def get_tmdb_limiter():
@@ -45,6 +54,7 @@ def get_tmdb_limiter():
 
 
 def begin_tmdb_cache(config):
+    config["_tmdb_refreshed_queries"] = set()
     cache_config = config.get("tmdb_cache", {})
     tmdb_response_cache.configure(
         CACHE_DIR / "tmdb_cache.sqlite3",
@@ -59,7 +69,11 @@ def begin_tmdb_cache(config):
 def flush_tmdb_cache():
     result = tmdb_response_cache.flush()
     stats = tmdb_response_cache.stats()
+    if tracker := tracker_for(None):
+        tracker.increment("tmdb_cache_expired_rows", stats.get("expired", 0))
+        tracker.increment("tmdb_cache_evicted_rows", stats.get("evictions", 0))
     log_tmdb_event("tmdb_cache_stats", **stats)
+    log_tmdb_event("tmdb_cache_removals", expired=stats.get("expired", 0), evictions=stats.get("evictions", 0))
     if stats.get("health") == "degraded":
         log_tmdb_event(
             "tmdb_cache_degraded",
@@ -131,19 +145,73 @@ def _redact_url(url):
         (parts.scheme, parts.netloc, parts.path, urlencode(redacted_query), parts.fragment)
     )
 
+
+def _query_hash(url, query):
+    key = f"{url}:{json.dumps(query, sort_keys=True)}"
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _positive_details(value):
+    return isinstance(value, dict) and bool(value) and _NEGATIVE_STATUS_KEY not in value
+
+
+def _cached_query(cache_hash, endpoint, refresh, refreshed, window):
+    reuse = bool(refresh and refreshed is not None and cache_hash in refreshed)
+    reason = None
+    recent = False
+    if window and not reuse:
+        stamp = window["previous"].get(cache_hash)
+        scope = "/".join(endpoint.split("/")[:2])
+        if not isinstance(stamp, (int, float)):
+            reason = "no_prior_refresh"
+        elif not 0 <= time.time() - stamp < CHANGE_REFRESH_REUSE_SECONDS:
+            reason = "outside_reuse_window"
+        elif window["evidence"].get(scope, 0) > stamp:
+            reason = "newer_provider_change"
+        elif stamp < window.get("day_start", 0) and scope not in window.get("verified", ()):
+            reason = "rollover_unverified"
+        else:
+            recent = True
+    if refresh and not (reuse or recent):
+        return _CACHE_MISS, False, False, reason
+    value = tmdb_response_cache.get(cache_hash, _CACHE_MISS)
+    if recent and not _positive_details(value):
+        return _CACHE_MISS, False, False, "positive_payload_missing"
+    return value, reuse, recent, None
+
+
+_DETAIL_ROUTES = (
+    (re.compile(r"movie/\d+"), "movie"),
+    (re.compile(r"tv/\d+"), "show"),
+    (re.compile(r"tv/\d+/season/\d+"), "season"),
+    (re.compile(r"tv/\d+/(?:season/\d+/episode/\d+|episode_groups)|tv/episode_group/[^/]+"), "episode"),
+)
+
+
+def _detail_payload(data, include_observation):
+    if not include_observation and isinstance(data, dict) and "_metafusion_observation" in data:
+        return {key: value for key, value in data.items() if key != "_metafusion_observation"}
+    return data
+
+
 async def tmdb_api_request(
     config, endpoint_or_url, params=None, retries=3, delay=2, backoff_factor=2, api_key=None,
     language=None, region=None, cache=True, raw=False, session=None,
     max_response_bytes=None, include_locale=True, refresh_cache=None,
-    _coalesced_owner=False, **kwargs,
+    _coalesced_owner=False, section_repair=False, cache_superset_params=(), refresh_reason=None,
+    include_observation=False, **kwargs,
 ):
     performance = tracker_for(config)
+    change_feed_refresh = kwargs.pop("_change_feed_refresh", False)
+    auto_refresh = refresh_cache is None or change_feed_refresh
     if refresh_cache is None:
         refresh_cache = _change_refresh_requested(config, endpoint_or_url)
+        if refresh_cache:
+            refresh_reason = "provider_change"
+    refresh_window = config.get("_tmdb_refresh_window") if auto_refresh and refresh_cache and cache and not raw else None
     if endpoint_or_url.startswith("http"):
         url = endpoint_or_url
         query = dict(params or {})
-        cache_key = f"{url}:{json.dumps(query, sort_keys=True)}"
     else:
         if api_key is None:
             api_key = config.get("tmdb", {}).get("api_key")
@@ -168,7 +236,6 @@ async def tmdb_api_request(
         if include_locale and "region" not in params:
             params["region"] = region
         query.update(params)
-        cache_key = f"{url}:{json.dumps(query, sort_keys=True)}"
 
     logged_query = _redact_query(query)
     logged_url = _redact_url(url)
@@ -181,18 +248,41 @@ async def tmdb_api_request(
         max_image_mb = config.get("runtime", {}).get("max_image_mb", 25)
         max_response_bytes = max(1, int(max_image_mb)) * 1024 * 1024
     if session is None:
+        outcome(config, endpoint_or_url, "provider_unavailable")
         log_tmdb_event("tmdb_failed", retries=retries, url=logged_url, query=logged_query)
         return {}
 
-    cache_hash = hashlib.sha256(cache_key.encode()).hexdigest()
-    cached_response = (
-        tmdb_response_cache.get(cache_hash, _CACHE_MISS)
-        if cache and not refresh_cache
-        else _CACHE_MISS
+    cache_hash = _query_hash(url, query)
+    check_conflict = refresh_reason == "episode_conflict"
+    refreshed = None if check_conflict else config.get("_tmdb_refreshed_queries")
+    cached_response, reuse, recent_refresh, rejection = (
+        _cached_query(cache_hash, endpoint_or_url, refresh_cache, refreshed, refresh_window)
+        if cache else (_CACHE_MISS, False, False, None)
     )
+    superset_hashes = []
+    if cache and cached_response is _CACHE_MISS:
+        for superset_params in cache_superset_params:
+            superset_hash = _query_hash(url, query | superset_params)
+            superset_hashes.append(superset_hash)
+            combined, combined_reuse, combined_recent, _ = _cached_query(
+                superset_hash, endpoint_or_url, refresh_cache, refreshed, refresh_window
+            )
+            if not _positive_details(combined):
+                continue
+            requested = set(query.get("append_to_response", "").split(","))
+            extra_sections = set(superset_params["append_to_response"].split(",")) - requested
+            cached_response = {key: value for key, value in combined.items() if key not in extra_sections}
+            reuse, recent_refresh = combined_reuse, combined_recent
+            if performance:
+                performance.increment("tmdb_combined_cache_hits")
+            break
     if cached_response is not _CACHE_MISS:
         if performance:
             performance.increment("tmdb_cache_hits")
+            if reuse or recent_refresh:
+                performance.increment("tmdb_refresh_reused")
+                if not reuse:
+                    performance.increment("tmdb_refresh_reused_across_runs")
         if (
             isinstance(cached_response, dict)
             and cached_response.get(_NEGATIVE_STATUS_KEY) == 404
@@ -200,15 +290,22 @@ async def tmdb_api_request(
             log_tmdb_event(
                 "tmdb_negative_cache_hit", url=logged_url, params=logged_query
             )
+            outcome(config, endpoint_or_url, "source_empty")
             return None
         log_tmdb_event("tmdb_cache_hit", url=logged_url, params=logged_query)
-        return cached_response
+        outcome(config, endpoint_or_url)
+        if "_provider_shapes" in config and params and params.get("append_to_response"):
+            original_response = cached_response
+            cached_response, repaired = await repair_sections(config, endpoint_or_url, cached_response, None, params, session, tmdb_api_request)
+            if repaired and cached_response != original_response:
+                tmdb_response_cache[cache_hash] = cached_response
+        return _detail_payload(cached_response, include_observation)
     option_hash = hashlib.sha256(
         json.dumps(kwargs, sort_keys=True, default=str).encode()
     ).hexdigest()
     request_identity = (
         f"{cache_hash}:{int(bool(cache))}:{int(bool(refresh_cache))}:"
-        f"{int(bool(raw))}:{max_response_bytes}:{option_hash}"
+        f"{int(bool(raw))}:{max_response_bytes}:{int(check_conflict)}:{option_hash}"
     )
     if not _coalesced_owner:
         loop = asyncio.get_running_loop()
@@ -218,7 +315,7 @@ async def tmdb_api_request(
             if performance:
                 performance.increment("tmdb_coalesced_waits")
             log_tmdb_event("tmdb_request_coalesced", url=logged_url)
-            return await asyncio.shield(existing)
+            return _detail_payload(await asyncio.shield(existing), include_observation)
         task = asyncio.create_task(
             tmdb_api_request(
                 config,
@@ -236,7 +333,12 @@ async def tmdb_api_request(
                 max_response_bytes=max_response_bytes,
                 include_locale=include_locale,
                 refresh_cache=refresh_cache,
+                refresh_reason=refresh_reason,
+                include_observation=True,
+                section_repair=section_repair,
+                cache_superset_params=cache_superset_params,
                 _coalesced_owner=True,
+                _change_feed_refresh=bool(refresh_window),
                 **kwargs,
             )
         )
@@ -248,10 +350,37 @@ async def tmdb_api_request(
                 current.pop(request_identity, None)
 
         task.add_done_callback(clear_inflight)
-        return await asyncio.shield(task)
-    if cache and performance:
-        performance.increment("tmdb_cache_misses")
+        return _detail_payload(await asyncio.shield(task), include_observation)
+    if reuse:
+        refreshed.discard(cache_hash)  # An expired or evicted refresh needs fresh validation.
+    if performance and rejection:
+        performance.increment("tmdb_refresh_reuse_" + rejection)
+    cache_enabled = config.get("tmdb_cache", {}).get("enabled", True)
+    forced_reason = (refresh_reason or "explicit") if refresh_cache and cache and cache_enabled else None
+    if cache and cache_enabled:
+        purpose = "forced_refresh" if refresh_cache else "ordinary_miss"
+        if performance:
+            performance.increment("tmdb_forced_refreshes" if refresh_cache else "tmdb_cache_misses")
+            if forced_reason:
+                performance.increment("tmdb_refresh_reason_" + forced_reason)
+    else:
+        if cache:
+            purpose = "disabled"
+        elif raw:
+            purpose = "artwork"
+        elif section_repair:
+            purpose = "section_repair"
+        elif endpoint_or_url.endswith("/changes"):
+            purpose = "change_feed" if endpoint_or_url in {"movie/changes", "tv/changes"} else "change_details"
+        else:
+            purpose = "other"
+        if performance:
+            lookup_kind = "changes" if purpose.startswith("change_") else purpose
+            performance.increment("tmdb_uncached_" + lookup_kind)
 
+    detail_kind = next(
+        (kind for route, kind in _DETAIL_ROUTES if route.fullmatch(endpoint_or_url)), None
+    ) if performance and not raw else None
     for attempt in range(1, retries + 1):
         rate_limit_waited = False
         retry_after = 0
@@ -261,80 +390,117 @@ async def tmdb_api_request(
                 performance.increment("tmdb_requests")
             async with get_tmdb_limiter():
                 async with runtime_slot(config, "tmdb") as concurrency:
-                    async with session.get(url, params=query, **kwargs) as response:
-                        if response.status == 200:
-                            if raw:
-                                data = await _read_limited(response, max_response_bytes)
-                            else:
-                                data = await response.json()
-                            if cache:
-                                tmdb_response_cache[cache_hash] = data
-                            log_tmdb_event("tmdb_success", url=logged_url, attempt=attempt)
-                            return data
-                        if response.status == 429:
-                            retry_after = min(
-                                60,
-                                max(0, int(response.headers.get("Retry-After", delay))),
-                            )
-                            concurrency.failure(
-                                "rate_limit",
-                                cooldown=retry_after,
-                            )
-                            log_tmdb_event("tmdb_rate_limited", retry_after=retry_after, query=logged_query)
-                            if performance:
-                                performance.increment("tmdb_rate_limits")
-                                performance.increment(
-                                    "tmdb_rate_limit_wait_seconds", retry_after
-                                )
-                            rate_limit_waited = True
-                        else:
-                            if response.status >= 500:
-                                concurrency.failure("server_error")
-                            elif response.status in {401, 403}:
-                                concurrency.failure("authorization_error")
-                            body = redact_secrets(await response.text(), *sensitive_values)
-                            log_tmdb_event("tmdb_non_200", status=response.status, url=logged_url, query=logged_query, body=body[:500])
-                            if response.status == 404:
-                                if cache:
-                                    negative_hours = max(
-                                        0.1,
-                                        float(
-                                            config.get("tmdb_cache", {}).get(
-                                                "negative_ttl_hours", 12.0
-                                            )
-                                        ),
+                    if performance:
+                        performance.increment("tmdb_http_" + purpose)
+                    with performance.tmdb_detail_attempt(detail_kind, config.get("_episode_gap_only", False), forced_reason) if performance and (detail_kind or forced_reason) else nullcontext():
+                        async with session.get(url, params=query, **kwargs) as response:
+                            if response.status == 200:
+                                if raw:
+                                    data = await _read_limited(response, max_response_bytes)
+                                else:
+                                    data = await response.json()
+                                if performance:
+                                    body_bytes = len(data) if raw else getattr(
+                                        getattr(response, "content", None), "total_bytes", None
                                     )
-                                    if "/season/" in str(endpoint_or_url):
-                                        negative_hours = min(
-                                            negative_hours,
-                                            max(
-                                                0.1,
-                                                float(
-                                                    config.get("incremental", {}).get(
-                                                        "metadata_pending_recheck_hours",
-                                                        24.0,
-                                                    )
-                                                ),
+                                    if isinstance(body_bytes, int):
+                                        kind = "artwork" if raw else "json"
+                                        performance.increment(f"tmdb_response_{kind}_bytes", body_bytes)
+                                        performance.increment("tmdb_response_bodies_measured")
+                                        if forced_reason:
+                                            performance.increment("tmdb_refresh_bytes_" + forced_reason, body_bytes)
+                                            performance.increment("tmdb_refresh_bodies_" + forced_reason)
+                            elif response.status == 429:
+                                retry_after = min(
+                                    60,
+                                    max(0, int(response.headers.get("Retry-After", delay))),
+                                )
+                                concurrency.failure(
+                                    "rate_limit",
+                                    cooldown=retry_after,
+                                )
+                                log_tmdb_event("tmdb_rate_limited", retry_after=retry_after, query=logged_query)
+                                if performance:
+                                    performance.increment("tmdb_rate_limits")
+                                    performance.increment(
+                                        "tmdb_rate_limit_wait_seconds", retry_after
+                                    )
+                                rate_limit_waited = True
+                            else:
+                                if response.status >= 500:
+                                    concurrency.failure("server_error")
+                                elif response.status in {401, 403}:
+                                    concurrency.failure("authorization_error")
+                                body = redact_secrets(await response.text(), *sensitive_values)
+                                log_tmdb_event("tmdb_non_200", status=response.status, url=logged_url, query=logged_query, body=body[:500])
+                                if response.status == 404 or (raw and response.status == 410):
+                                    if cache:
+                                        negative_hours = max(
+                                            0.1,
+                                            float(
+                                                config.get("tmdb_cache", {}).get(
+                                                    "negative_ttl_hours", 12.0
+                                                )
                                             ),
                                         )
-                                    tmdb_response_cache.set(
-                                        cache_hash,
-                                        {_NEGATIVE_STATUS_KEY: 404},
-                                        ttl_seconds=negative_hours * 3600,
-                                    )
-                                    log_tmdb_event(
-                                        "tmdb_negative_cached",
-                                        url=logged_url,
-                                        ttl_hours=negative_hours,
-                                    )
-                                # Missing resources are retried after a short negative
-                                # TTL instead of on every item or caching them forever.
-                                return None
+                                        if "/season/" in str(endpoint_or_url):
+                                            negative_hours = min(
+                                                negative_hours,
+                                                max(
+                                                    0.1,
+                                                    float(
+                                                        config.get("incremental", {}).get(
+                                                            "metadata_pending_recheck_hours",
+                                                            24.0,
+                                                        )
+                                                    ),
+                                                ),
+                                            )
+                                        tmdb_response_cache.set(
+                                            cache_hash,
+                                            {_NEGATIVE_STATUS_KEY: 404},
+                                            ttl_seconds=negative_hours * 3600,
+                                        )
+                                        log_tmdb_event(
+                                            "tmdb_negative_cached",
+                                            url=logged_url,
+                                            ttl_hours=negative_hours,
+                                        )
+                                    outcome(config, endpoint_or_url, "source_empty")
+                                    # Missing resources are retried after a short negative
+                                    # TTL instead of on every item or caching them forever.
+                                    return None
+            if response.status == 200:
+                outcome(config, endpoint_or_url)
+                keep = True
+                if cache and not raw and "_provider_shapes" in config:
+                    previous = tmdb_response_cache.get(cache_hash)
+                    for superset_hash in superset_hashes:
+                        if _positive_details(previous):
+                            break
+                        previous = tmdb_response_cache.get(superset_hash)
+                    data, keep = protect_tmdb(config, endpoint_or_url, data, previous)
+                    data, sections_ok = await repair_sections(config, endpoint_or_url, data, previous, params, session, tmdb_api_request)
+                    keep = keep and sections_ok
+                if check_conflict and not keep:
+                    outcome(config, endpoint_or_url, "provider_unavailable")
+                    return None
+                if keep and isinstance(data, dict) and data and "images" in query.get("append_to_response", "").split(","):
+                    data = {**data, "_metafusion_observation": str(time.time_ns())}
+                if cache and keep:
+                    tmdb_response_cache[cache_hash] = data
+                    if refresh_cache and cache_enabled and refreshed is not None and isinstance(data, dict) and data:
+                        refreshed.add(cache_hash)
+                        if refresh_window:
+                            refresh_window["refreshed"][cache_hash] = time.time()
+                log_tmdb_event("tmdb_success", url=logged_url, attempt=attempt)
+                return _detail_payload(data, include_observation)
             if rate_limit_waited and attempt < retries:
                 if performance:
                     performance.increment("tmdb_retries")
                 await asyncio.sleep(retry_after)
         except CircuitOpenError as e:
+            outcome(config, endpoint_or_url, "provider_unavailable")
             if performance:
                 performance.increment("tmdb_circuit_rejections")
             log_tmdb_event(
@@ -343,6 +509,7 @@ async def tmdb_api_request(
             )
             return None
         except ResponseTooLargeError as e:
+            outcome(config, endpoint_or_url, "invalid_image" if raw else "provider_unavailable")
             log_tmdb_event(
                 "tmdb_response_too_large",
                 url=logged_url,
@@ -364,6 +531,7 @@ async def tmdb_api_request(
                 performance.increment("tmdb_retries")
             log_tmdb_event("tmdb_retrying", sleep_time=sleep_time, next_attempt=attempt + 1, retries=retries)
             await asyncio.sleep(sleep_time)
+    outcome(config, endpoint_or_url, "provider_unavailable")
     log_tmdb_event("tmdb_failed", retries=retries, url=logged_url, query=logged_query)
     return None
 
@@ -637,6 +805,10 @@ async def resolve_episode_group_mapping(
     )
     descriptors = listing.get("results", []) if isinstance(listing, dict) else []
     preferred_types = {
+        "tmdbairing": 1,
+        "tvdbairing": 1,
+        "tvdbabsolute": 2,
+        "tvdbdvd": 3,
         "tmdb_aired": 1,
         "tvdb_aired": 1,
         "tvdb_absolute": 2,

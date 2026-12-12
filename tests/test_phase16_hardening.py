@@ -92,13 +92,16 @@ def test_performance_summary_is_value_safe(caplog):
     tracker = PerformanceTracker(clock=clock)
     token = begin_performance_tracking(tracker)
     try:
-        tracker.increment("tmdb_cache_hits", 3)
+        tracker.increment("tmdb_cache_hits", 5)
+        tracker.increment("tmdb_refresh_reused", 2)
+        tracker.increment("tmdb_refresh_reused_across_runs")
         tracker.increment("tmdb_cache_misses")
         tracker.increment("tmdb_requests", 2)
         tracker.increment("tmdb_retries")
         tracker.increment("tmdb_rate_limits")
         tracker.increment("tmdb_rate_limit_wait_seconds", 4)
-        tracker.add_duration("plex_inventory", 0.5)
+        tracker.add_duration("plex_discovery_inventory", 0.5)
+        tracker.add_duration("plex_processing_inventory", 0.25)
         tracker.add_duration("library_processing", 1.5)
         tracker.record_item("Movies", "42", 1.25)
     finally:
@@ -108,8 +111,10 @@ def test_performance_summary_is_value_safe(caplog):
         log_performance_summary(logging.getLogger("performance-test"), tracker)
 
     assert "Items/minute: 30.0" in caplog.text
-    assert "Cache hits: 3" in caplog.text
-    assert "Cache hit rate: 75.0%" in caplog.text
+    assert "Ordinary cache hits: 3" in caplog.text
+    assert "Refresh lookups avoided: 2" in caplog.text
+    assert "Avoided using prior runs: 1" in caplog.text
+    assert "Ordinary cache hit rate: 75.0%" in caplog.text
     assert "Slow item | Library: Movies | Plex rating key: 42" in caplog.text
     slow_record = next(record for record in caplog.records if "Slow item" in record.message)
     assert slow_record.levelno == logging.DEBUG

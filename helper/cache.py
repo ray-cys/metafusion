@@ -2,8 +2,9 @@ import asyncio
 import copy
 from contextvars import ContextVar
 from datetime import datetime
+from pathlib import Path
+from time import perf_counter
 
-from helper.asset_registry import normalize_destination
 from helper.logging import log_cache_event
 from helper.state_db import STATE_DATABASE, MediaStateStore
 
@@ -57,16 +58,13 @@ def save_cache(cache):
     log_cache_event("cache_saved", count=len(store), cache_file=store.path)
 
 
-def mark_cache_dirty():
-    """Compatibility hook; assignments to the state mapping track changes directly."""
-    return None
-
-
 def flush_cache():
     store = load_cache()
-    changed = store.flush()
-    if changed:
-        log_cache_event("cache_saved", count=len(store), cache_file=store.path)
+    metrics: dict[str, int] = {}
+    started = perf_counter()
+    changed = store.flush(metrics=metrics)
+    log_cache_event("cache_flush_metrics", elapsed=perf_counter() - started,
+                    rows=metrics.get("rows_changed", 0), paths=metrics.get("ownership_paths_resolved", 0))
     return changed
 
 
@@ -78,6 +76,11 @@ def set_cache_scope(server_id=None, library_uuid=None, library_name=None):
             "library_name": library_name,
         }
     )
+
+
+def current_cache_scope():
+    """Return the authoritative Plex library scope for the current task."""
+    return _cache_scope.get() or {}
 
 
 def reset_cache_scope(token):
@@ -106,8 +109,9 @@ def _record_destination_change(
 ):
     if not previous or not current:
         return
-    old_path = normalize_destination(previous)
-    new_path = normalize_destination(current)
+    # Preserve the original path so reconciliation can recognize a symlink.
+    old_path = str(Path(previous).expanduser().absolute())
+    new_path = str(Path(current).expanduser().absolute())
     if not old_path or old_path == new_path:
         return
     history = entry.get("destination_history")
@@ -160,30 +164,27 @@ def _record_artwork_observation(entry, asset_type, candidate, missing_count=0):
 
 
 def _record_canonical_observation(
-    entry,
-    asset_type,
-    candidate_source,
-    candidate_canonical,
-    now_iso,
+    entry, asset_type, candidate_source, candidate_canonical, now_iso, observation,
 ):
-    """Track a canonical source until a second observation confirms replacement."""
+    """Remember the first independent response for a new canonical image."""
     pending_path_key = f"{asset_type}_canonical_pending_path"
     pending_count_key = f"{asset_type}_canonical_pending_observations"
     pending_at_key = f"{asset_type}_canonical_pending_at"
+    token_key = f"{asset_type}_canonical_pending_observation"
     candidate_source = str(candidate_source or "")
     applied_source = str(entry.get(f"{asset_type}_source_path") or "")
     if not candidate_canonical or not candidate_source or applied_source == candidate_source:
-        entry.pop(pending_path_key, None)
-        entry.pop(pending_count_key, None)
-        entry.pop(pending_at_key, None)
+        for key in (pending_path_key, pending_count_key, pending_at_key, token_key):
+            entry.pop(key, None)
         return
-    if str(entry.get(pending_path_key) or "") == candidate_source:
-        observations = int(entry.get(pending_count_key) or 0) + 1
-    else:
-        observations = 1
+    if str(entry.get(pending_path_key) or "") != candidate_source or (observation and not entry.get(token_key)):
         entry[pending_at_key] = now_iso
-    entry[pending_path_key] = candidate_source
-    entry[pending_count_key] = min(2, observations)
+        entry[pending_path_key] = candidate_source
+        entry[pending_count_key] = int(bool(observation))
+        if observation:
+            entry[token_key] = observation
+        else:
+            entry.pop(token_key, None)
 
 
 def _clear_applied_canonical_observation(entry, asset_type):
@@ -195,6 +196,7 @@ def _clear_applied_canonical_observation(entry, asset_type):
     entry.pop(pending_path_key, None)
     entry.pop(f"{asset_type}_canonical_pending_observations", None)
     entry.pop(f"{asset_type}_canonical_pending_at", None)
+    entry.pop(f"{asset_type}_canonical_pending_observation", None)
 
 
 async def meta_cache_async(
@@ -216,6 +218,7 @@ async def meta_cache_async(
     season_source_verified=False,
     plex_metadata_checked=False,
     metadata_pending_count=None,
+    metadata_pending_signature=None,
     **kwargs,
 ):
     async with get_cache_lock():
@@ -238,8 +241,12 @@ async def meta_cache_async(
                     "canonical_pending_path",
                     "canonical_pending_observations",
                     "canonical_pending_at",
+                    "canonical_pending_observation",
                 ):
                     entry.pop(f"{asset_type}_{suffix}", None)
+            entry.pop("metadata_provider_checked_at", None)
+            entry.pop("metadata_pending_signature", None)
+            entry.pop("metadata_pending_backoff", None)
             entry.pop("metadata_coverage_percent", None)
             entry.pop("metadata_incomplete_percent", None)
             season_entries = entry.get("seasons") or {}
@@ -251,6 +258,7 @@ async def meta_cache_async(
                 season_entry.pop("season_canonical_pending_path", None)
                 season_entry.pop("season_canonical_pending_observations", None)
                 season_entry.pop("season_canonical_pending_at", None)
+                season_entry.pop("season_canonical_pending_observation", None)
         identity_fields = {
             "tmdb_id": tmdb_id,
             "title": title,
@@ -294,6 +302,7 @@ async def meta_cache_async(
                 ),
                 bool(kwargs.get("poster_candidate_canonical")),
                 now_iso,
+                kwargs.get("poster_candidate_observation"),
             )
             _record_artwork_observation(
                 entry,
@@ -320,6 +329,7 @@ async def meta_cache_async(
                 ),
                 bool(kwargs.get("background_candidate_canonical")),
                 now_iso,
+                kwargs.get("background_candidate_observation"),
             )
             _record_artwork_observation(
                 entry,
@@ -349,6 +359,14 @@ async def meta_cache_async(
             pending_count = max(0, int(metadata_pending_count))
             entry["metadata_pending_count"] = pending_count
             entry["metadata_pending_at"] = now_iso if pending_count else ""
+            if pending_count and metadata_pending_signature:
+                previous = entry.get("metadata_pending_backoff", 1)
+                same = entry.get("metadata_pending_signature") == metadata_pending_signature
+                entry["metadata_pending_backoff"] = min(8, 2 * previous) if same and previous in (1, 2, 4, 8) else 1
+                entry["metadata_pending_signature"] = metadata_pending_signature
+            else:
+                entry.pop("metadata_pending_signature", None)
+                entry.pop("metadata_pending_backoff", None)
         season_number = kwargs.pop("season_number", None)
         if season_number is not None:
             seasons = entry.setdefault("seasons", {})
@@ -360,6 +378,7 @@ async def meta_cache_async(
                     kwargs.get("season_candidate_source_path"),
                     bool(kwargs.get("season_candidate_canonical")),
                     now_iso,
+                    kwargs.get("season_candidate_observation"),
                 )
             if season_source_verified:
                 season_entry["season_source_verified_at"] = now_iso

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import statistics
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from pathlib import Path
 
@@ -51,7 +52,119 @@ def _schedule_spacing(run_times):
     return min(gaps)
 
 
-def analyze_run_history(config, *, limit=JOB_HISTORY_LIMIT):
+def _daily_trends(runs, now):
+    grouped = defaultdict(list)
+    oldest_day = now.date() - timedelta(days=13)
+    for record in runs:
+        try:
+            finished = datetime.fromisoformat(record["finished_at"])
+            day = finished.astimezone(now.tzinfo).date()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if oldest_day <= day <= now.date():
+            grouped[day].append(record)
+    trends = []
+    for day, records in sorted(grouped.items()):
+        metrics = [record.get("metrics") or {} for record in records]
+        durations = [_duration(record) for record in records if _duration(record) > 0]
+        traffic = [m["counters"].get("tmdb_requests", 0)
+                   for m in metrics if isinstance(m.get("counters"), dict)]
+        artwork = [m["artwork_writes"] for m in metrics if m.get("artwork_writes") is not None]
+        lag = [minutes for m in metrics
+               if (minutes := (m.get("plex_readback") or {}).get("oldest_pending_minutes")) is not None]
+        trends.append({
+            "date": day.isoformat(), "runs": len(records),
+            "successful": sum(record.get("status") == "success" for record in records),
+            "median_seconds": round(statistics.median(durations), 3) if durations else None,
+            "p95_seconds": round(_percentile(durations, 0.95), 3) if durations else None,
+            "tmdb_requests": sum(traffic) if traffic else None,
+            "artwork_writes": sum(artwork) if artwork else None,
+            "max_readback_age_minutes": max(lag, default=None),
+            "samples": {"tmdb_requests": len(traffic), "artwork_writes": len(artwork), "readback": len(lag)},
+        })
+    return trends
+
+
+def _run_comparison(runs):
+    if not runs:
+        return None
+    latest = runs[-1]
+
+    def metrics(row):
+        return row.get("metrics") or {}
+
+    def scope(row):
+        data = metrics(row)
+        return (
+            data.get("output_mode") or row.get("mode"),
+            bool(data.get("dry_run")), bool(data.get("targeted")),
+            sorted(data.get("successful_full_scan_libraries") or ()),
+            sorted(row.get("library_results") or ()),
+        )
+
+    previous = next((row for row in reversed(runs[:-1]) if row.get("status") == "success" and scope(row) == scope(latest)), None)
+    comparison = {}
+    for label, record in (("latest", latest), ("previous", previous)):
+        if record is None:
+            comparison[label] = None
+            continue
+        data = metrics(record)
+        counters = data.get("counters") or {}
+        library_counts = record.get("library_results") or {}
+        changes = {
+            "runtime_seconds": _duration(record),
+            "tmdb_requests": counters.get("tmdb_requests", 0) if "counters" in data else None,
+            "artwork_writes": data.get("artwork_writes"),
+            "metadata_updates": data.get("metadata_updates"),
+            "kometa_yaml_writes": data.get("kometa_yaml_writes"),
+            "plex_metadata_batches": data.get("plex_metadata_batches"),
+        }
+        comparison[label] = {
+            "started_at": record.get("started_at"), "status": record.get("status"),
+            "trigger": data.get("run_trigger") or {"kind": "unknown"},
+            "measures": changes,
+            "tmdb_request_causes": {key.removeprefix("tmdb_http_"): value for key, value in counters.items()
+                                   if key.startswith("tmdb_http_")},
+            "findings": data.get("finding_changes"),
+            "libraries": library_counts,
+        }
+    if comparison["previous"] is not None:
+        current = comparison["latest"]["measures"]
+        baseline = comparison["previous"]["measures"]
+        comparison["delta"] = {
+            name: round(value - baseline[name], 3)
+            for name, value in current.items() if value is not None and baseline[name] is not None
+        }
+    return comparison
+
+
+def _comparison_lines(comparison):
+    if comparison is None:
+        return []
+    lines = ["", "Latest run compared with the last successful run of the same scope"]
+    for key in ("latest", "previous"):
+        row = comparison[key]
+        if row is None:
+            lines.append("Previous: No comparable successful run is retained")
+            continue
+        trigger = row["trigger"]
+        lines.append(f"{key.title()}: {row['started_at']} | {row['status']} | Trigger: {trigger['kind'].replace('_', ' ')}")
+        if slot := trigger.get("slot"):
+            lines.append(f"  Scheduled slot: {slot}")
+        for name, value in row["measures"].items():
+            lines.append(f"  {name.replace('_', ' ').capitalize()}: {value if value is not None else 'Unavailable'}")
+        for cause, count in sorted(row["tmdb_request_causes"].items()):
+            lines.append(f"    {cause.replace('_', ' ').capitalize()}: {count}")
+        if findings := row["findings"]:
+            lines.append("  Findings")
+            lines.extend(f"    {name.replace('_', ' ').capitalize()}: {count}" for name, count in findings.items())
+    if delta := comparison.get("delta"):
+        lines.append("Change from previous")
+        lines.extend(f"  {name.replace('_', ' ').capitalize()}: {change:+g}" for name, change in delta.items())
+    return lines
+
+
+def analyze_run_history(config, *, limit=JOB_HISTORY_LIMIT, now=None):
     runs = recent_job_runs(limit=limit)
     durations = [_duration(record) for record in runs if _duration(record) > 0]
     successful = [record for record in runs if record.get("status") == "success"]
@@ -100,6 +213,8 @@ def analyze_run_history(config, *, limit=JOB_HISTORY_LIMIT):
         },
         "advice": advice,
         "runs": runs,
+        "comparison": _run_comparison(runs),
+        "daily_trends": _daily_trends(runs, now or datetime.now().astimezone()),
     }
 
 
@@ -139,6 +254,19 @@ def write_run_history_report(
     ]
     lines.extend(f"- {value}" for value in analysis["advice"])
     if not advice_only:
+        lines.extend(_comparison_lines(analysis.get("comparison")))
+        lines.extend((
+            "", "Daily trends | Last 14 calendar days in container time",
+            "Totals use available samples. Fields added by newer builds can have partial daily coverage.",
+        ))
+        for day in analysis["daily_trends"]:
+            fields = [
+                ("Median seconds", day["median_seconds"]), ("P95 seconds", day["p95_seconds"]),
+                ("TMDb requests", day["tmdb_requests"]), ("Artwork writes", day["artwork_writes"]),
+                ("Oldest readback minutes", day["max_readback_age_minutes"]),
+            ]
+            totals = " | ".join(f"{label}: {value if value is not None else 'Unavailable'}" for label, value in fields)
+            lines.append(f"- {day['date']} | Successful: {day['successful']}/{day['runs']} | {totals}")
         lines.extend(("", "Retained jobs"))
         for record in reversed(analysis["runs"]):
             metrics = record.get("metrics") or {}

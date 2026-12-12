@@ -18,6 +18,7 @@ from helper.config import (
 )
 from helper.incremental import adaptive_artwork_days
 from helper.io import sha256_file
+from helper.report_archive import record_report
 from helper.report_identity import (
     item_report_record,
     item_report_records,
@@ -29,7 +30,10 @@ from helper.state_db import STATE_DATABASE
 from helper.tmdb_cache import PersistentTTLCache
 
 
-def _write_report(path, lines, report_type, data, retention):
+def _write_report(path, lines, report_type, data, retention, *, record_only=False):
+    if record_only:
+        record_report(path.name.rsplit("-", 2)[0], "\n".join(lines), data)
+        return None
     path = write_diagnostic_report(
         path,
         "\n".join(lines).rstrip() + "\n",
@@ -1005,6 +1009,7 @@ def write_artwork_gap_report(
     base_dir=None,
     retention=10,
     *,
+    record_only=False,
     persistent_records=None,
     recorded_gaps=None,
     cache=None,
@@ -1054,6 +1059,7 @@ def write_artwork_gap_report(
         "artwork_gaps",
         snapshot,
         retention,
+        record_only=record_only,
     )
 
 
@@ -1165,21 +1171,40 @@ def _current_asset_destinations(cache):
     return destinations
 
 
+def _destination_claimed(cache, path):
+    if hasattr(cache, "destination_claimed"):
+        claimed = cache.destination_claimed(path)
+        if claimed is not None:
+            return claimed
+    return path in _current_asset_destinations(cache)
+
+
+def _stat_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+def _file_identity(path):
+    return _stat_identity(path.lstat())
+
+
 def _reconcile_managed_destination(
     event,
     config,
     current_checksum=None,
     claimed_destinations=None,
+    live_cache=None,
 ):
     """Remove only a checksum-proven old managed file inside a configured root."""
     if not config:
         return "preserved", "reconciliation was not enabled"
     if str(config.get("assets", {}).get("update_policy", "managed")).lower() != "managed":
         return "preserved", "artwork policy is not managed"
-    old_path = Path(str(event.get("previous_destination") or "")).resolve(
-        strict=False
-    )
-    new_path = Path(str(event.get("new_destination") or "")).resolve(strict=False)
+    old_input = Path(str(event.get("previous_destination") or ""))
+    new_input = Path(str(event.get("new_destination") or ""))
+    if old_input.is_symlink() or new_input.is_symlink():
+        return "preserved", "artwork destination is a symbolic link"
+    old_path = old_input.resolve(strict=False)
+    new_path = new_input.resolve(strict=False)
     if old_path == new_path:
         return "preserved", "old and current destinations resolve to the same file"
     if old_path in (claimed_destinations or set()):
@@ -1187,6 +1212,14 @@ def _reconcile_managed_destination(
     roots = _managed_asset_roots(config)
     if not any(old_path.is_relative_to(root) for root in roots):
         return "preserved", "old destination is outside configured managed roots"
+    if not any(new_path.is_relative_to(root) for root in roots):
+        return "preserved", "current destination is outside configured managed roots"
+    for original in (old_input, new_input):
+        for directory in original.absolute().parents:
+            if directory.resolve() in roots:
+                break
+            if directory.is_symlink():
+                return "preserved", "artwork directory is a symbolic link"
     if not new_path.is_file() or new_path.is_symlink():
         return "preserved", "current destination is not a regular installed file"
     if not old_path.exists():
@@ -1199,11 +1232,23 @@ def _reconcile_managed_destination(
     if not current_checksum:
         return "preserved", "no current managed checksum is available"
     try:
+        identities = (_file_identity(old_input), _file_identity(new_input))
         if sha256_file(new_path) != str(current_checksum):
             return "preserved", "current destination no longer matches managed state"
         if sha256_file(old_path) != previous_checksum:
             return "preserved", "old destination was modified after MetaFusion wrote it"
-        old_path.unlink()
+        if live_cache is not None and _destination_claimed(live_cache, old_path):
+            return "preserved", "old destination is still claimed by managed state"
+        parent_fd = os.open(old_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            current = os.stat(old_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (old_input.resolve() != old_path or new_input.resolve() != new_path
+                    or _stat_identity(current) != identities[0]
+                    or identities != (_file_identity(old_input), _file_identity(new_input))):
+                return "preserved", "artwork changed during verification"
+            os.unlink(old_path.name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
     except OSError as error:
         return "preserved", f"safe removal failed: {type(error).__name__}"
     return "removed", "checksum-proven obsolete managed destination"
@@ -1214,16 +1259,23 @@ def write_destination_history_report(
     base_dir=None,
     retention=10,
     *,
+    record_only=False,
     config=None,
+    snapshot=None,
 ):
     """Report and safely reconcile checksum-proven renamed managed artwork."""
     pending = []
-    for cache_key, entry in cache.items():
-        if not isinstance(entry, dict):
+    source = cache if snapshot is None else snapshot
+    for cache_key, entry in source.items():
+        if not isinstance(entry, dict) or not any(
+            isinstance(event, dict) and not event.get("reported_at") for event in entry.get("destination_history") or []
+        ):
             continue
-        for index, event in enumerate(entry.get("destination_history") or []):
+        # Refresh only candidate rows. Never annotate the shared diagnostic snapshot.
+        entry = copy.deepcopy(cache.get(cache_key, {}))
+        for event in entry.get("destination_history") or []:
             if isinstance(event, dict) and not event.get("reported_at"):
-                pending.append((cache_key, entry, index, event))
+                pending.append((cache_key, entry, event))
     if not pending:
         return None
 
@@ -1244,12 +1296,14 @@ def write_destination_history_report(
         "",
     ]
     results = []
-    claimed_destinations = _current_asset_destinations(cache)
-    for cache_key, entry, _index, event in sorted(
+    # Resolve snapshot aliases once per batch. The final per-file check uses the live index.
+    claimed_destinations = _current_asset_destinations(source)
+    changed = {}
+    for cache_key, entry, event in sorted(
         pending,
         key=lambda value: (
             str(value[1].get("title") or "").casefold(),
-            str(value[3].get("asset_type") or ""),
+            str(value[2].get("asset_type") or ""),
         ),
     ):
         asset_label = str(event.get("asset_type") or "artwork")
@@ -1268,6 +1322,7 @@ def write_destination_history_report(
             config,
             current_checksum,
             claimed_destinations,
+            live_cache=cache,
         )
         event["reconciliation_status"] = status
         event["reconciliation_reason"] = reason
@@ -1291,19 +1346,8 @@ def write_destination_history_report(
             f"| current: {event.get('new_destination')} | {status}: {reason}"
         )
 
-    changed = {}
-    for cache_key, entry, index, event in pending:
-        updated = changed.setdefault(cache_key, copy.deepcopy(entry))
-        updated["destination_history"][index]["reported_at"] = generated_at
-        updated["destination_history"][index]["reconciled_at"] = event.get(
-            "reconciled_at"
-        )
-        updated["destination_history"][index]["reconciliation_status"] = event.get(
-            "reconciliation_status"
-        )
-        updated["destination_history"][index]["reconciliation_reason"] = event.get(
-            "reconciliation_reason"
-        )
+        event["reported_at"] = generated_at
+        changed[cache_key] = entry
     for cache_key, entry in changed.items():
         cache[cache_key] = entry
     return _write_report(
@@ -1312,6 +1356,7 @@ def write_destination_history_report(
         "destination_history",
         {"entries": results},
         retention,
+        record_only=record_only,
     )
 
 
@@ -1364,7 +1409,7 @@ def write_unresolved_work_report(records, base_dir=None, retention=10):
     )
 
 
-def write_adoption_audit_report(records, base_dir=None, retention=10):
+def write_adoption_audit_report(records, base_dir=None, retention=10, *, record_only=False):
     """Report post-write local installation and ownership verification."""
     records = item_report_records(records)
     if not records:
@@ -1404,6 +1449,7 @@ def write_adoption_audit_report(records, base_dir=None, retention=10):
         "adoption_audit",
         {"summary": counts, "entries": records},
         retention,
+        record_only=record_only,
     )
 
 

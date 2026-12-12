@@ -3,6 +3,7 @@ import copy
 
 import pytest
 
+from helper.asset_registry import normalize_destination
 from helper.tmdb import tmdb_response_cache
 from modules import builder
 
@@ -421,8 +422,8 @@ def test_movie_editions_share_managed_artwork_without_duplicate_writes(
         if (
             expected_path
             and expected_checksum
-            and builder._normalized_destination(expected_path)
-            == builder._normalized_destination(asset_path)
+            and normalize_destination(expected_path)
+            == normalize_destination(asset_path)
             and expected_checksum == builder.sha256_file(asset_path)
         ):
             return True, "managed"
@@ -812,6 +813,8 @@ def test_builders_apply_per_type_upgrade_intervals_and_record_checks(
 def test_movie_builder_unchanged_metadata_preserves_cache_identity(
     monkeypatch, tmp_path
 ):
+    from helper.performance import PerformanceTracker
+
     calls = []
 
     async def cache_write(*args, **kwargs):
@@ -838,6 +841,16 @@ def test_movie_builder_unchanged_metadata_preserves_cache_identity(
     assert result["metadata_action"] == "skipped"
     assert result["metadata_changes"] == []
     assert calls[-1]["update_timestamp"] is False
+
+    config["_performance_tracker"] = tracker = PerformanceTracker()
+    tmdb_response_cache["movie/100"] = {**movie_details(), "overview": ""}
+    output = {"metadata": {}}
+    asyncio.run(
+        builder.build_movie(config, output, feature_flags=flags, existing_yaml_data=first, meta=movie_meta())
+    )
+    counters = tracker.snapshot()["counters"]
+    assert counters["tmdb_movie_provider_missing_fields"] >= 1
+    assert counters["tmdb_movie_existing_fields_preserved"] >= 1
 
 
 def test_tv_partial_tmdb_failure_preserves_existing_season_and_manual_fields(
@@ -885,6 +898,7 @@ def test_tv_partial_tmdb_failure_preserves_existing_season_and_manual_fields(
 
     entry = consolidated["metadata"]["Example Show (2021)"]
     assert result["metadata_action"] == "failed"
+    assert "Season data unavailable: 1" in result["metadata_failure_reason"]
     assert entry["manual_field"] == "keep"
     assert "country.sync" not in entry
     assert set(entry["seasons"]) == {0, 1}
@@ -1500,16 +1514,26 @@ def test_tv_effective_metadata_only_flags_disable_every_asset(monkeypatch, tmp_p
     assert result["season_poster_actions"] == {}
 
 
-def test_tv_builder_uses_external_ids_and_skips_missing_season_data(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("plex_ids", "external_ids", "appended", "expected"),
+    [
+        ({"tvdb_id": "300", "imdb_id": "tt456"}, {}, False, 300),
+        ({"imdb_id": "tt456"}, {}, False, "tt456"),
+        ({}, {"tvdb_id": 456, "imdb_id": "tt456"}, True, 456),
+        ({}, {"tvdb_id": 456, "imdb_id": "tt456"}, False, 456),
+        ({}, {"imdb_id": "tt456"}, True, "tt456"),
+    ],
+)
+def test_tv_builder_uses_kometa_match_ids_and_skips_missing_season_data(
+    monkeypatch, tmp_path, plex_ids, external_ids, appended, expected,
 ):
     requests = []
-    details = tv_details()
+    details = {**tv_details(), "external_ids": external_ids if appended else {}}
 
     async def request(_config, endpoint, **_kwargs):
         requests.append(endpoint)
-        if endpoint.endswith("external_ids"):
-            return {"tvdb_id": 456}
+        if endpoint == "tv/200/external_ids":
+            return external_ids
         if endpoint == "tv/200":
             return details
         return None
@@ -1520,7 +1544,7 @@ def test_tv_builder_uses_external_ids_and_skips_missing_season_data(
     monkeypatch.setattr(builder, "tmdb_api_request", request)
     monkeypatch.setattr(builder, "meta_cache_async", no_cache)
     meta = tv_meta()
-    meta.update({"tvdb_id": None, "imdb_id": None})
+    meta.update({"tvdb_id": None, "imdb_id": None, **plex_ids})
     result_doc = {"metadata": {}}
 
     result = asyncio.run(
@@ -1532,9 +1556,9 @@ def test_tv_builder_uses_external_ids_and_skips_missing_season_data(
         )
     )
 
-    assert result_doc["metadata"]["Example Show (2021)"]["match"]["mapping_id"] == 456
+    assert result_doc["metadata"]["Example Show (2021)"]["match"]["mapping_id"] == expected
     assert result["seasons"] == {}
-    assert "tv/200/external_ids" in requests
+    assert ("tv/200/external_ids" in requests) == (not appended and not plex_ids)
     assert "tv/200/season/0" in requests
 
 
@@ -1561,6 +1585,11 @@ def test_season_only_work_does_not_generate_metadata_or_other_artwork(
     monkeypatch, tmp_path
 ):
     downloads = []
+    requests = {}
+
+    async def request(_config, endpoint, params=None, **_kwargs):
+        requests[endpoint] = params
+        return tmdb_response_cache.get(endpoint)
 
     async def cache_write(*_args, **_kwargs):
         return None
@@ -1572,6 +1601,7 @@ def test_season_only_work_does_not_generate_metadata_or_other_artwork(
 
     monkeypatch.setattr(builder, "meta_cache_async", cache_write)
     monkeypatch.setattr(builder, "download_poster", download)
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
     monkeypatch.setattr(
         builder,
         "smart_season_asset_upgrade",
@@ -1604,6 +1634,10 @@ def test_season_only_work_does_not_generate_metadata_or_other_artwork(
     assert result["background_action"] == "not_due"
     assert set(result["season_poster_actions"]) == {0, 1}
     assert set(downloads) == {"/season-0.jpg", "/season-1.jpg"}
+
+    assert requests["tv/200"]["append_to_response"] == "content_ratings,external_ids"
+    for season in (0, 1):
+        assert requests[f"tv/200/season/{season}"]["append_to_response"] == "images"
 
 
 def test_metadata_certifications_follow_configured_region_with_us_fallback():
@@ -1648,13 +1682,13 @@ def test_artwork_fallback_languages_do_not_replace_metadata_language():
     assert config["tmdb"]["language"] == "en-US"
 
 
-def test_movie_request_keeps_metadata_language_while_including_artwork_fallbacks(
+def test_movie_metadata_request_keeps_locale_without_requesting_images(
     monkeypatch, tmp_path
 ):
     requests = []
 
-    async def request(_config, endpoint, params=None, **_kwargs):
-        requests.append((endpoint, params))
+    async def request(_config, endpoint, params=None, cache_superset_params=None, **_kwargs):
+        requests.append((endpoint, params, cache_superset_params))
         return movie_details()
 
     async def no_cache_write(*_args, **_kwargs):
@@ -1679,11 +1713,16 @@ def test_movie_request_keeps_metadata_language_while_including_artwork_fallbacks
         )
     )
 
-    endpoint, params = requests[0]
+    endpoint, params, combined = requests[0]
     assert endpoint == "movie/100"
     assert params["language"] == "en-US"
     assert params["region"] == "US"
-    assert params["include_image_language"] == "en,zh,ja,null"
+    assert params["append_to_response"] == "credits,release_dates,external_ids"
+    assert "include_image_language" not in params
+    assert combined == ({
+        "append_to_response": "credits,release_dates,external_ids,images",
+        "include_image_language": "en,zh,ja,null",
+    },)
 
 
 def test_movie_builder_rejects_a_resolved_but_inconsistent_tmdb_identity(
@@ -1844,3 +1883,831 @@ def test_cached_tmdb_source_can_skip_artwork_download(monkeypatch, tmp_path):
     assert builder.cached_source_matches(
         "movie:plex:1", "/different.jpg", asset, "poster"
     ) is False
+
+
+def test_episode_detail_repairs_only_verified_gaps_within_budgets(monkeypatch, tmp_path):
+    calls = []
+
+    async def request(_config, endpoint, **options):
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        if endpoint == "tv/200/season/1":
+            return {"episodes": [
+                {"id": 400 + number, "episode_number": number, "name": f"Episode {number}",
+                 "overview": "Season summary" if number == 1 else "", "air_date": ""}
+                for number in range(1, 5)
+            ]}
+        number = int(endpoint.rsplit("/", 1)[1])
+        calls.append(number)
+        assert options["retries"] == 1 and options["timeout"] == 3
+        return {
+            "id": 401 if number == 1 else 999, "season_number": 1, "episode_number": number,
+            "overview": "Direct summary", "air_date": "2021-02-01",
+        }
+
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    meta = {
+        **tv_meta(),
+        "seasons_episodes": {1: [1, 2, 3, 4]},
+        "episode_evidence": {(1, n): {"tmdb_id": str(400 + n)} for n in range(1, 4)},
+    }
+    from helper.performance import PerformanceTracker
+
+    config = build_config(tmp_path)
+    tracker = config["_performance_tracker"] = PerformanceTracker()
+    config["_tmdb_episode_detail_budget"] = [3]
+    doc = {"metadata": {}}
+    asyncio.run(builder.build_tv(
+        config, doc, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert calls == [1, 2]
+    assert config["_tmdb_episode_detail_budget"] == [1]
+    episodes = doc["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"]
+    assert episodes[1]["summary"] == "Season summary"
+    assert episodes[1]["originally_available"] == "2021-02-01"
+    assert not episodes[2].get("summary")
+    counts = tracker.snapshot()["counters"]
+    assert counts["tmdb_episode_gap_lookups"] == 2
+    assert counts["tmdb_episode_fields_recovered"] == 1
+    config["_tmdb_episode_detail_budget"] = [0]
+    asyncio.run(builder.build_tv(
+        config, {"metadata": {}}, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert calls == [1, 2]
+
+
+@pytest.mark.parametrize("asset_type", ["poster", "season"])
+def test_repeat_quality_rejections_reuse_only_the_same_managed_comparison(monkeypatch, tmp_path, asset_type):
+    from helper.performance import PerformanceTracker
+
+    config = build_config(tmp_path)
+    tracker = config["_performance_tracker"] = PerformanceTracker()
+    stored = {}
+    state = {"seasons": {"0": stored}} if asset_type == "season" else stored
+    key = "tv:plex:1"
+    monkeypatch.setattr(builder, "load_cache", lambda: {key: state})
+    dest = tmp_path / "installed.jpg"
+    dest.write_bytes(b"installed")
+    source = {"file_path": "/candidate.jpg", "provider": "tmdb", "vote_average": 7}
+    downloads = []
+    comparison = False, "QUALITY_GUARD_REJECTED", {"quality_delta": -1}
+    def compare(*args, **kwargs):
+        return comparison
+    async def downloaded(_cfg, _meta, candidate, temp_path, *_args, **_kwargs):
+        downloads.append(candidate["vote_average"])
+        if candidate["vote_average"] == 6:
+            return candidate, False, 503, "Provider unavailable"
+        temp_path.write_bytes(b"new")
+        return candidate, True, 200, None
+    async def persist(*args, **kwargs):
+        stored.update(kwargs)
+    monkeypatch.setattr(builder, "_download_with_missing_failover", downloaded)
+    monkeypatch.setattr(builder, "smart_asset_upgrade", compare)
+    monkeypatch.setattr(builder, "smart_season_asset_upgrade", compare)
+    monkeypatch.setattr(builder, "meta_cache_async", persist)
+
+    async def evaluate(candidate, protection_status="managed"):
+        temp = tmp_path / "temp.jpg"
+        result = await builder._download_and_compare(
+            config, tv_meta(), candidate, temp, dest, [candidate],
+            cache_key=key, protection_status=protection_status,
+            asset_type=asset_type, media_type="tv", tmdb_id="200",
+            plex_season_number=0 if asset_type == "season" else None,
+        )
+        temp.unlink(missing_ok=True)
+        return result[-1]
+
+    async def run():
+        assert await evaluate(source) == comparison
+        assert (await evaluate(source))[-1]["cached_quality_rejection"]
+        source["vote_average"] = 8
+        assert await evaluate(source) == comparison
+        dest.write_bytes(b"replaced file")
+        assert await evaluate(source) == comparison
+        stored[f"{asset_type}_quality_rejection"]["checked"] = 0
+        assert await evaluate(source) == comparison
+        assert await evaluate(source, "unmanaged") == comparison
+        stored.update({f"{asset_type}_canonical_pending_path": source["file_path"],
+                       f"{asset_type}_canonical_pending_observation": "saved"})
+        assert await evaluate({**source, "tmdb_canonical": True, "tmdb_observation": "new"}) == comparison
+        config[f"{asset_type}_set"]["vote_threshold"] = 9
+        assert await evaluate(source) == comparison
+        unavailable = {**source, "vote_average": 6}
+        assert await evaluate(unavailable) is None
+        assert await evaluate(unavailable) is None
+        dest.unlink()
+        assert await evaluate(source) == comparison
+
+    asyncio.run(run())
+    assert downloads == [7, 8, 8, 8, 8, 8, 8, 6, 6, 8]
+    counts = tracker.snapshot()["counters"]
+    assert counts["artwork_quality_rejections"] == 8
+    assert counts["artwork_quality_rejections_reused"] == 1
+
+
+def test_episode_detail_repair_rejects_mismatched_slots_and_invalid_dates():
+    from helper.episode_identity import episode_detail_gaps, fill_episode_detail_gaps
+
+    original = {"id": 401, "overview": "", "air_date": ""}
+    assert not episode_detail_gaps(original, "number")
+    gaps = episode_detail_gaps(original, "id")
+    details = {"id": 401, "overview": "Verified", "air_date": "invalid", "season_number": 0, "episode_number": 2}
+    assert fill_episode_detail_gaps(original, None, 0, 2, gaps) == original
+    assert fill_episode_detail_gaps(original, details, 1, 2, gaps) == original
+    assert fill_episode_detail_gaps(original, details, 0, 2, gaps) == {**original, "overview": "Verified"}
+
+
+@pytest.mark.parametrize("natural", [False, True])
+def test_episode_gap_retry_uses_fresh_source_after_backoff_and_releases_match(monkeypatch, tmp_path, natural):
+    from helper.provider_retry import ProviderRetryState
+
+    calls = []
+    provider_has_summary = False
+
+    async def request(_config, endpoint, **options):
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        if endpoint == "tv/200/season/1":
+            return {"episodes": [{"id": 401, "episode_number": 1, "name": "Episode",
+                                  "overview": "Recovered" if provider_has_summary else "",
+                                  "air_date": "2021-02-01"}]}
+        calls.append(options.get("refresh_cache"))
+        return {"id": 401, "season_number": 1, "episode_number": 1,
+                "overview": "Recovered" if len(calls) == 2 else ""}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    config = build_config(tmp_path)
+    config["_provider_retry_scope"] = ("server", "library")
+    meta = {**tv_meta(), "seasons_episodes": {1: [1]},
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    flags = feature_flags(poster=False, background=False, season=False, dry_run=True)
+
+    async def build_at(saved, now):
+        retry = config["_provider_retry_state"] = ProviderRetryState(saved, now=1_614_556_800 + now)
+        retry.episodes.reserve([("server", "library", "s1")])
+        config["_tmdb_episode_detail_budget"] = [24]
+        document = {"metadata": {}}
+        result = await builder.build_tv(config, document, meta=meta, session=object(), feature_flags=flags)
+        retry.episodes.acknowledge(receipt for receipt, _ in result["_episode_recoveries"].values())
+        return {"episodes": retry.episodes.snapshot()}, document
+
+    async def run():
+        nonlocal provider_has_summary
+        saved, _ = await build_at({}, 1000)
+        assert calls == [None] and saved["episodes"]
+        later, _ = await build_at(saved, 1100)
+        assert calls == [None] and later == saved
+        provider_has_summary = natural
+        final, document = await build_at(later, 22_601)
+        assert calls == ([None] if natural else [None, True])
+        assert not final["episodes"]
+        episode = document["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][1]
+        assert episode["summary"] == "Recovered"
+
+    asyncio.run(run())
+
+
+def test_malformed_primary_episode_values_preserve_yaml_and_recover_verified_text(monkeypatch, tmp_path):
+    calls = []
+
+    async def request(_config, endpoint, **_options):
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        if endpoint == "tv/200/season/1":
+            return {"episodes": [
+                None,
+                {"episode_number": "invalid"},
+                {"id": 401, "episode_number": 1, "name": "Episode", "overview": {},
+                 "air_date": "2021-25-99", "crew": [None, {"job": ["Director"]}]},
+            ]}
+        calls.append(endpoint)
+        return {"id": 401, "season_number": 1, "episode_number": 1,
+                "overview": "Provider summary", "air_date": "also invalid"}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    config = build_config(tmp_path)
+    meta = {**tv_meta(), "seasons_episodes": {1: [1]},
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    old = {"metadata": {"Example Show (2021)": {"seasons": {1: {"episodes": {1: {
+        "originally_available": "2021-02-01", "director": ["Existing director"],
+    }}}}}}}
+    doc = {"metadata": {}}
+    asyncio.run(builder.build_tv(
+        config, doc, meta=meta, session=object(), existing_yaml_data=old,
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert calls == ["tv/200/season/1/episode/1"]
+    episode = doc["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][1]
+    assert episode["summary"] == "Provider summary"
+    assert episode["originally_available"] == "2021-02-01"
+    assert episode["director"] == ["Existing director"]
+
+
+@pytest.mark.parametrize("mode", ["kometa", "plex"])
+def test_conflicting_tmdb_slots_preserve_metadata_and_other_episodes_update(monkeypatch, tmp_path, caplog, mode):
+    caplog.set_level("DEBUG")
+    unique = {"id": 402, "episode_number": 2, "name": "Verified episode",
+              "air_date": "2021-02-01", "overview": "Verified summary"}
+
+    async def request(_config, endpoint, **_options):
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        assert endpoint == "tv/200/season/1"
+        return {"episodes": [
+            {"episode_number": 1, "id": 401, "name": "Plex ID alone is insufficient"},
+            {"episode_number": 1, "id": 405, "name": "Conflicting episode"},
+            unique, dict(unique),
+            {"episode_number": 4, "id": 404, "name": "Future conflict A"},
+            {"episode_number": 4, "id": 405, "name": "Future conflict B"},
+        ]}
+
+    async def group(*_args, **_kwargs):
+        return {"group_id": "group", "seasons": {}, "episodes": {
+            (1, 1): {"id": 401, "name": "Must never replace the contested slot"},
+            (1, 3): {"id": 403, "name": "Mapped independently"},
+        }}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    monkeypatch.setattr(builder, "resolve_episode_group_mapping", group)
+    config = build_config(tmp_path)
+    config["settings"]["mode"] = mode
+    config["_library_name"] = "TV Shows"
+    meta = {**tv_meta(), "seasons_episodes": {1: [1, 2, 3]},
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    previous = {"summary": "Keep this", "title": "Existing title"}
+    old = {"metadata": {"Example Show (2021)": {"seasons": {1: {"episodes": {1: previous}}}}}}
+    doc = {"metadata": {}}
+    result = asyncio.run(builder.build_tv(
+        config, doc, meta=meta, session=object(), existing_yaml_data=old,
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True, plex_metadata=mode == "plex"),
+    ))
+    episodes = doc["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"]
+    assert episodes[1] == previous
+    assert episodes[2]["summary"] == "Verified summary"
+    assert episodes[3]["title"] == "Mapped independently"
+    assert result["metadata_pending_count"] == 0
+    assert result["metadata_failure_reason"] == "Conflicting TMDb episode records: S01E01"
+    [mapping] = [record for record in caplog.records if "TMDb episode IDs: 401, 405" in record.message]
+    assert mapping.levelname == "DEBUG"
+    conflicts = [event for event in config["_native_observations"] if event[2] == "tmdb_slot_conflict"]
+    assert len(conflicts) == 1
+    subject, _, _, resolved, details = conflicts[0]
+    assert subject["episode_number"] == 1 and not resolved
+    assert details == {"source_tmdb_id": "200", "source_season_number": 1,
+                       "source_episode_number": 1, "tmdb_episode_ids": ["401", "405"]}
+    plex_episodes = result["plex_candidate"]["seasons"][1]["episodes"]
+    assert set(plex_episodes) == {2, 3}
+
+
+@pytest.mark.parametrize("kind", ["fields", "conflict"])
+@pytest.mark.parametrize("mode", ["kometa", "plex"])
+def test_queue_only_retry_fetches_just_its_source(monkeypatch, tmp_path, kind, mode):
+    from helper.performance import PerformanceTracker
+    from helper.provider_retry import ProviderRetryState
+
+    checked = []
+    calls = []
+
+    async def request(_config, endpoint, **options):
+        calls.append(endpoint)
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        if endpoint == "tv/200/season/1":
+            episode = {"id": 401, "episode_number": 1, "name": "Verified",
+                       "air_date": "2021-02-01", "overview": "Recovered" if checked and checked[-1] == "fixed" else ""}
+            if not checked and kind == "conflict":
+                return {"id": 10, "episodes": [episode, {**episode, "id": 499}]}
+            if checked:
+                assert options["refresh_reason"] == "episode_conflict"
+                if checked[-1] == "wrong":
+                    return {"id": 10, "episodes": [{**episode, "id": 999}]}
+            return {"id": 10, "episodes": [episode]}
+        if checked:
+            assert options["refresh_reason"] == "episode_retry"
+        return {"id": 401, "season_number": 1, "episode_number": 1,
+                "overview": "Recovered" if checked and checked[-1] == "fixed" else ""}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    config = build_config(tmp_path)
+    config["settings"]["mode"] = mode
+    config["_provider_retry_scope"] = item = ("server", "library")
+    config["_performance_tracker"] = PerformanceTracker()
+    meta = {**tv_meta(), "seasons_episodes": {1: [1]}, "child_inventory_complete": True,
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    flags = feature_flags(poster=False, background=False, season=False, dry_run=True,
+                          plex_metadata=mode == "plex")
+    old = {"metadata": {"Example Show (2021)": {
+        "match": {"title": "Example Show"},
+        "seasons": {1: {"episodes": {1: {"title": "Original"}, 2: {"title": "Untouched"}}}},
+    }}}
+
+    async def run():
+        state = {}
+        for stamp, step in [(1000, "initial"), (23000, "wrong"), (70000, "fixed")]:
+            if step != "initial":
+                checked.append(step)
+            retry = config["_provider_retry_state"] = ProviderRetryState(state, now=1_614_556_800 + stamp)
+            retry.episodes.reserve([(*item, "s1")])
+            config["_tmdb_episode_detail_budget"] = [24]
+            config["_episode_gap_only"] = step != "initial"
+            doc = {"metadata": {}}
+            calls.clear()
+            stats = await builder.build_tv(config, doc, meta=meta, session=object(),
+                                           feature_flags=flags, existing_yaml_data=old)
+            state = {"episodes": retry.episodes.snapshot()}
+            if step == "initial":
+                assert state["episodes"]
+                if kind == "conflict":
+                    assert stats["metadata_action"] == "partial"
+            else:
+                assert stats["metadata_recovery_only"]
+                assert calls == [("tv/200/season/1" if kind == "conflict" else "tv/200/season/1/episode/1")]
+                if step == "wrong":
+                    assert state["episodes"]
+                    assert stats["metadata_episodes_held"] == int(kind == "conflict")
+                    assert not doc["metadata"]
+                    continue
+                assert state["episodes"]
+                retry.episodes.acknowledge(receipt for receipt, _ in stats["_episode_recoveries"].values())
+                assert not retry.episodes.rows
+                if mode == "kometa":
+                    entry = doc["metadata"]["Example Show (2021)"]
+                    assert entry["seasons"][1]["episodes"][1]["summary"] == "Recovered"
+                    assert entry["seasons"][1]["episodes"][2]["title"] == "Untouched"
+                    assert entry["match"] == old["metadata"]["Example Show (2021)"]["match"]
+                else:
+                    assert stats["plex_candidate"]["_episode_scope_only"]
+                    assert stats["plex_candidate"]["seasons"][1]["episodes"][1]["fields"]["summary"] == "Recovered"
+                break
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_duplicate_episode_id_across_seasons_requires_both_sources(monkeypatch, tmp_path, scoped):
+    from helper.provider_retry import ProviderRetryState
+
+    calls = []
+    active = {"step": "initial"}
+    async def request(_config, route, **options):
+        calls.append(route)
+        if route == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}, {"season_number": 2}]}
+        assert "/episode/" not in route
+        season = int(route.rsplit("/", 1)[1])
+        if active["step"] != "initial":
+            assert options["refresh_reason"] == "episode_conflict"
+        episode_id = {"fixed": 402, "wrong identity": 499}.get(active["step"], 401) if season == 2 else 401
+        return {"id": 50 + season, "episodes": [
+            {"id": episode_id, "episode_number": 1, "name": f"Season {season}",
+             "overview": "Verified summary", "air_date": "2021-02-01"},
+        ]}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    config = build_config(tmp_path)
+    config["_provider_retry_scope"] = item = ("server", "library")
+    meta = {**tv_meta(), "child_inventory_complete": True, "seasons_episodes": {1: [1], 2: [1]},
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}, (2, 1): {"tmdb_id": "402"}}}
+    flags = feature_flags(poster=False, background=False, season=False, dry_run=True)
+    existing = {"metadata": {"Example Show (2021)": {"seasons": {
+        1: {"episodes": {1: {"title": "Keep one"}}}, 2: {"episodes": {1: {"title": "Keep two"}}},
+    }}}}
+
+    async def run():
+        queue_state = config["_provider_retry_state"] = ProviderRetryState({}, now=1000)
+        doc = {"metadata": {}}
+        initial = await builder.build_tv(config, doc, meta=meta, session=object(),
+                                         feature_flags=flags, existing_yaml_data=existing)
+        assert initial["metadata_episodes_held"] == 2
+        assert initial["metadata_episodes_updated"] == 0
+        assert doc["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][1]["title"] == "Keep one"
+        assert doc["metadata"]["Example Show (2021)"]["seasons"][2]["episodes"][1]["title"] == "Keep two"
+        saved = queue_state.episodes.snapshot()
+        assert len(saved) == 2
+        assert all(row["related_slots"] for row in saved.values())
+
+        config["_episode_gap_only"] = scoped
+        active["step"] = "still conflicting"
+        queue_state = config["_provider_retry_state"] = ProviderRetryState({"episodes": saved}, now=23000)
+        queue_state.episodes.reserve([(*item, "s1")])
+        stats = await builder.build_tv(config, {"metadata": {}}, meta=meta, session=object(),
+                                       feature_flags=flags, existing_yaml_data=existing)
+        assert stats["metadata_episodes_held"] == 2
+        saved = queue_state.episodes.snapshot()
+        if not scoped:
+            active["step"] = "wrong identity"
+            queue_state = config["_provider_retry_state"] = ProviderRetryState({"episodes": saved}, now=67000)
+            queue_state.episodes.reserve([(*item, "s1")])
+            stats = await builder.build_tv(config, {"metadata": {}}, meta=meta, session=object(),
+                                           feature_flags=flags, existing_yaml_data=existing)
+            assert stats["metadata_episodes_held"] == 1
+            saved = queue_state.episodes.snapshot()
+        active["step"] = "fixed"
+        queue_state = config["_provider_retry_state"] = ProviderRetryState({"episodes": saved}, now=180000)
+        queue_state.episodes.reserve([(*item, "s1")])
+        calls.clear()
+        doc = {"metadata": {}}
+        result = await builder.build_tv(config, doc, meta=meta, session=object(),
+                                        feature_flags=flags, existing_yaml_data=existing)
+        assert queue_state.episodes.rows
+        queue_state.episodes.acknowledge(receipt for receipt, _ in result["_episode_recoveries"].values())
+        assert not queue_state.episodes.rows
+        assert result["metadata_action"] == "upgraded"
+        assert sorted(calls) == (["tv/200/season/1", "tv/200/season/2"] if scoped else
+                                 ["tv/200", "tv/200/season/1", "tv/200/season/2"])
+        episodes = doc["metadata"]["Example Show (2021)"]["seasons"]
+        assert [episodes[num]["episodes"][1]["title"] for num in (1, 2)] == ["Season 1", "Season 2"]
+
+    asyncio.run(run())
+
+
+def test_scoped_retries_fall_back_without_complete_matching_baseline(monkeypatch, tmp_path):
+    from helper.provider_retry import ProviderRetryState
+
+    state = ProviderRetryState({}, now=100)
+    item = ("server", "library", "s1")
+    scope = item[:2]
+    config = {**build_config(tmp_path), "_provider_retry_state": state, "_provider_retry_scope": scope}
+    meta = {**tv_meta(), "child_inventory_complete": True,
+            "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    existing = {"metadata": {"Example Show (2021)": {"seasons": {"1": {"episodes": {"1": {}}}}}}}
+    async def run():
+        retry = builder._retry_tv_episode_slots
+        async def verify(**changes):
+            return await retry({**config, **changes}, {"metadata": {}}, existing, meta, {}, None)
+
+        assert await verify(_provider_retry_scope=None) is None
+        assert await verify() is None
+        key = state.episodes.observe(item, (1, 1), "signature", ("overview",),
+                                     source=("200", "99", "401"), target=(1, 1), direct=True, language="en-US")
+        state.episodes.reserve([item])
+        assert await retry(config, {"metadata": {}}, existing, {**meta, "plex_tmdb_ids": ["1", "2"]}, {}, None) is None
+        assert await verify(tmdb={"language": "ja"}) is None
+        assert await verify(_excluded_seasons=(1,)) is None
+        assert await retry(config, {"metadata": {}}, existing, {**meta, "episode_evidence": {}}, {}, None) is None
+        assert await retry(config, {"metadata": {}}, {}, meta, {}, None) is None
+        assert await verify(_tmdb_episode_detail_budget=[0]) is None
+        assert key in state.episodes.reserved
+
+    asyncio.run(run())
+
+
+def test_conflict_backoff_does_not_trust_a_cached_change_or_unverified_unique_slot(monkeypatch, tmp_path):
+    from helper.provider_retry import ProviderRetryState
+
+    seen = []
+    async def request(_config, route, **options):
+        if route == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        assert route == "tv/200/season/1"
+        episode = {"id": 401, "episode_number": 1, "name": "Recovered",
+                   "overview": "Verified summary", "air_date": "2021-02-01"}
+        if not seen:
+            return {"id": 50, "episodes": [episode, {**episode, "id": 402}]}
+        assert options.get("refresh_reason") == ("episode_conflict" if seen[-1] == "due" else None)
+        return {"id": 50, "episodes": [episode]}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    config = build_config(tmp_path)
+    config["_provider_retry_scope"] = item = ("server", "library")
+    meta = {**tv_meta(), "seasons_episodes": {1: [1]}, "episode_evidence": {(1, 1): {"tmdb_id": "401"}}}
+    flags = feature_flags(poster=False, background=False, season=False, dry_run=True)
+
+    async def run():
+        saved = {}
+        for stamp, expected in [(1000, "partial"), (1100, "partial"), (23000, "downloaded")]:
+            retry = config["_provider_retry_state"] = ProviderRetryState(saved, now=stamp)
+            retry.episodes.reserve([(*item, "s1")])
+            doc = {"metadata": {}}
+            result = await builder.build_tv(config, doc, meta=meta, session=object(), feature_flags=flags)
+            assert result["metadata_action"] == expected
+            retry.episodes.acknowledge(receipt for receipt, _ in result["_episode_recoveries"].values())
+            saved = {"episodes": retry.episodes.snapshot()}
+            seen.append("due" if stamp == 1100 else "cached")
+        assert not saved["episodes"]
+
+    asyncio.run(run())
+
+
+def test_pending_season_canonical_confirmation_fetches_fresh_provider_data(tmp_path, monkeypatch):
+    install_successful_asset_mocks(monkeypatch)
+    seen = []
+    pending = {"season_canonical_pending_path": "/new.jpg", "season_canonical_pending_at": "2020-01-01T00:00:00Z"}
+    monkeypatch.setattr(builder, "load_cache", lambda: {"tv:plex:s1": {"seasons": {"1": pending}}})
+
+    async def request(_config, route, **options):
+        if route == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        seen.append((route, options.get("refresh_reason")))
+        return season_details(1)
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    meta = {**tv_meta(), "seasons_episodes": {1: [1]}, "plex_seasons": [1]}
+    asyncio.run(builder.build_tv(
+        build_config(tmp_path), {"metadata": {}}, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, season=True, background=False, dry_run=True),
+    ))
+    assert seen == [("tv/200/season/1", "artwork")]
+
+
+@pytest.mark.parametrize("asset_type", ["poster", "background", "season"])
+def test_first_canonical_observation_skips_image_bytes(tmp_path, monkeypatch, asset_type):
+    from helper.performance import PerformanceTracker
+
+    path = tmp_path / "managed.jpg"
+    path.write_bytes(b"verified")
+    new_path = tmp_path / "candidate.jpg"
+    proof = {"tmdb_canonical": True, "tmdb_observation": "second", "file_path": "/new.jpg", "provider": "tmdb"}
+    season = 1 if asset_type == "season" else None
+    installed = {f"{asset_type}_source_path": "/old.jpg"}
+    cache = {"seasons": {"1": installed}} if season else installed
+    monkeypatch.setattr(builder, "load_cache", lambda: {"item": cache})
+    calls = []
+
+    async def download(*args, **_kwargs):
+        calls.append(args[2])
+        return args[2], False, 500, "download failed in test"
+
+    monkeypatch.setattr(builder, "_download_with_missing_failover", download)
+    config = build_config(tmp_path)
+    tracker = config["_performance_tracker"] = PerformanceTracker()
+
+    async def run():
+        async def decide():
+            return await builder._download_and_compare(
+                config, movie_meta(), proof, new_path, path, [], cache_key="item",
+                protection_status="managed", asset_type=asset_type, media_type="tv" if season else "movie",
+                tmdb_id="100", plex_season_number=season,
+            )
+
+        result = await decide()
+        assert result[1] is True and result[4][0] is False and result[4][2]["source_not_fetched"]
+        assert not calls
+        installed.update({f"{asset_type}_canonical_pending_path": "/new.jpg",
+                          f"{asset_type}_canonical_pending_observation": "first"})
+        assert (await decide())[1] is False
+        assert calls == [proof]
+        assert tracker.snapshot()["counters"]["artwork_canonical_downloads_avoided"] == 1
+        path.unlink()
+        assert not (await decide())[1]
+        assert len(calls) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scoped", [True, False])
+def test_policy_held_plex_episode_replays_verified_output_without_individual_tmdb_fetch(monkeypatch, tmp_path, scoped):
+    from helper.provider_retry import ProviderRetryState
+
+    config = build_config(tmp_path)
+    config["settings"]["mode"] = "plex"
+    config["_episode_gap_only"] = scoped
+    config["_provider_retry_scope"] = ("server", "library")
+    state = config["_provider_retry_state"] = ProviderRetryState({}, now=1000)
+    item = (*config["_provider_retry_scope"], "s1")
+    identity = {"rating_key": "1001", "tmdb_id": "401"}
+    key = state.episodes.observe(item, (1, 1), "verified", ("overview",), source=("200", "50", "401"),
+                                target=(1, 1), language="en-US", direct=True, evidence=identity)
+    proof = {"summary": "Verified summary"}
+    state.episodes.hold_output(state.episodes.receipt(key), proof, {"summary": "locked_skipped"}, "old", identity)
+    state.episodes.wake_plex_holds({item[:2]: "new"}, {})
+    state.episodes.reserve([item])
+    paths = []
+
+    async def request(_config, endpoint, **_options):
+        paths.append(endpoint)
+        if endpoint == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1}]}
+        assert endpoint == "tv/200/season/1"
+        return {"id": 50, "episodes": [{"id": 401, "episode_number": 1, "name": "Verified", "air_date": "2021-02-01"}]}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    meta = {**tv_meta(), "child_inventory_complete": True, "seasons_episodes": {1: [1]},
+            "episode_evidence": {(1, 1): identity}}
+    result = asyncio.run(builder.build_tv(
+        config, {"metadata": {}}, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, plex_metadata=True, dry_run=True),
+    ))
+    assert paths == ([] if scoped else ["tv/200", "tv/200/season/1"])
+    assert result["_episode_recoveries"][(1, 1)][1]["summary"] == "Verified summary"
+    assert result["plex_candidate"]["seasons"][1]["episodes"][1]["fields"]["summary"] == "Verified summary"
+
+
+def test_manual_artwork_memos_avoid_repeat_download_and_checksum(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock, Mock
+
+    from helper.performance import PerformanceTracker
+
+    config = build_config(tmp_path)
+    config["assets"]["update_policy"] = "managed"
+    config["_performance_tracker"] = tracker = PerformanceTracker()
+    destination = tmp_path / "poster.jpg"
+    destination.write_bytes(b"manual artwork")
+    cache = {"entry": {}}
+    monkeypatch.setattr(builder, "load_cache", lambda: cache)
+
+    async def cache_write(key, *args, **kw):
+        cache[key].update({k: v for k, v in kw.items() if k.endswith(("_mismatch", "_destination"))})
+    monkeypatch.setattr(builder, "meta_cache_async", cache_write)
+
+    async def download(cfg, source, target, **kw):
+        target.write_bytes(b"candidate artwork")
+        return True, 200, None
+
+    remote = AsyncMock(side_effect=download)
+    monkeypatch.setattr(builder, "download_poster", remote)
+    owner_check = Mock(wraps=builder.asset_write_allowed)
+    monkeypatch.setattr(builder, "asset_write_allowed", owner_check)
+
+    async def adopt(source):
+        return await builder.adopt_exact_tmdb_asset(
+            config, movie_meta(), "entry", destination, {"file_path": source}, None,
+            protection_status="no_ownership_record", media_type="movie", log_media_type="Movie",
+            full_title="Example Movie (2020)", tmdb_id="100", title="Example Movie", year=2020, asset_type="poster",
+        )
+
+    async def permission():
+        config.pop("_asset_destination_registry", None)
+        return await builder.protected_asset_destination_async(
+            config, "entry", destination, "poster", media_type="movie", source_path="/new.jpg",
+            full_title="Example Movie (2020)", tmdb_id="100",
+        )
+
+    async def check():
+        assert await adopt("/poster.jpg") is False
+        assert await adopt("/poster.jpg") is False
+        assert remote.await_count == 1
+        assert await adopt("/new.jpg") is False
+        assert remote.await_count == 2
+
+        cache["entry"]["poster_checksum"] = "old-checksum"
+        assert await permission() == (False, "modified")
+        assert await permission() == (False, "modified")
+        assert owner_check.call_count == 1
+        destination.write_bytes(b"updated manual artwork")
+        assert await permission() == (False, "modified")
+        assert owner_check.call_count == 2
+        destination.unlink()
+        assert await permission() == (True, "missing")
+
+    asyncio.run(check())
+    assert tracker.snapshot()["counters"]["artwork_adoption_comparisons_avoided"] == 1
+    assert tracker.snapshot()["counters"]["artwork_ownership_comparisons_avoided"] == 1
+
+
+@pytest.mark.parametrize("airdate_evidence", ["plex", "ended", "old_season"])
+def test_old_episode_outside_catalogue_queues_verified_season_review(monkeypatch, tmp_path, airdate_evidence):
+    from helper.provider_retry import ProviderRetryState
+
+    config = build_config(tmp_path)
+    scope = config["_provider_retry_scope"] = ("server", "library")
+    retry = config["_provider_retry_state"] = ProviderRetryState({}, now=1_800_000_000)
+    meta = {
+        **tv_meta(), "seasons_episodes": {1: [1, 2, 3]}, "child_inventory_complete": True,
+        "episode_ordering": "tmdb",
+        "episode_evidence": {
+            (1, 2): {"date": "2021-01-02", "title": "Old episode", "tmdb_id": "402"},
+            (1, 3): {"date": "2099-01-02", "title": "Upcoming", "tmdb_id": "403"},
+        },
+    }
+    calls = []
+    original = season_details(1)["episodes"][0]
+    show_details = {**tv_details(), "seasons": [{"season_number": 1}]}
+    if airdate_evidence != "plex":
+        meta["episode_evidence"][(1, 2)].pop("date")
+    if airdate_evidence == "ended":
+        show_details["status"] = "Ended"
+    if airdate_evidence == "old_season":
+        show_details["seasons"].append({"season_number": 2})
+    season_rows = [original]
+
+    async def fetch(_config, route, **options):
+        calls.append(route)
+        return show_details if route == "tv/200" else {"id": 10, "episodes": season_rows}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", fetch)
+    flags = feature_flags(poster=False, background=False, season=False, dry_run=True)
+
+    async def test():
+        document = {"metadata": {}}
+        output = await builder.build_tv(config, document, meta=meta, session=object(), feature_flags=flags)
+        assert output["metadata_action"] == "partial" and output["metadata_pending_count"] == 1
+        assert "S01E02" in output["metadata_failure_reason"]
+        assert "S01E03" not in output["metadata_failure_reason"]
+        assert next(iter(retry.episodes.rows.values()))["kind"] == "mapping"
+
+        config["_episode_gap_only"] = True
+        config["_provider_retry_state"] = next_retry = ProviderRetryState(
+            {"episodes": retry.episodes.snapshot()}, now=retry.episodes.now + 21601,
+        )
+        next_retry.episodes.reserve([(*scope, "s1")])
+        calls.clear()
+        assert await builder._retry_tv_episode_slots(
+            config, {}, document, {**meta, "episode_ordering": "tvdb"}, flags, object()
+        ) is None
+        assert not calls
+        held = await builder.build_tv(
+            config, {"metadata": {}}, meta=meta, session=object(), feature_flags=flags, existing_yaml_data=document
+        )
+        assert calls == ["tv/200/season/1"] and held["metadata_action"] == "partial"
+
+        config["_provider_retry_state"] = final_retry = ProviderRetryState(
+            {"episodes": next_retry.episodes.snapshot()}, now=next_retry.episodes.now + 43201,
+        )
+        final_retry.episodes.reserve([(*scope, "s1")])
+        provider_number = 4 if airdate_evidence == "plex" else 2
+        season_rows.append({"id": 402, "episode_number": provider_number, "name": "Old episode",
+                            "overview": "Confirmed summary", "air_date": "2021-01-02"})
+        calls.clear()
+        revised = {"metadata": {}}
+        recovered = await builder.build_tv(
+            config, revised, meta=meta, session=object(), feature_flags=flags, existing_yaml_data=document
+        )
+        assert calls == ["tv/200/season/1"] and recovered["metadata_action"] == "upgraded"
+        assert revised["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"][2]["summary"] == "Confirmed summary"
+
+    asyncio.run(test())
+
+
+def test_tv_uses_verified_season_scope_and_recovers_guid_across_provider_seasons(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from helper.performance import PerformanceTracker
+    from helper.provider_retry import ProviderRetryState
+    from helper.tmdb import _change_refresh_requested
+
+    config = build_config(tmp_path)
+    config["_tmdb_refresh_window"] = {"season_ids": {"200": {"52": 2}}}
+    config["_tmdb_refresh_ids"] = {"tv": {"200"}}
+    config["_performance_tracker"] = tracker = PerformanceTracker()
+    config["_provider_retry_scope"] = ("server", "library")
+    retry = config["_provider_retry_state"] = ProviderRetryState({}, now=1_800_000_000)
+    local = ("server", "library", "s1")
+    key = retry.episodes.observe(
+        local, (1, 2), "gap", (), source=("200", "51", "402"), target=(1, 2), kind="mapping", direct=True
+    )
+    comparison = []
+    archived = {"id": 402, "episode_number": 3, "name": "Displaced", "overview": "Verified GUID",
+                "air_date": "2021-01-02"}
+    meta = {
+        **tv_meta(), "seasons_episodes": {1: [1, 2], 2: [1]},
+        "child_inventory_complete": True, "episode_ordering": "tmdb",
+        "episode_evidence": {(1, 2): {"tmdb_id": "402"}},
+    }
+
+    async def get(config, route, **kw):
+        comparison.append((route, _change_refresh_requested(config, route)))
+        if route == "tv/200":
+            return {**tv_details(), "seasons": [{"season_number": 1, "id": 51}, {"season_number": 2, "id": 52}]}
+        if route.endswith("/1"):
+            return {"id": 51, "episodes": [{"id": 401, "episode_number": 1, "name": "First"}]}
+        return {"id": 52, "episodes": [{"id": 411, "episode_number": 1, "name": "Second"}, archived]}
+
+    monkeypatch.setattr(builder, "tmdb_api_request", get)
+    group_lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(builder, "resolve_episode_group_mapping", group_lookup)
+    output = {"metadata": {}}
+    stats = asyncio.run(builder.build_tv(
+        config, output, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert comparison == [("tv/200", True), ("tv/200/season/1", False), ("tv/200/season/2", True)]
+    assert tracker.snapshot()["counters"]["tmdb_shows_with_scoped_season_refresh"] == 1
+    show = output["metadata"]["Example Show (2021)"]
+    assert show["seasons"][1]["episodes"][2]["summary"] == "Verified GUID"
+    assert set(show["seasons"][2]["episodes"]) == {1}
+    assert stats["_episode_recoveries"][(1, 2)][0][0] == key
+    assert any(event[4].get("binding") == "unique_plex_tmdb_guid" for event in config["_native_observations"])
+    group_lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("source_id,expected", [(52, True), (999, False)])
+def test_tv_checks_only_adjacent_uninspected_seasons_for_a_moved_guid(monkeypatch, tmp_path, source_id, expected):
+    from unittest.mock import AsyncMock
+
+    config = build_config(tmp_path)
+    meta = {
+        **tv_meta(), "seasons_episodes": {1: [1, 2]},
+        "child_inventory_complete": True, "episode_ordering": "tmdb",
+        "episode_evidence": {(1, 2): {"tmdb_id": "402"}},
+    }
+    request = AsyncMock(side_effect=[
+        {**tv_details(), "seasons": [{"season_number": 1, "id": 51}, {"season_number": 2, "id": 52},
+                                    {"season_number": 4, "id": 54}]},
+        {"id": 51, "episodes": [{"id": 401, "episode_number": 1, "name": "First"}]},
+        {"id": source_id, "season_number": 2, "episodes": [
+            {"id": 402, "episode_number": 3, "name": "Moved", "overview": "Exact GUID", "air_date": "2021-01-02"},
+        ]},
+    ])
+    monkeypatch.setattr(builder, "tmdb_api_request", request)
+    monkeypatch.setattr(builder, "resolve_episode_group_mapping", AsyncMock(return_value=None))
+    output = {"metadata": {}}
+    asyncio.run(builder.build_tv(
+        config, output, meta=meta, session=object(),
+        feature_flags=feature_flags(poster=False, background=False, season=False, dry_run=True),
+    ))
+    assert [call.args[1] for call in request.await_args_list] == ["tv/200", "tv/200/season/1", "tv/200/season/2"]
+    episodes = output["metadata"]["Example Show (2021)"]["seasons"][1]["episodes"]
+    assert (2 in episodes) is expected

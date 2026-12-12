@@ -89,10 +89,10 @@ def test_item_outcome_visibility_separates_changes_from_field_coverage(caplog):
             flags,
         )
 
-    assert "Changed and complete (2024) | Updated" in caplog.text
-    assert "Changed fields: summary, producer | Field changes: 2" in caplog.text
-    assert "Field coverage: 100% | Missing fields: 0%" in caplog.text
-    assert "First incomplete observation (2024) | Unchanged" in caplog.text
+    assert "Changed and complete (2024)\n    Metadata  Updated" in caplog.text
+    assert "Changed fields: summary, producer\n        Field changes: 2" in caplog.text
+    assert "Field coverage: 100%\n        Missing fields: 0%" in caplog.text
+    assert "First incomplete observation (2024)\n    Metadata  Unchanged" in caplog.text
     assert "Status: First incomplete observation" in caplog.text
     assert "Incomplete but stable (2024)" not in caplog.text
     assert "Complete and stable (2024)" not in caplog.text
@@ -150,13 +150,13 @@ def test_metadata_coverage_transitions_choose_action_driven_levels(caplog):
             flags,
         )
 
-    assert "Stable incomplete (2024) | Unchanged" in caplog.text
-    assert "Improved (2024) | Unchanged" in caplog.text
+    assert "Stable incomplete (2024)\n    Metadata  Unchanged" in caplog.text
+    assert "Improved (2024)\n    Metadata  Unchanged" in caplog.text
     assert "Coverage change: 75% → 90%" in caplog.text
-    assert "Regressed (2024) | Updated" in caplog.text
+    assert "Regressed (2024)\n    Warnings\n      Metadata  Updated" in caplog.text
     assert "Coverage change: 90% → 70%" in caplog.text
     assert "Status: Field coverage regressed" in caplog.text
-    assert "Malformed history (2024) | Unchanged" in caplog.text
+    assert "Malformed history (2024)\n    Metadata  Unchanged" in caplog.text
     regression = next(
         record for record in caplog.records if "Regressed (2024)" in record.message
     )
@@ -216,8 +216,8 @@ def test_split_series_policy_outcomes_distinguish_present_from_missing(caplog):
             {"mode": "kometa"},
         )
 
-    assert "Poster policy preserved | Source: Existing" in caplog.text
-    assert "Background policy-preserved missing | Source: None" in caplog.text
+    assert "Poster  Policy preserved · Existing → Kometa assets" in caplog.text
+    assert "Background  Policy-preserved missing · Destination: Kometa assets" in caplog.text
     assert "Unchanged (2024)" not in caplog.text
 
     caplog.clear()
@@ -272,6 +272,7 @@ def test_season_outcomes_name_meaningful_seasons_and_count_quiet_states(caplog):
 
     text = caplog.text
     assert "Downloaded: 1 [S01]" in text
+    assert "TMDb supplied: S01, S02, S03" in text
     assert "Upgraded: 1 [S02]" in text
     assert "Adopted: 1 [S03]" in text
     assert "Unchanged: 1" in text
@@ -287,21 +288,48 @@ def test_season_outcomes_name_meaningful_seasons_and_count_quiet_states(caplog):
     assert "Failed: 1 [S11]" in text
 
 
-def test_all_not_due_seasons_remain_summary_only(caplog):
-    with caplog.at_level(logging.DEBUG):
-        log_item_outcomes(
-            "TV Shows",
-            "Quiet Seasons (2024)",
-            {
-                "metadata_action": "not_due",
-                "poster_action": "not_due",
-                "background_action": "not_due",
-                "season_poster_actions": {1: "not_due", 2: "not_due"},
-            },
-            {"mode": "kometa"},
-        )
-
+def test_all_not_due_seasons_are_debug_only(caplog):
+    stats = {
+        "metadata_action": "not_due", "poster_action": "not_due", "background_action": "not_due",
+        "season_poster_actions": {1: "not_due", 2: "not_due"},
+    }
+    with caplog.at_level(logging.INFO):
+        log_item_outcomes("TV Shows", "Quiet Seasons (2024)", stats, {"mode": "kometa"})
     assert "Quiet Seasons (2024)" not in caplog.text
+    with caplog.at_level(logging.DEBUG):
+        log_item_outcomes("TV Shows", "Quiet Seasons (2024)", stats, {"mode": "kometa"})
+    (record,) = caplog.records
+    assert record.levelno == logging.DEBUG
+    assert "Season posters  Destination: Kometa assets\n        Not due: 2" in record.message
+
+
+def test_item_blocks_keep_debug_context_together_without_promoting_it_to_info(caplog):
+    stats = {
+        "metadata_action": "skipped", "poster_action": "downloaded", "background_action": "not_due",
+        "percent": 100, "incomplete_percent": 0,
+        "artwork_providers": {"poster": "fanart"},
+        "artwork_provider_attempts": {"poster": [
+            {"provider": "TMDb", "status": "no_candidates"}, {"provider": "Fanart.tv", "status": "selected"},
+        ]},
+        "season_poster_actions": {1: "downloaded"},
+        "season_artwork_attempts": {1: [{"provider": "TMDb", "status": "selected"}]},
+        "storage_files": [{"path": "/kometa/example/poster.jpg", "bytes": 1024}],
+        "artwork_file_counts": {"expected": 2, "present": 1, "unreadable": 1},
+    }
+    for level in (logging.INFO, logging.DEBUG):
+        caplog.clear()
+        with caplog.at_level(level):
+            log_item_outcomes("TV Shows", "Example", stats, {"mode": "kometa"}, rating_key=52, work="New Plex item")
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert record.message.startswith("[Item] TV Shows · Example · Plex rating key: 52\n")
+        assert "Poster  Downloaded · Fanart.tv → Kometa assets" in record.message
+        assert "Provider attempts: TMDb: no candidates, Fanart.tv: selected" in record.message
+        assert "Artwork destinations  Some expected files could not be verified" in record.message
+        assert "Unreadable: 1" in record.message
+        for detail in ("Metadata  Unchanged", "Background  Not scheduled", "Work reason  New Plex item",
+                       "Local file  /kometa/example/poster.jpg", "S01 provider attempts: TMDb: selected"):
+            assert (detail in record.message) == (level == logging.DEBUG)
 
 
 def test_season_references_are_bounded(caplog):
@@ -368,6 +396,7 @@ def test_provider_cache_statistics_share_one_debug_format(caplog):
         "misses": 3,
         "evictions": 1,
         "recoveries": 0,
+        "touch_rows_written": 2,
     }
 
     with caplog.at_level(logging.DEBUG):
@@ -544,6 +573,22 @@ def test_plex_progress_rate_limits_items_and_emits_heartbeat_and_final():
     )
 
 
+def test_library_progress_reports_one_info_heartbeat_without_plex_counters(caplog):
+    import logging
+
+    now = [0.0]
+    logger = logging.getLogger("library-progress-test")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        progress = PlexMetadataProgress("TV Shows", 400, logger=logger, clock=lambda: now[0], direct_plex=False)
+        assert progress.start()
+        assert caplog.records == []
+        now[0] = 60
+        assert progress.update(10, changed=0, api_batches=0, unchanged=0, failed=0)
+    assert [record.message for record in caplog.records] == [
+        "[Processing] TV Shows | Progress | Checked: 10/400 (2.5%)"
+    ]
+
+
 def test_banner_supports_logger_and_console_and_malformed_events_are_safe(capsys):
     class CaptureLogger:
         def __init__(self):
@@ -574,3 +619,117 @@ def test_shared_field_formatter_uses_human_readable_labels():
         ("CPU cores", 28),
         ("Dry run", False),
     ) == "RAM used: 12.39 GB | CPU cores: 28 | Dry run: Disabled"
+
+
+def test_new_episode_coverage_drop_logs_as_update_and_true_loss_warns(caplog):
+    from helper.logging import log_item_outcomes
+
+    flags = {"metadata_basic": True, "mode": "kometa"}
+    stats = {"metadata_action": "upgraded", "percent": 95, "metadata_previous_percent": 96,
+             "metadata_coverage_transition": "new_episodes",
+             "kometa_coverage_delta": {"new_episodes": 1, "lost_fields": 0}}
+    with caplog.at_level("INFO"):
+        log_item_outcomes("TV Shows", "Example", stats, flags)
+        assert "New episodes added with incomplete coverage (1)" in caplog.text
+        assert caplog.records[-1].levelname == "INFO"
+        stats.update(metadata_coverage_transition="lower_source_coverage")
+        log_item_outcomes("TV Shows", "Example", stats, flags)
+        assert "Lower source coverage, existing output retained" in caplog.text
+        stats.update(metadata_coverage_transition="regressed", kometa_coverage_delta={"lost_fields": 1})
+        log_item_outcomes("TV Shows", "Example", stats, flags)
+        assert "Previously populated fields removed: 1" in caplog.text
+        assert caplog.records[-1].levelname == "WARNING"
+
+
+def test_run_notices_group_concurrent_items_and_provider_repeats(caplog):
+    import asyncio
+
+    from helper.logging import (
+        add_item_notice,
+        begin_run_notices,
+        capture_item_notices,
+        finish_run_notices,
+        log_plex_event,
+        log_tmdb_event,
+    )
+
+    logger = logging.getLogger()
+    assert not add_item_notice("error", "Outside item", "Unused")
+
+    async def item(title, rating):
+        with capture_item_notices() as notices:
+            log_builder_event(
+                "builder_tmdb_identity_warning", media_type="Movie",
+                full_title=title, reason=f"Example alias for {title}",
+            )
+            await asyncio.sleep(0)
+            log_builder_event(
+                "builder_tmdb_identity_warning", media_type="Movie",
+                full_title=title, reason=f"Example alias for {title}",
+            )
+            log_plex_event("plex_failed_extract_ids", title=title, year=2025, error=f"Plex read for {title}")
+            log_tmdb_event("tmdb_non_200", url="/example", query={}, body="example response", status=503)
+            log_tmdb_event("tmdb_failed", url="/example", query={}, retries=2)
+            log_item_outcomes("Movies", title, {"poster_action": "failed"}, {},
+                              rating_key=rating, notices=notices)
+
+    async def run():
+        token = begin_run_notices()
+        try:
+            log_plex_event("plex_critical_metadata_missing", item_key=404, missing_critical="title", result={})
+            log_plex_event("plex_failed_extract_ids", title="Inventory item", year=2025, error="External IDs unavailable")
+            await asyncio.gather(item("One", 1), item("Two", 2))
+        finally:
+            finish_run_notices(token, logger)
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run())
+    blocks = [record.message for record in caplog.records if record.message.startswith("[Item]")]
+    assert len(blocks) == 2
+    for block, title, other in zip(blocks, ("One", "Two"), ("Two", "One"), strict=True):
+        assert f"Example alias for {title}" in block and f"Example alias for {other}" not in block
+        assert f"Plex read for {title}" in block and f"Plex read for {other}" not in block
+        assert "Warnings" in block and "Errors" in block and "2 occurrences" in block
+    assert sum(r.levelno == logging.WARNING and "[Provider notices] TMDb" in r.message for r in caplog.records) == 1
+    assert sum(r.levelno == logging.ERROR and "[Provider notices] TMDb" in r.message for r in caplog.records) == 1
+    assert "TMDb · HTTP 503: 2 occurrence(s)" in caplog.text
+    assert "TMDb identity requires review: 2 item(s)" in caplog.text
+    assert "Poster · Failed: 2 item(s)" in caplog.text
+    assert "Plex external IDs unavailable: 3 item(s)" in caplog.text
+    assert "[Plex inventory] Plex rating key: 404" in caplog.text
+    assert sum(r.levelno == logging.DEBUG and "example response" in r.message for r in caplog.records) == 2
+
+
+def test_boxed_formatter_wraps_and_preserves_debug_tracebacks():
+    import sys
+
+    from helper.logging import _display_width, _log_formatter
+
+    formatter = _log_formatter()
+    for severity in (logging.INFO, logging.DEBUG):
+        try:
+            raise ValueError("example trace")
+        except ValueError:
+            record = logging.LogRecord(
+                "preview", severity, __file__, 1,
+                "[Item] " + "日本" * 80 + "\n    Path: /" + "a" * 160 + "\n\n    Done",
+                (), sys.exc_info(),
+            )
+        result = formatter.format(record)
+        rows = [line for line in result.splitlines() if line.startswith("|")]
+        assert rows and all(len(row) >= 50 and _display_width(row) == 100 and row.endswith("|") for row in rows)
+        assert "Done" in result and "ValueError: example trace" in result
+    record = logging.LogRecord("preview", logging.WARNING, __file__, 1, "Bare warning", (), None)
+    assert "Bare warning" in formatter.format(record)
+    record = logging.LogRecord("preview", logging.INFO, __file__, 1, "[Summary] " + "\u0301" * 110, (), None)
+    assert formatter.format(record).count("|") >= 4
+
+
+def test_cached_artwork_rejection_only_logs_at_debug(caplog):
+    from helper.logging import log_asset_status
+
+    with caplog.at_level(logging.DEBUG):
+        for cached in (False, True):
+            log_asset_status("STALE_CANDIDATE_DOWNGRADE", media_type="Movie", asset_type="poster",
+                             full_title="Example", context={"cached_quality_rejection": cached})
+    assert [record.levelno for record in caplog.records] == [logging.WARNING, logging.DEBUG]

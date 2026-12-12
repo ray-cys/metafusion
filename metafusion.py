@@ -11,13 +11,14 @@ import sys
 import threading
 import time
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiohttp
 import schedule
 
 from extensions.formula1 import partition_formula1_sections, run_formula1_extension
+from helper.application_followup import verify_changed
 from helper.asset_registry import AssetDestinationRegistry
 from helper.build_info import build_info
 from helper.cache import begin_cache_session, flush_cache, load_cache
@@ -63,12 +64,14 @@ from helper.diagnostics import (
     write_support_report,
     write_unresolved_work_report,
 )
+from helper.episode_identity import EPISODE_DETAIL_JOB_LIMIT
 from helper.episode_order_audit import audit_episode_order
 from helper.fanart import (
     begin_fanart_cache,
     fanart_response_cache,
     flush_fanart_cache,
 )
+from helper.findings import export_findings, publish_findings
 from helper.identity_diagnostics import run_identity_inspection
 from helper.incremental import (
     config_fingerprint,
@@ -76,27 +79,34 @@ from helper.incremental import (
     mark_library_scan_complete,
     mark_library_scan_started,
 )
-from helper.inventory_guard import evaluate_inventories
+from helper.inventory_guard import evaluate_inventories, inspect_inventory
 from helper.item_explanation import run_item_explanation
-from helper.kometa_application_verification import run_kometa_application_audit
-from helper.kometa_coordination import LockWaitInterrupted, acquire_kometa_output_lock
+from helper.kometa_application_verification import (
+    run_kometa_application_audit,
+)
 from helper.kometa_reconciliation import reconcile_kometa_metadata
 from helper.logging import (
     begin_run_file_logging,
+    begin_run_notices,
     check_sys_requirements,
     finish_run_file_logging,
+    finish_run_notices,
     format_fields,
+    format_log_counts,
     get_meta_banner,
     get_setup_logging,
     log_artwork_gap_snapshot,
     log_cleanup_event,
+    log_code_label,
     log_config_event,
     log_final_summary,
     log_main_event,
     log_section,
     redact_secrets,
 )
+from helper.managed_poster_repair import due_repairs
 from helper.mapping_diagnostics import run_mapping_diagnosis
+from helper.movie_rebinding import movie_rebind_context
 from helper.output_management import (
     OutputManagementError,
     apply_output_management,
@@ -117,6 +127,10 @@ from helper.plex import (
     connect_plex_server,
     get_plex_metadata,
     load_plex_library_inventory,
+    load_selected_plex_items,
+    plex_inventory_record,
+    plex_planning_item,
+    read_library_order,
 )
 from helper.plex_artwork_verification import (
     verify_plex_artwork,
@@ -130,6 +144,8 @@ from helper.plex_metadata import (
 from helper.plex_paths import advise_path_mappings
 from helper.provider_credentials import fanart_project_api_key
 from helper.provider_replay import write_sanitized_replay_capture
+from helper.provider_retry import ProviderRetryState, plex_recovery_policy
+from helper.provider_shape import publish_shapes
 from helper.quarantine import (
     QuarantineError,
     purge_expired_quarantine,
@@ -141,6 +157,12 @@ from helper.recovery import (
     create_recovery_bundle,
     verify_recovery_bundle,
 )
+from helper.report_archive import (
+    RECORDED_REPORTS,
+    export_recorded_report,
+    record_run_selection,
+    sweep_reports,
+)
 from helper.reporting import configure_reporting
 from helper.run_history import write_run_history_report
 from helper.runtime import (
@@ -151,6 +173,7 @@ from helper.runtime import (
     validate_runtime_identity,
     validate_runtime_paths,
 )
+from helper.scan_planner import LibraryObservation, quiet_opportunity, scan_deadline, schedule_after
 from helper.state_db import (
     SCHEMA_VERSION as STATE_SCHEMA_VERSION,
 )
@@ -494,6 +517,7 @@ def parse_cli_args(argv=None):
         choices=["list", "set", "remove"],
         help="List or maintain an explicit Plex-item to TMDb identity override",
     )
+    parser.add_argument("--export-report", choices=(*RECORDED_REPORTS,"unresolved-work","findings","action-needed"), help="Export recorded evidence without contacting providers")
     parser.add_argument(
         "--identity-review-queue",
         action="store_true",
@@ -950,6 +974,41 @@ def target_items_by_tmdb(items, tmdb_ids):
     return selected, found
 
 
+async def timed_plex_inventory(config, section, runtime_config, *, records_only=False):
+    """Measure the actual inventory fetch for one pass."""
+    started = time.monotonic()
+    try:
+        return await load_plex_library_inventory(section, runtime_config, records_only=records_only)
+    finally:
+        tracker = tracker_for(config)
+        if tracker:
+            name = "plex_discovery_inventory" if records_only else "plex_processing_inventory"
+            tracker.add_duration(name, time.monotonic() - started)
+
+
+async def hydrate_incremental_inventory(config, section, runtime, records, planned):
+    """Verify selected objects against discovery, or validate a fresh complete pass."""
+    keys = [str(item.ratingKey) for item in planned]
+    if len(keys) * 2 <= len(records):
+        started = time.monotonic()
+        try:
+            hydrated = await load_selected_plex_items(section, keys, runtime)
+            if all(plex_inventory_record(item) == records[key] for item, key in zip(hydrated, keys, strict=True)):
+                logging.getLogger(__name__).info("[Inventory] %s | Full Plex objects fetched: %d of %d",
+                                                 section.title, len(hydrated), len(records))
+                return hydrated, None
+        except Exception as error:
+            logging.getLogger(__name__).debug("Selected Plex inventory read needs a full retry for %s (%s)",
+                                             section.title, type(error).__name__)
+        finally:
+            tracker = tracker_for(config)
+            if tracker:
+                tracker.add_duration("plex_processing_inventory", time.monotonic() - started)
+    inventory = await timed_plex_inventory(config, section, runtime)
+    validate_inventory_snapshot(section.title, inventory, list(records.values()))
+    return [], inventory
+
+
 def validate_inventory_snapshot(library_name, inventory, discovery_records):
     """Reject same-size inventory replacement between discovery and processing."""
     if len(inventory) != len(discovery_records):
@@ -972,6 +1031,10 @@ def validate_inventory_snapshot(library_name, inventory, discovery_records):
             f"Plex inventory for {library_name} changed rating keys between "
             "discovery and processing; cleanup is disabled"
         )
+
+
+async def library_orders(sections):
+    return {s.title: await read_library_order(s) for s in sections if getattr(s, "type", None) == "show"}
 
 
 def build_scan_scopes(plex, sections, config):
@@ -1060,8 +1123,12 @@ def missed_schedule_due(run_times, recent_runs, max_hours=24, now=None):
 
 
 async def metafusion_main(config, logger):
+    unchanged_documents = {}
+    config["_library_timings"] = {}
+    retry_state = config.get("_provider_retry_state")
     _plex_cache.clear()
     plex_metadata_dict.clear()
+    notice_token = begin_run_notices()
     try:
         get_meta_banner(logger)
         current_build = build_info()
@@ -1100,7 +1167,6 @@ async def metafusion_main(config, logger):
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             execution = config.get("_execution", {})
             maintenance_action = execution.get("plex_metadata_maintenance")
-            inventory_started = time.monotonic()
             if maintenance_action:
                 plex = await preflight_connectors(config, session, require_tmdb=False)
             else:
@@ -1134,6 +1200,7 @@ async def metafusion_main(config, logger):
             config["_job_library_results"] = library_results
             library_filesize = {}
             successful_sections = []
+            incremental_discovery_scopes = set()
             failures = []
             sections, formula1_sections = partition_formula1_sections(
                 sections,
@@ -1141,6 +1208,7 @@ async def metafusion_main(config, logger):
                 os.environ,
                 base_config_dir=BASE_CONFIG_DIR,
             )
+            cleanup_inventory = all_libraries
             formula1_names = {section.title for section in formula1_sections}
             if formula1_names:
                 selected_libraries = [
@@ -1151,6 +1219,7 @@ async def metafusion_main(config, logger):
                     for library in all_libraries
                     if library.get("title") not in formula1_names
                 ]
+                formula1_started = time.monotonic()
                 try:
                     config["_formula1_summary"] = await run_formula1_extension(
                         formula1_sections,
@@ -1163,9 +1232,16 @@ async def metafusion_main(config, logger):
                     raise
                 except Exception as error:
                     failures.append(f"Formula 1: {error}")
+                finally:
+                    if formula1_tracker := tracker_for(config):
+                        formula1_tracker.add_duration("formula1_processing", time.monotonic() - formula1_started)
             targeted = bool(execution.get("targeted"))
             explain_selection = bool(execution.get("explain_selection"))
+            config["_verified_movie_destinations"] = {}
+            config["_verified_movie_live"] = {}
+            config["_library_orders"] = await library_orders(sections)
             scan_scopes = build_scan_scopes(plex, sections, config)
+            config["_findings_scopes"] = {s["library_name"]: s for s in scan_scopes}
             reconciliation_scopes = {scope["library_name"]: f'{scope["server_id"]}|{scope["library_uuid"]}' for scope in scan_scopes}
             if execution.get("retry_failed"):
                 retry_status = execution.get("retry_status", "all")
@@ -1200,6 +1276,7 @@ async def metafusion_main(config, logger):
                 config,
                 scan_decisions,
                 targeted=targeted,
+                force_provider_baseline=execution.get("full_scan", False),
             )
             config["_tmdb_change_plan"] = tmdb_change_plan
             config["_tmdb_change_summary"] = {
@@ -1216,13 +1293,20 @@ async def metafusion_main(config, logger):
                 )
             run_feature_flags = dict(feature_flags)
             cleanup_skip_reason = None
-            all_full_scan = False
+            observations = {}
+            durations = {}
+            slot = config.get("_scheduled_slot")
+            slots = config.get("settings", {}).get("run_times", []) if config.get("settings", {}).get("schedule") else []
+            interval_hours = max(1.0, float(config.get("incremental", {}).get("full_scan_interval_hours", 168)))
+            adaptive = not (targeted or explain_selection or execution.get("library_audit")
+                            or feature_flags.get("dry_run"))
+            config["_scan_summary"] = []
 
             missing_discovered_libraries = []
             if config.get("_library_discovery_auto", False):
                 eligible_libraries = [
                     library
-                    for library in all_libraries
+                    for library in cleanup_inventory
                     if normalize_library_type(library.get("type")) in {"movie", "tv"}
                 ]
                 inventory_function = (
@@ -1255,6 +1339,9 @@ async def metafusion_main(config, logger):
                     + ", ".join(sorted(missing_selected))
                 )
 
+            if "_run_selection" in config:
+                config["_run_selection_libraries"] = [section.title for section in sections] + sorted(missing_selected)
+                config["_run_selection_extensions"] = sorted(formula1_names)
             if not sections and not formula1_sections:
                 log_main_event("main_no_libraries")
                 failures.append("No configured Plex libraries were available")
@@ -1280,7 +1367,7 @@ async def metafusion_main(config, logger):
                             scan_decisions[
                                 (scope["server_id"], scope["library_uuid"])
                             ] = True
-                all_full_scan = bool(scan_decisions) and all(scan_decisions.values())
+                            scope["scan_reason"] = "missing Kometa output"
                 if targeted and feature_flags.get("cleanup", False):
                     cleanup_skip_reason = (
                         "targeted run; full reconciliation requires every configured "
@@ -1294,12 +1381,6 @@ async def metafusion_main(config, logger):
                             "requires a complete stable inventory"
                         )
                     run_feature_flags["cleanup"] = False
-                elif not all_full_scan:
-                    if feature_flags.get("cleanup", False):
-                        cleanup_skip_reason = (
-                            "incremental run; full reconciliation required"
-                        )
-                    run_feature_flags["cleanup"] = False
                 section_inventory_records = {}
                 identity_counts = Counter()
                 edition_counts = Counter()
@@ -1307,11 +1388,14 @@ async def metafusion_main(config, logger):
                 found_tmdb_ids = set()
                 for section in sections:
                     try:
-                        inventory = await load_plex_library_inventory(
+                        discovery_started = time.monotonic()
+                        inventory = await timed_plex_inventory(
+                            config,
                             section,
                             runtime_config,
                             records_only=True,
                         )
+                        config["_library_timings"].setdefault(section.title, {})["Plex inventory loading"] = time.monotonic() - discovery_started
                         section_inventory_records[section.title] = inventory
                         requested_tmdb = {
                             str(value)
@@ -1374,7 +1458,9 @@ async def metafusion_main(config, logger):
                         "TMDb IDs not exposed by Plex GUIDs: "
                         + ", ".join(sorted(missing_tmdb_ids))
                     )
+                change_feed_elapsed = 0.0
                 if tmdb_change_plan.get("status") == "ready":
+                    change_feed_started = time.monotonic()
                     try:
                         change_summary = await collect_tmdb_change_rechecks(
                             config,
@@ -1386,15 +1472,31 @@ async def metafusion_main(config, logger):
                         selected_items = change_summary.get("selected_items", {})
                         logger.info(
                             "[TMDb] Change-aware recheck | Window: %s to %s | "
-                            "Pages: Movies: %d, TV Shows: %d | "
-                            "Selected Plex items: Movies: %d, TV Shows: %d",
+                            "Pages: Movies: %d, TV Shows: %d | Closed pages reused: %d | "
+                            "Selected Plex items: Movies: %d, TV Shows: %d | Detail probes: %d | Classified matches: %d",
                             tmdb_change_plan.get("start_date"),
                             tmdb_change_plan.get("end_date"),
                             change_summary.get("pages", {}).get("movie", 0),
                             change_summary.get("pages", {}).get("tv", 0),
+                            change_summary.get("closed_pages_reused", 0),
                             selected_items.get("movie", 0),
                             selected_items.get("tv", 0),
+                            change_summary.get("detail_probes", 0),
+                            sum(len(items) for items in change_summary.get("change_work", {}).values()),
                         )
+                        if probe_outcomes := change_summary.get("probe_outcomes"):
+                            logger.info(
+                                "[TMDb] Change-detail outcomes | %s",
+                                format_fields(*(
+                                    (label, probe_outcomes.get(key, 0))
+                                    for key, label in (
+                                        ("classified", "Classified"), ("season_scoped", "Season scoped"),
+                                        ("empty", "Empty"), ("unsupported", "Unsupported"),
+                                        ("incomplete", "Incomplete"), ("timeout", "Timeout"),
+                                        ("request_error", "Request error"),
+                                    )
+                                )),
+                            )
                     except TMDbChangeFeedError as change_error:
                         tmdb_change_plan["status"] = "feed_unavailable"
                         tmdb_change_plan["checkpoint_candidate"] = None
@@ -1404,6 +1506,8 @@ async def metafusion_main(config, logger):
                             "remain active: %s",
                             change_error,
                         )
+                    finally:
+                        change_feed_elapsed = time.monotonic() - change_feed_started
                 if execution.get("plan") or execution.get("library_audit"):
                     loaded_counts = {
                         scope["library_name"]: scope.get("item_count")
@@ -1428,9 +1532,7 @@ async def metafusion_main(config, logger):
                     ]
                 performance = tracker_for(config)
                 if performance:
-                    performance.add_duration(
-                        "plex_inventory", time.monotonic() - inventory_started
-                    )
+                    performance.add_duration("tmdb_change_feed", change_feed_elapsed)
 
                 if maintenance_action:
                     if not mode_check(config, "plex"):
@@ -1448,10 +1550,12 @@ async def metafusion_main(config, logger):
                     maintenance_failures = list(failures)
                     for section in sections:
                         library_config = config_for_library(config, section.title)
+                        library_config["_provider_shapes"] = config.setdefault("_provider_shapes", {})
                         library_config["_kometa_reconciliation_library"] = section.title
                         library_config["_kometa_reconciliation_scope"] = reconciliation_scopes.get(section.title)
                         library_config["_kometa_generated_definitions"] = config.setdefault("_kometa_generated_definitions", {})
-                        inventory = await load_plex_library_inventory(
+                        inventory = await timed_plex_inventory(
+                            config,
                             section,
                             runtime_config,
                         )
@@ -1498,24 +1602,27 @@ async def metafusion_main(config, logger):
                     )
                     return
 
-                canary_result, _canary_report = await run_upgrade_canary(
-                    sections,
-                    section_inventory_records,
-                    config,
-                    session=session,
-                    server_id=getattr(plex, "machineIdentifier", None) or "unknown",
-                    plex_version=getattr(plex, "version", "unknown"),
-                    identity_counts=identity_counts,
-                    edition_counts=edition_counts,
-                    current=current_build,
-                )
-                if canary_result:
-                    config["_upgrade_canary_result"] = canary_result
-                    logger.info(
-                        "[Canary] Upgrade qualification passed | Samples: %d | "
-                        "Details: stored in SQLite",
-                        len(canary_result.get("samples", [])),
+                if formula1_sections and not sections:
+                    logger.info("[Canary] Core upgrade check skipped | Selected libraries are handled by the Formula 1 extension")
+                else:
+                    canary_result, _canary_report = await run_upgrade_canary(
+                        sections,
+                        section_inventory_records,
+                        config,
+                        session=session,
+                        server_id=getattr(plex, "machineIdentifier", None) or "unknown",
+                        plex_version=getattr(plex, "version", "unknown"),
+                        identity_counts=identity_counts,
+                        edition_counts=edition_counts,
+                        current=current_build,
                     )
+                    if canary_result:
+                        config["_upgrade_canary_result"] = canary_result
+                        logger.info(
+                            "[Canary] Upgrade qualification passed | Samples: %d | "
+                            "Details: stored in SQLite",
+                            len(canary_result.get("samples", [])),
+                        )
 
                 asset_destination_registry = AssetDestinationRegistry()
                 cache_store = load_cache()
@@ -1523,39 +1630,67 @@ async def metafusion_main(config, logger):
                     asset_destination_registry = AssetDestinationRegistry(
                         cache_store.asset_destination_records()
                     )
+                changed_tmdb_ids = {
+                    media_type: frozenset(str(value) for value in ids if value is not None)
+                    for media_type, ids in config["_tmdb_change_summary"].get("changed_ids", {}).items()
+                }
+                if retry_state is not None and not (targeted or explain_selection or execution.get("library_audit")):
+                    retry_state.episodes.wake_plex_holds(
+                        {
+                            (str(scope["server_id"]), str(scope["library_uuid"])): plex_recovery_policy(
+                                config_for_library(config, scope["library_name"])
+                            )
+                            for scope in scan_scopes
+                        },
+                        {
+                            (str(scope["server_id"]), str(scope["library_uuid"]), str(item["rating_key"])):
+                                item.get("planning", {}).get("updatedAt")
+                            for scope in scan_scopes for item in section_inventory_records.get(scope["library_name"], ())
+                            if item.get("media_type") == "tv"
+                        },
+                    )
+                    woken = retry_state.episodes.wake(tmdb_change_plan.get("episode_gap_changes", {}))
+                    if performance:
+                        performance.increment("episode_gaps_woken", woken)
+                    retry_state.episodes.reserve(
+                        (str(scope["server_id"]), str(scope["library_uuid"]), str(item["rating_key"]))
+                        for scope in scan_scopes
+                        for flags in (get_feature_flags(config_for_library(config, scope["library_name"])),)
+                        if flags["metadata_basic"] or flags["metadata_enhanced"]
+                        for item in section_inventory_records.get(scope["library_name"], ())
+                        if item.get("media_type") in {"show", "tv"} and item.get("rating_key") is not None
+                    )
                 for section in sections:
                     if section.title not in section_inventory_records:
                         continue
                     try:
-                        inventory = await load_plex_library_inventory(
-                            section,
-                            runtime_config,
-                        )
-                        validate_inventory_snapshot(
-                            section.title,
-                            inventory,
-                            section_inventory_records.get(section.title, []),
-                        )
-                        selected_inventory, _matched = target_items_by_tmdb(
-                            inventory,
-                            execution.get("tmdb_ids"),
-                        )
                         library_config = config_for_library(config, section.title)
+                        library_config["_provider_shapes"] = config.setdefault("_provider_shapes", {})
                         library_config["_kometa_reconciliation_library"] = section.title
                         library_config["_kometa_reconciliation_scope"] = reconciliation_scopes.get(section.title)
                         library_config["_kometa_generated_definitions"] = config.setdefault("_kometa_generated_definitions", {})
                         library_config["_metadata_provenance_records"] = (
                             config.setdefault("_metadata_provenance_records", [])
                         )
-                        library_config["_tmdb_refresh_ids"] = config.get(
-                            "_tmdb_change_summary", {}
-                        ).get("changed_ids", {})
+                        library_config["_tmdb_refreshed_queries"] = config.setdefault("_tmdb_refreshed_queries", set())
+                        library_config["_lookup_outcomes"] = {}
+                        library_config["_tmdb_episode_detail_budget"] = config.setdefault("_tmdb_episode_detail_budget", [EPISODE_DETAIL_JOB_LIMIT])
+                        library_config["_coverage_items"] = config.setdefault("_coverage_items", {})
+                        library_config["_tmdb_change_work"] = config.get("_tmdb_change_summary", {}).get("change_work", {}).get(section.title, {})
+                        library_config["_tmdb_refresh_window"] = tmdb_change_plan.get("refresh_window") if tmdb_change_plan.get("status") == "ready" else None
+                        library_config["_tmdb_refresh_ids"] = changed_tmdb_ids
+                        library_config["_tmdb_top_level_change_ids"] = {
+                            endpoint.split("/", 1)[1]
+                            for endpoint in (library_config["_tmdb_refresh_window"] or {}).get("verified", ())
+                            if endpoint.startswith("tv/")
+                        }
                         library_config["_asset_destination_registry"] = (
                             asset_destination_registry
                         )
                         library_config["_artwork_gaps"] = config.setdefault(
                             "_artwork_gaps", []
                         )
+                        library_config["_native_observations"] = config.setdefault("_native_observations", [])
                         library_config["_artwork_evaluations"] = config.setdefault(
                             "_artwork_evaluations", []
                         )
@@ -1568,20 +1703,91 @@ async def metafusion_main(config, logger):
                         library_config["_adoption_audit_records"] = config.setdefault(
                             "_adoption_audit_records", []
                         )
-                        if execution.get("library_audit") and normalize_library_type(section.type) == "tv":
-                            audit_record = next(r for r in config["_library_audit_records"] if r["library"] == section.title)
-                            audit_record["episode_order"] = await audit_episode_order(
-                                section, selected_inventory, section_inventory_records[section.title], library_config, session
-                            )
                         scope = next(
                             candidate
                             for candidate in scan_scopes
                             if candidate["library_name"] == section.title
                         )
-                        section_full_scan = scan_decisions.get(
-                            (scope["server_id"], scope["library_uuid"]), True
-                        )
+                        key = (scope["server_id"], scope["library_uuid"])
+                        if retry_state is not None:
+                            library_config["_provider_retry_state"] = retry_state
+                            library_config["_provider_retry_scope"] = tuple(map(str, key))
+                            library_config["_episode_gap_due"] = retry_state.episodes.ratings.get(tuple(map(str, key)), ())
+                        if not (targeted or explain_selection or execution.get("library_audit") or feature_flags.get("dry_run")):
+                            repairs = due_repairs((config.get("settings", {}).get("mode", "kometa").lower(), *key), path=STATE_DATABASE)
+                            library_config["_managed_repairs"] = repairs
+                            config.setdefault("_managed_repair_batches", {})[section.title] = repairs
+                        section_full_scan = scan_decisions.get(key, True)
+                        if execution.get("full_scan"):
+                            scope["scan_reason"] = "requested full scan"
+                        elif tmdb_change_plan.get("force_full_scan"):
+                            scope["scan_reason"] = "TMDb baseline required"
+                        library_config["_findings_scope"] = scope
+                        if adaptive and not missing_discovered_libraries:
+                            observation = LibraryObservation(scope, section_inventory_records[section.title])
+                            observations[section.title] = observation
+                            if observation.valid and not section_full_scan:
+                                if observation.confirm:
+                                    scope["scan_reason"] = "confirm observed disappearance"
+                                    section_full_scan = True
+                                elif quiet_opportunity(observation.history, slot, slots,
+                                                       start_time, scan_deadline(scope, interval_hours), interval_hours):
+                                    scope["scan_reason"] = "quieter scheduled slot near deadline"
+                                    section_full_scan = True
+                                scan_decisions[key] = section_full_scan
+                        if ((section_full_scan or (section.title in observations and observations[section.title].missing))
+                                and not targeted and not failures and not missing_discovered_libraries
+                                and not execution.get("library_audit") and not explain_selection
+                                and not feature_flags.get("dry_run") and getattr(section, "type", None) == "movie"
+                                and all(lib["title"] in section_inventory_records for lib in all_libraries
+                                        if normalize_library_type(lib.get("type")) == "movie")
+                                and inspect_inventory(scope, section_inventory_records[section.title])["status"] == "trusted"):
+                            context = movie_rebind_context(library_config, scope, section_inventory_records)
+                            asset_destination_registry.reconcile_departed_movies(context, cache_store)
+                            scope_key = (scope["server_id"], scope["library_uuid"])
+                            config["_verified_movie_destinations"][scope_key] = context["destinations"]
+                            config["_verified_movie_live"][scope_key] = context["live"]
+                        inventory_started = time.monotonic()
+                        discovery = section_inventory_records[section.title]
+                        hydrate = None
+                        if (not section_full_scan and not targeted and not explain_selection
+                                and not execution.get("plan") and not execution.get("library_audit")
+                                and not feature_flags.get("dry_run") and callable(getattr(getattr(section, "_server", None), "fetchItems", None))
+                                and all(record.get("planning") and str(record.get("rating_key", "")).isdigit()
+                                        and record["planning"]["updatedAt"] is not None
+                                        and (record["media_type"] != "tv" or all(record["planning"][field] is not None
+                                                                               for field in ("childCount", "leafCount")))
+                                        for record in discovery)):
+                            by_key = {record["rating_key"]: record for record in discovery}
+                            inventory = [plex_planning_item(record) for record in discovery]
+
+                            async def hydrate(planned, section=section, by_key=by_key):
+                                items, fallback = await hydrate_incremental_inventory(config, section, runtime_config, by_key, planned)
+                                if fallback is None:
+                                    incremental_discovery_scopes.add(reconciliation_scopes[section.title])
+                                return items, fallback
+                        else:
+                            inventory = await timed_plex_inventory(config, section, runtime_config)
+                            validate_inventory_snapshot(section.title, inventory, discovery)
+                        library_config["_library_timings"] = config["_library_timings"].setdefault(section.title, {})
+                        library_config["_library_timings"]["Processing inventory setup"] = time.monotonic() - inventory_started
+                        # Cleanup still gets the full validated Plex inventory. Only provider work is selective.
                         library_flags = dict(get_feature_flags(library_config))
+                        selective = adaptive and tmdb_change_plan.get("status") == "ready"
+                        if (selective and section_full_scan and mode_check(library_config, "kometa")
+                                and (library_flags["metadata_basic"] or library_flags["metadata_enhanced"])):
+                            output = Path(library_config.get("settings", {}).get("path", ".")) / "metadata"
+                            output /= f"{normalize_library_type(section.type)}_metadata.yml"
+                            selective = output.is_file()
+                        library_config["_tmdb_selective_planning"] = selective
+                        if selective and section_full_scan:
+                            logger.info("[Inventory] %s | Full Plex reconciliation with selective provider work", section.title)
+                        selected_inventory, _matched = target_items_by_tmdb(inventory, execution.get("tmdb_ids"))
+                        if execution.get("library_audit") and normalize_library_type(section.type) == "tv":
+                            audit_record = next(r for r in config["_library_audit_records"] if r["library"] == section.title)
+                            audit_record["episode_order"] = await audit_episode_order(
+                                section, selected_inventory, section_inventory_records[section.title], library_config, session
+                            )
                         if not section_full_scan:
                             library_flags["cleanup"] = False
                         if not targeted and not explain_selection:
@@ -1598,15 +1804,18 @@ async def metafusion_main(config, logger):
                                 library_item_counts=library_item_counts,
                                 metadata_summaries=metadata_summaries,
                                 library_filesize=library_filesize,
-                                season_cache={},
-                                episode_cache={},
-                                movie_cache={},
+                                # Extraction keeps the normalized item in the per-run Plex cache.
+                                # Raw parts, episodes and seasons only need to live for one extraction.
+                                collect_item_results=False,
+                                unchanged_documents=unchanged_documents,
                                 session=session,
                                 feature_flags=library_flags,
                                 full_scan=section_full_scan,
                                 rating_keys=execution.get("rating_keys"),
                                 incremental_fingerprint=config_fingerprint(library_config),
                                 all_items=selected_inventory,
+                                library_available=len(inventory),
+                                hydrate_planned_items=hydrate,
                                 global_identity_counts=identity_counts,
                                 global_edition_counts=edition_counts,
                                 explain_selection=explain_selection,
@@ -1617,6 +1826,8 @@ async def metafusion_main(config, logger):
                                 .get(section.title, set()),
                             )
                         finally:
+                            durations[section.title] = time.monotonic() - library_started
+                            library_config["_library_timings"]["Library processing total"] = durations[section.title]
                             performance = tracker_for(config)
                             if performance:
                                 performance.add_duration(
@@ -1646,9 +1857,10 @@ async def metafusion_main(config, logger):
                                 for name in ("poster", "background", "season")
                                 if library_flags.get(name, False)
                             )
-                            config.setdefault(
-                                "_successful_full_scan_work", {}
-                            )[section.title] = sorted(evaluated_work)
+                            if not selective:
+                                config.setdefault(
+                                    "_successful_full_scan_work", {}
+                                )[section.title] = sorted(evaluated_work)
                         summary = metadata_summaries.get(section.title, {})
                         library_summary = summary.get("library_summary", {})
                         failed_items = int(library_summary.get("item_failures", 0))
@@ -1662,12 +1874,6 @@ async def metafusion_main(config, logger):
                                 library_summary.get("incremental_skipped", 0)
                             ),
                         }
-                        if not targeted and not explain_selection:
-                            mark_library_scan_complete(
-                                [scope],
-                                full_scan=section_full_scan,
-                                dry_run=feature_flags.get("dry_run", False),
-                            )
                     except asyncio.CancelledError:
                         raise
                     except Exception as error:
@@ -1691,17 +1897,59 @@ async def metafusion_main(config, logger):
                             ),
                         }
 
-            scanned_names = {s.title for s in successful_sections}
+            scanned_names = {s.title for s in successful_sections if not library_results[s.title]["items_failed"]}
             reports, held = evaluate_inventories(
                 config, [s for s in scan_scopes if s["library_name"] in scanned_names],
                 section_inventory_records, scan_decisions, logger,
-                writable=not (targeted or failures or missing_discovered_libraries
+                writable=not (targeted or explain_selection or execution.get("library_audit") or missing_selected or missing_discovered_libraries
                               or config.get("settings", {}).get("dry_run", False)),
             )
-            config["_held_inventory_scopes"] = {reconciliation_scopes[name] for name in held}
+            config["_findings_guard"] = reports
+            if not (targeted or failures or missing_discovered_libraries):
+                config["_findings_inventory"] = {
+                    (s["server_id"], s["library_uuid"]): {str(r["rating_key"]) for r in section_inventory_records[s["library_name"]]}
+                    for s in scan_scopes if s["library_name"] in config.get("_successful_full_scan_libraries", [])
+                    and s["library_name"] not in held and reports.get(s["library_name"], {}).get("status") in {"trusted", "accepted"}
+                }
+            if retry_state and not (targeted or explain_selection or execution.get("library_audit")
+                                    or failures or missing_selected or missing_discovered_libraries
+                                    or feature_flags.get("dry_run", False)):
+                retry_state.episodes.retire(
+                    {tuple(map(str, scope)): ratings for scope, ratings in config.get("_findings_inventory", {}).items()},
+                    logger=logger,
+                )
+            config["_held_inventory_scopes"] = {reconciliation_scopes[name] for name in held} | incremental_discovery_scopes
             for record in config.get("_library_audit_records", []):
                 record["inventory_guard"] = reports.get(record["library"], {})
-            cleanup_sections = [s for s in successful_sections if s.title not in held]
+            verified = scanned_names - held
+            config["_successful_full_scan_libraries"] = [
+                name for name in config.get("_successful_full_scan_libraries", []) if name in verified
+            ]
+            config["_successful_full_scan_work"] = {
+                name: work for name, work in config.get("_successful_full_scan_work", {}).items() if name in verified
+            }
+            for scope in scan_scopes:
+                name = scope["library_name"]
+                full = scan_decisions.get((scope["server_id"], scope["library_uuid"]), True)
+                healthy = name in verified
+                if adaptive and slot and name not in observations and name in library_results and not missing_discovered_libraries:
+                    observations[name] = LibraryObservation(scope, [])
+                if adaptive and name in observations:
+                    observations[name].finish(success=healthy and not missing_discovered_libraries and not missing_selected,
+                                              full=full, slot=slot, elapsed=durations.get(name, 0))
+                if healthy and not missing_discovered_libraries and not missing_selected and not targeted and not explain_selection and not execution.get("library_audit"):
+                    mark_library_scan_complete([scope], full_scan=full, dry_run=feature_flags.get("dry_run", False))
+                    if full and adaptive:
+                        scope["last_full"] = datetime.now(timezone.utc).isoformat()
+            full_names = {s["library_name"] for s in scan_scopes
+                          if scan_decisions.get((s["server_id"], s["library_uuid"]), True)}
+            cleanup_sections = [s for s in successful_sections if s.title in verified and s.title in full_names]
+            if run_feature_flags.get("cleanup") and not any(scan_decisions.values()):
+                cleanup_skip_reason = "incremental run; full reconciliation required"
+                run_feature_flags["cleanup"] = False
+            config["_partial_inventory_run"] = len(cleanup_sections) != len([lib for lib in all_libraries
+                if normalize_library_type(lib.get("type")) in {"movie", "tv"}])
+            config.pop("_quarantine_owners", None)
             config["_cleanup_scopes"] = {}
             cleanup_result = CleanupResult(
                 mode=config.get("settings", {}).get("mode", "kometa")
@@ -1709,16 +1957,28 @@ async def metafusion_main(config, logger):
             if run_feature_flags.get("cleanup", False):
                 safe_library_types = set()
                 partial_scopes = {}
-                if not failures:
+                if not missing_selected:
                     safe_library_types = complete_inventory_types(
-                        all_libraries, cleanup_sections
+                        cleanup_inventory, cleanup_sections
                     )
                     scanned = {section.title for section in cleanup_sections}
                     partial_scopes, config["_cleanup_scopes"] = await cleanup_scopes(
-                        plex, all_libraries,
+                        plex, cleanup_inventory,
                         [scope for scope in scan_scopes if scope["library_name"] in scanned],
                         safe_library_types, config,
                     )
+                for lib in all_libraries:
+                    kind = normalize_library_type(lib.get("type"))
+                    if lib["title"] in (held | (set(library_results) - scanned_names)) and kind in partial_scopes:
+                        del partial_scopes[kind]
+                        config["_cleanup_scopes"][kind] = "Deferred | Sibling inventory held or incomplete"
+                if formula1_names:
+                    allowed = safe_library_types | set(partial_scopes)
+                    names = {lib["title"] for lib in all_libraries if normalize_library_type(lib["type"]) in allowed}
+                    config["_quarantine_owners"] = {
+                        (s["server_id"], s["library_uuid"]) for s in scan_scopes
+                        if s["library_name"] in names & verified & full_names
+                    }
                 kometa_root = config.get("settings", {}).get("path", ".")
                 asset_path = Path(kometa_root) / "assets"
                 try:
@@ -1729,6 +1989,10 @@ async def metafusion_main(config, logger):
                         feature_flags=run_feature_flags,
                         safe_library_types=safe_library_types,
                         partial_scopes=partial_scopes,
+                        verified_inventory=[
+                            record for name in scanned
+                            for record in section_inventory_records[name]
+                        ] if safe_library_types or partial_scopes else [],
                     )
                 except CleanupError as error:
                     cleanup_result = error.result or CleanupResult(
@@ -1742,15 +2006,56 @@ async def metafusion_main(config, logger):
                 log_cleanup_event(
                     "cleanup_skipped_run_scope", reason=cleanup_skip_reason
                 )
+            authorized_names = {s.title for s in cleanup_sections}
+            for scope in scan_scopes:
+                name = scope["library_name"]
+                kind = next((normalize_library_type(lib.get("type")) for lib in all_libraries if lib["title"] == name), None)
+                authority = config["_cleanup_scopes"].get(kind, "deferred")
+                eligible = name in authorized_names and run_feature_flags.get("cleanup") and not missing_selected
+                deadline = scan_deadline(scope, interval_hours)
+                pending = name in observations and bool(observations[name].missing) and name not in full_names
+                next_slot = schedule_after(start_time if pending else max(start_time, deadline or start_time),
+                                           slots, inclusive=not pending)
+                if pending and name in verified and not missing_selected and not missing_discovered_libraries:
+                    scope["scan_reason"] = "incremental; disappearance queued for confirmation"
+                config["_scan_summary"].append((name, scope.get("scan_reason", "targeted" if targeted else "full scan"),
+                    scope.get("last_full") or "none", deadline or "next eligible run", next_slot or "manual",
+                    authority if eligible else "held" if name in held else cleanup_skip_reason or "ineligible"))
             config["_cleanup_result"] = cleanup_result
+            config["_readback_documents"] = {}
             reconciliation = reconcile_kometa_metadata(
                 config,
                 [{**record, "library_name": name, "scope": reconciliation_scopes.get(name)} for name, records in section_inventory_records.items() for record in records],
                 complete=not failures and not targeted and not missing_discovered_libraries,
+                unchanged_documents=unchanged_documents,
             )
-            logger.info("[Kometa] Metadata reconciliation | %s", reconciliation)
+            unchanged_documents.clear()
+            logger.info(
+                "[Kometa] Metadata reconciliation | %s",
+                format_fields(
+                    ("Status", log_code_label(reconciliation["status"])),
+                    ("Restored", reconciliation["restored"]),
+                    ("Deferred", reconciliation["deferred"]),
+                    ("Protected", reconciliation["protected"]),
+                ),
+            )
 
+            if not targeted:
+                config["_coverage_inventory"] = section_inventory_records
+            publish_shapes(config)
+            await verify_changed(config, successful_sections, section_inventory_records, session, logger)
+            config.pop("_readback_documents", None)
             elapsed_time = (datetime.now().astimezone() - start_time).total_seconds()
+            config["_summary_run_failed"] = bool(failures)
+            config["_metadata_updates"] = sum(
+                int((record.get("library_summary") or {}).get(field, 0))
+                for record in metadata_summaries.values() if record
+                for field in ("meta_downloaded", "meta_upgraded")
+            )
+            config["_plex_metadata_batches"] = sum(
+                int((record.get("library_summary") or {}).get("plex_metadata_writes", 0))
+                for record in metadata_summaries.values() if record
+            )
             log_final_summary(
                 logger,
                 elapsed_time,
@@ -1766,6 +2071,7 @@ async def metafusion_main(config, logger):
             if failures:
                 raise RuntimeError("; ".join(failures))
     finally:
+        finish_run_notices(notice_token, logger)
         _plex_cache.clear()
         plex_metadata_dict.clear()
 
@@ -1799,32 +2105,15 @@ def request_shutdown(_signum=None, _frame=None):
         ).start()
 
 
-def _record_lock_wait(logger, runtime_status):
-    logger.info("[Scheduler] Waiting for Kometa output lock")
-    if runtime_status:
-        runtime_status.waiting_for_kometa()
-
-
 def run_metafusion_job(config, logger, runtime_status=None):
     configure_reporting(config)
     global _active_loop, _active_task
     job_lock = None
-    output_lock = None
     run_log_handler = None
     if not config.get("settings", {}).get("dry_run", False):
         job_lock = JobRunLock(Path(BASE_CONFIG_DIR) / ".metafusion-run.lock")
         try:
             job_lock.acquire()
-            output_lock = acquire_kometa_output_lock(
-                config, wait_seconds=7200, shutdown=shutdown_requested,
-                on_wait=lambda: _record_lock_wait(logger, runtime_status),
-            )
-        except LockWaitInterrupted as error:
-            job_lock.release()
-            logger.info("[Scheduler] Interrupted before processing | %s", error)
-            if runtime_status:
-                runtime_status.run_finished(False, error=error, interrupted=True)
-            return False
         except (JobAlreadyRunningError, OSError) as error:
             job_lock.release()
             if isinstance(error, JobAlreadyRunningError):
@@ -1853,8 +2142,6 @@ def run_metafusion_job(config, logger, runtime_status=None):
         try:
             finish_run_file_logging(config, logger, run_log_handler)
         finally:
-            if output_lock is not None:
-                output_lock.release()
             if job_lock is not None:
                 job_lock.release()
         raise
@@ -1863,9 +2150,31 @@ def run_metafusion_job(config, logger, runtime_status=None):
 
     success = False
     error = None
+    config["_findings_started"] = datetime.now(timezone.utc).isoformat()
+    config["_coverage_inventory"] = {}
+    config["_coverage_items"] = {}
+    config["_tmdb_episode_detail_budget"] = [EPISODE_DETAIL_JOB_LIMIT]
+    config["_provider_retry_state"] = ProviderRetryState.load(
+        logger, path=STATE_DATABASE, writable=not config.get("settings", {}).get("dry_run", False)
+    )
+    config["_managed_repair_batches"] = {}
+    config["_findings_scopes"] = {}
+    config["_findings_inventory"] = {}
+    config["_formula1_drop_accepted"] = False
+    config["_findings_guard"] = {}
+    config["_findings_job_error"] = {}
+    config["_native_observations"] = []
+    config["_provider_shapes"] = {}
     config["_job_library_results"] = {}
+    config.pop("_metadata_updates", None)
+    config.pop("_plex_metadata_batches", None)
+    config["_library_timings"] = {}
     config["_artwork_gaps"] = []
+    config["_run_selection"] = {}
+    config["_run_selection_libraries"] = []
+    config["_run_selection_extensions"] = []
     config["_artwork_evaluations"] = []
+    config.pop("_readback_metrics", None)
     config["_asset_audit_records"] = []
     config["_library_audit_records"] = []
     config["_adoption_audit_records"] = []
@@ -1902,6 +2211,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
         error = "Shutdown requested; active run was cancelled"
         log_main_event("main_shutdown_requested", logger=logger)
     except Exception as caught:
+        config["_findings_job_error"] = {"error_type": type(caught).__name__, "errno": getattr(caught,"errno",None)}
         error = redact_secrets(
             caught,
             config.get("plex", {}).get("token"),
@@ -1914,7 +2224,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
         _active_task = None
         try:
             try:
-                report_path = finish_plex_metadata_run(config)
+                report_path = finish_plex_metadata_run(config, record_only=True)
                 if report_path:
                     logger.info(
                         "[Diagnostics] Plex metadata report saved to %s",
@@ -1926,8 +2236,8 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 log_main_event("main_unhandled_exception", error=error, logger=logger)
             if not config.get("settings", {}).get("dry_run", False):
                 try:
-                    retention = report_retention(config)
-                    cache_snapshot = dict(load_cache().items())
+                    media_store = load_cache()
+                    cache_snapshot = dict(media_store.items())
                     recorded_gaps = recorded_missing_artwork_gaps(
                         cache_snapshot,
                         config,
@@ -1948,62 +2258,17 @@ def run_metafusion_job(config, logger, runtime_status=None):
                         cache=cache_snapshot,
                         config=config,
                     )
-                    gap_report = write_artwork_gap_report(
-                        config.get("_artwork_gaps"),
-                        retention=retention,
-                        snapshot=gap_snapshot,
-                    )
-                    log_artwork_gap_snapshot(
-                        logger,
-                        gap_snapshot,
-                        gap_report,
-                    )
-                    destination_report = write_destination_history_report(
-                        cache_snapshot,
-                        retention=retention,
-                        config=config,
-                    )
-                    if destination_report:
-                        logger.info(
-                            "[Diagnostics] Artwork destination history saved to %s",
-                            destination_report,
-                        )
-                    identity_reviews = reconcile_identity_reviews(
-                        config.get("_artwork_gaps")
-                    )
-                    if identity_reviews:
-                        review_report = write_identity_review_report(
-                            load_identity_reviews(statuses=["open"]),
-                            retention=retention,
-                        )
-                        logger.info(
-                            "[Diagnostics] Identity review queue saved to %s",
-                            review_report,
-                        )
-                    ledger_report = write_unresolved_work_report(
-                        ledger,
-                        retention=retention,
-                    )
-                    if ledger_report:
-                        logger.info(
-                            "[Diagnostics] Unresolved-work ledger saved to %s",
-                            ledger_report,
-                        )
+                    write_artwork_gap_report(config.get("_artwork_gaps"), snapshot=gap_snapshot, record_only=True)
+                    log_artwork_gap_snapshot(logger, gap_snapshot, "--export-report artwork-gaps")
+                    write_destination_history_report(media_store, snapshot=cache_snapshot, config=config, record_only=True)
+                    reconcile_identity_reviews(config.get("_artwork_gaps"))
                     audit_policy = config.get("output", {}).get(
                         "adoption_audit", "anomalies"
                     )
                     audit_records = adoption_audit_records(
                         config.get("_adoption_audit_records"), audit_policy
                     )
-                    adoption_report = write_adoption_audit_report(
-                        audit_records,
-                        retention=retention,
-                    )
-                    if adoption_report:
-                        logger.info(
-                            "[Diagnostics] Post-application adoption audit saved to %s",
-                            adoption_report,
-                        )
+                    write_adoption_audit_report(audit_records, record_only=True)
                 except (OSError, StateDatabaseError) as caught:
                     logger.warning(
                         "[Diagnostics] Unable to complete persistent reports: %s",
@@ -2084,6 +2349,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
             flush_tmdb_cache()
             flush_fanart_cache()
             if not config.get("settings", {}).get("dry_run", False):
+                provenance_started = time.monotonic()
                 try:
                     provenance_changes = save_metadata_provenance(
                         config.get("_metadata_provenance_records", [])
@@ -2098,7 +2364,10 @@ def run_metafusion_job(config, logger, runtime_status=None):
                         "[Metadata] Field provenance recording was deferred: %s",
                         provenance_error,
                     )
+                finally:
+                    performance_tracker.add_duration("metadata_provenance", time.monotonic() - provenance_started)
                 try:
+                    config["_provider_retry_state"].save(logger)
                     tmdb_maintenance = tmdb_response_cache.maintain()
                     state_maintenance = maintain_state_database()
                     retry_summary = retry_queue_summary()
@@ -2137,12 +2406,56 @@ def run_metafusion_job(config, logger, runtime_status=None):
             log_performance_summary(logger, performance_tracker)
             tmdb_response_cache.reset_memory()
             fanart_response_cache.reset_memory()
+        if not config.get("settings", {}).get("dry_run", False):
+            try:
+                record_run_selection(
+                    config["_run_selection"],
+                    mode=config.get("settings", {}).get("mode", "unknown"),
+                    commit=build_info()["commit"],
+                    success=success,
+                    expected_libraries=config["_run_selection_libraries"],
+                    extension_libraries=config["_run_selection_extensions"],
+                )
+            except (OSError, StateDatabaseError) as caught:
+                logger.warning("[Diagnostics] Unable to record run selection: %s", caught)
         try:
+            counts = None
+            if not config.get("settings", {}).get("dry_run", False):
+                try:
+                    counts = publish_findings(config, success, path=STATE_DATABASE, base_dir=BASE_CONFIG_DIR)
+                    for library, evidence in config.get("_coverage_summary", {}).items():
+                        logger.info("[Coverage] %s | Metadata fields: %s | Posters: %s | Unknown child inventories: %s | Managed files sampled: %s of %s | Estimated sweep runs: %s | Estimated sweep days: %s",
+                                    library, format_log_counts(evidence["fields"]), format_log_counts(evidence["posters"]),
+                                    evidence["unknown_child_inventories"], evidence["managed_files_sampled"], evidence["eligible_posters"],
+                                    evidence["estimated_sweep_runs"], evidence["estimated_sweep_days"] if evidence["estimated_sweep_days"] is not None else "unscheduled")
+                    logger.info("[Findings] New: %d | Persistent: %d | Resolved: %d | Not rechecked: %d",
+                                counts["new"], counts["persistent"], counts["resolved"], counts["not_rechecked"])
+                except (OSError, StateDatabaseError, sqlite3.Error, ValueError) as caught:
+                    logger.warning("[Findings] Export unavailable; check the snapshot timestamp | %s", caught)
+                else:
+                    if success:
+                        try:
+                            removed = sweep_reports(BASE_CONFIG_DIR, report_retention(config), path=STATE_DATABASE)
+                            logger.debug("[Maintenance] Expired diagnostic report files removed: %d", removed)
+                        except (OSError, StateDatabaseError) as caught:
+                            logger.warning("[Maintenance] Report cleanup deferred | %s", caught)
             if runtime_status:
                 metrics = performance_tracker.snapshot()
                 cleanup_result = config.get("_cleanup_result")
                 metrics.update(
                     output_mode=config.get("settings", {}).get("mode", "unknown"),
+                    run_trigger=config.get("_run_trigger") or {"kind": "manual"},
+                    targeted=bool(config.get("_execution", {}).get("targeted")),
+                    metadata_updates=config.get("_metadata_updates"),
+                    plex_metadata_batches=config.get("_plex_metadata_batches"),
+                    kometa_yaml_writes=sum("Kometa YAML write" in row for row in config["_library_timings"].values()),
+                    library_timings=config.get("_library_timings", {}),
+                    finding_changes=counts,
+                    artwork_writes=sum(
+                        row.get("action") in {"downloaded", "upgraded"}
+                        for row in config["_artwork_evaluations"]
+                    ),
+                    plex_readback=config.get("_readback_metrics"),
                     dry_run=bool(config.get("settings", {}).get("dry_run", False)),
                     successful_full_scan_libraries=list(
                         config.get("_successful_full_scan_libraries", [])
@@ -2183,8 +2496,6 @@ def run_metafusion_job(config, logger, runtime_status=None):
             try:
                 finish_run_file_logging(config, logger, run_log_handler)
             finally:
-                if output_lock is not None:
-                    output_lock.release()
                 if job_lock is not None:
                     job_lock.release()
     return success
@@ -2230,12 +2541,21 @@ async def plex_artwork_verification_connectors(config, rating_keys):
 
 def _handle_sqlite_only_command(args):
     retention = max(1, int(getattr(args, "_report_retention", 10)))
+    if args.export_report:
+        if args.export_report == "unresolved-work":
+            report = write_unresolved_work_report(load_unresolved_work(path=STATE_DATABASE), retention=retention)
+        elif args.export_report in {"findings", "action-needed"}:
+            report = export_findings(args.export_report, BASE_CONFIG_DIR, path=STATE_DATABASE, retention=retention)
+        else:
+            report = export_recorded_report(args.export_report, BASE_CONFIG_DIR, path=STATE_DATABASE)
+        print(f"Report saved to {report}" if report else "No recorded evidence for this report yet.")
+        return 0
     if args.upgrade_canary_report:
         report = write_upgrade_canary_report_from_state(retention=retention)
         print(f"Upgrade canary report saved to {report}")
         return 0
     if args.dashboard_report:
-        report = write_dashboard_report(path=STATE_DATABASE)
+        report = write_dashboard_report(path=STATE_DATABASE, retention=retention)
         print(f"Offline diagnostics dashboard saved to {report}")
         return 0
     if args.state_report:
@@ -2246,6 +2566,7 @@ def _handle_sqlite_only_command(args):
             media_types=["tv" if value == "show" else value for value in (args.media_type or [])],
             section=args.state_section,
             include_items=args.include_state_items,
+            retention=retention,
         )
         print(f"SQLite state report saved to {report}")
         return 0
@@ -2254,11 +2575,12 @@ def _handle_sqlite_only_command(args):
             libraries=_cli_values(args.library),
             rating_keys=_cli_values(args.rating_key),
             sources=args.history_source,
+            retention=retention,
         )
         print(f"Cleanup history report saved to {report}")
         return 0
     if args.cleanup_quarantine_report:
-        report = write_quarantine_report()
+        report = write_quarantine_report(retention=retention)
         print(f"Cleanup quarantine report saved to {report}")
         return 0
     if args.identity_review_queue:
@@ -2266,7 +2588,7 @@ def _handle_sqlite_only_command(args):
             libraries=_cli_values(args.library),
             rating_keys=_cli_values(args.rating_key),
         )
-        report = write_identity_review_report(records)
+        report = write_identity_review_report(records, retention=retention)
         print(f"Identity review report saved to {report}")
         return 0
     if args.verify_recovery:
@@ -2530,6 +2852,7 @@ def main(argv=None):
         return 77
     args = parse_cli_args(argv)
     new_primary_commands = [
+        args.export_report,
         args.state_report,
         args.dashboard_report,
         args.cleanup_history_report,
@@ -2653,6 +2976,7 @@ def main(argv=None):
         return 2
     sqlite_only = any(
         (
+            args.export_report,
             args.state_report,
             args.dashboard_report,
             args.cleanup_history_report,
@@ -3337,8 +3661,15 @@ def main(argv=None):
                 ),
             )
 
-            def scheduled_run():
-                return run_metafusion_job(config, logger, runtime_status)
+            def scheduled_run(slot, kind="scheduled"):
+                if kind == "scheduled":
+                    config["_scheduled_slot"] = slot
+                config["_run_trigger"] = {"kind": kind, "slot": slot}
+                try:
+                    return run_metafusion_job(config, logger, runtime_status)
+                finally:
+                    config.pop("_scheduled_slot", None)
+                    config.pop("_run_trigger", None)
 
             def register_scheduled_jobs():
                 schedule.clear("metafusion-jobs")
@@ -3351,7 +3682,7 @@ def main(argv=None):
                 count = 0
                 for run_time in current_settings.get("run_times", []):
                     try:
-                        schedule.every().day.at(run_time).do(scheduled_run).tag(
+                        schedule.every().day.at(run_time).do(lambda slot=run_time: scheduled_run(slot)).tag(
                             "metafusion-jobs"
                         )
                         count += 1
@@ -3366,7 +3697,7 @@ def main(argv=None):
 
             run_on_start = settings.get("run_on_start", False)
             if run_on_start and not shutdown_requested.is_set():
-                run_metafusion_job(config, logger, runtime_status)
+                scheduled_run(None, "startup")
             elif (
                 settings.get("schedule_catch_up", True)
                 and not shutdown_requested.is_set()
@@ -3389,7 +3720,7 @@ def main(argv=None):
                         "[Scheduler] Running missed schedule from %s.",
                         missed_slot.isoformat(),
                     )
-                    run_metafusion_job(config, logger, runtime_status)
+                    scheduled_run(missed_slot.isoformat(), "catch_up")
             scheduled_count = register_scheduled_jobs()
             if not scheduled_count:
                 exit_code = 1

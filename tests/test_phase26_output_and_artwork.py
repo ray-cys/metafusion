@@ -543,6 +543,23 @@ def test_verify_plex_artwork_inventory_outcomes(monkeypatch, tmp_path):
     assert selected["exact_match"] is False
     assert selected["perceptual_distance"] == 1
 
+    items[-1].labels = [SimpleNamespace(tag="Overlay")]
+    monkeypatch.setattr(verification, "overlay_preserves_poster", lambda *_args: True)
+    (overlay_record,) = asyncio.run(verification.verify_plex_artwork(
+        [section], _config(tmp_path, mode="kometa"), ["9"], object(),
+    ))
+    assert overlay_record["status"] == "selected" and overlay_record["overlay_match"]
+
+    async def unavailable(*_args, **_kwargs):
+        raise RuntimeError("Plex unavailable")
+
+    monkeypatch.setattr(verification, "plex_operation", unavailable)
+    (unverified,) = asyncio.run(verification.verify_plex_artwork(
+        [section], _config(tmp_path, mode="kometa"), ["9"], object(),
+    ))
+    assert unverified["status"] == "unverifiable"
+    assert unverified["reason"] == "Plex artwork labels could not be verified"
+
 
 def test_verify_plex_artwork_plex_unavailable_and_report(monkeypatch, tmp_path):
     section = SimpleNamespace(title="Shows", key="2", _server=SimpleNamespace())

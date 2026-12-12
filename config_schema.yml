@@ -70,7 +70,7 @@ defaults:
     run_cleanup: false
     confirmation_scans: 2
     grace_hours: 48.0
-    quarantine_days: 14
+    quarantine_days: 7
     plex_remove_managed_artwork: false
   runtime:
     max_concurrency: 0
@@ -1084,7 +1084,7 @@ settings:
   - cleanup
   - quarantine_days
   converter: safe_int
-  env_example: '14'
+  env_example: '7'
   env_order: 105
 - name: PLEX_CLEANUP_MANAGED_ARTWORK
   section: Scheduling and processing
@@ -1658,7 +1658,7 @@ settings:
   compose_order: 75
 - name: ADOPTION_AUDIT
   section: Runtime, incremental, cache, and output
-  description: Post-write artwork audit reporting policy. Anomalies reports only verification problems, all reports every verified write or adoption, and off suppresses this report without disabling verification.
+  description: Select evidence for on-demand artwork adoption reports. Anomalies records verification problems, all includes verified writes and adoptions, and off skips capture while verification continues.
   path:
   - output
   - adoption_audit

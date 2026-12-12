@@ -1,6 +1,6 @@
 # Formula 1 extension
 
-The Formula 1 extension is an opt-in, Kometa-only workflow for a dedicated Plex
+The Formula 1 extension is an opt-in, Kometa-only workflow for a dedicated or mixed-sports Plex
 TV library. It is intentionally isolated from normal movie and TV processing:
 it has its own configuration, SQLite database, reports, logs, metadata files,
 and managed artwork tree.
@@ -14,7 +14,7 @@ for Plex, Kometa, SABnzbd, an NZB indexer, or a Usenet service.
 
 When explicitly enabled, the extension:
 
-- discovers the dedicated Formula 1 Plex library and championship year;
+- identifies the selected Plex TV library and championship year;
 - validates every episode filename against the provider schedule;
 - creates one Kometa metadata file per championship year;
 - writes show, race-season, and episode metadata with provider-validated dates,
@@ -36,8 +36,10 @@ races that are not present in Plex.
 
 ## Operating flow
 
+When every selected library routes to the Formula 1 extension, MetaFusion checks the connectors and runs the extension. It skips the core upgrade canary and leaves its SQLite qualification record untouched. The next eligible movie or TV run qualifies the build. A mixed run samples the regular libraries.
+
 1. A completed race programme is named in one of the supported forms and placed
-   in the dedicated media tree.
+   in the championship media folder.
 2. Plex scans the file and exposes it under the championship show, race-round
    season, and programme episode.
 3. MetaFusion reads that Plex inventory, validates year/round/event/session
@@ -59,9 +61,40 @@ Set `RUN_MODE=kometa` and `FORMULA1_ENABLED=True`. The first enabled run creates
 Nothing under `/config/formula1` is generated while the extension is disabled
 or while Plex mode is selected.
 
-The default dedicated Plex library name is `Formula 1`. Change `library.name`
-in the private configuration when required. Do not include ordinary television
-shows in this library.
+### Mixed sports libraries and renames
+
+For a new installation with a Plex TV library called **Sports**, select it once in
+`/config/formula1/formula1.yml`:
+
+```yaml
+library:
+  name: Sports
+```
+
+Include Sports in the core library selection or use `PLEX_LIBRARIES=auto`.
+`FORMULA1_LIBRARY` overrides the configured selection name. After a successful ordinary run,
+MetaFusion remembers the Plex server ID and section UUID in the extension database.
+A display-name change follows this identity, including when the core selection still
+uses an earlier name. Existing installations can recover the binding from championship
+ownership records if they all identify one library. With no such evidence, select the
+current name once. Update Kometa’s own library name when renaming in Plex.
+
+Use `F1 2027` or `Formula 1 (2027)` as the championship show title or its show folder.
+A generic Plex title such as `2027 Championship` can use an unambiguous F1 folder.
+A season year or a Grand Prix episode alone does not identify the sport. The extension
+checks accepted episodes against that year's race calendar. Other sports in this section
+are skipped before fetching seasons or provider data and are excluded from core TMDb
+processing. Core TV cleanup also protects this section when assessing shared output. The F1 run log reports championship, other-sport and ambiguous counts.
+Conflicting evidence or duplicate Plex titles holds the affected year for review.
+An ambiguous year that cannot be determined holds absence-based cleanup across years.
+
+A missing or recreated bound library stops selection before core or F1 writes.
+Check Plex availability first. For an **intentional replacement** only, set
+`library.plex_identity: ["server-machine-id", "new-library-uuid"]` in the private YAML,
+using the server's `machineIdentifier` and the TV section's `uuid` from Plex.
+The first successful ordinary run records the replacement and skips absence-based
+retirement during the rebind. Historical outputs for years absent from the new
+library retain their original ownership scope. Normal renames need no override.
 
 Only two container-level values are needed: `RUN_MODE=kometa` selects the core
 output mode and `FORMULA1_ENABLED=True` opts into the extension. Everything else
@@ -80,7 +113,8 @@ explicitly says otherwise.
 
 | Setting | Default | Purpose and constraints |
 | --- | --- | --- |
-| `library.name` | `Formula 1` | Exact dedicated Plex library name. |
+| `library.name` | `Formula 1` | Initial Plex TV section name, e.g. `Sports`. |
+| `library.plex_identity` | `null` | Explicit server ID and section UUID for intentional rebinding. |
 | `library.naming_profile` | `auto` | `auto` accepts both filename conventions; `current` or `kometa` restricts parsing to one convention. |
 | `sessions.aliases` | `{}` | Optional mappings for broadcaster-specific programme labels. Each alias requires a display `title` and internal `kind`. |
 | `sessions.date_fields` | supplied mapping | Maps programme kinds to date-bearing Jolpica schedule fields. Existing defaults are retained when extra fields are added. |
@@ -100,7 +134,7 @@ explicitly says otherwise.
 | `artwork.logo`, `font_regular`, `font_bold` | paths under `branding/` | Optional user-supplied branding resolved below `/config/formula1`; paths cannot escape that directory. |
 | `show_artwork.enabled` | `true` | Enables rotating show poster/background pairs and detected episode cards. |
 | `show_artwork.trigger` | `plex_new_race` | Only supported trigger. Rotation occurs when a newer valid race-round season first appears in Plex, not on elapsed time. |
-| `show_artwork.policy` | `managed` | Only supported ownership policy. A manual change pauses automatic pair replacement. |
+| `show_artwork.policy` | `managed` | Only supported ownership policy. A modified image is protected. An edited background can stay in place while a verified managed poster advances. |
 | `show_artwork.poster_width`, `poster_height` | `1000`, `1500` | Show poster dimensions; must remain exactly 2:3. |
 | `show_artwork.background_width`, `background_height` | `3840`, `2160` | Clean show-background output dimensions; the default is true 4K UHD and must remain exactly 16:9. |
 | `show_artwork.episode_width`, `episode_height` | `1920`, `1080` | Episode-card dimensions, kept at Full HD independently of the show background. |
@@ -525,8 +559,23 @@ references intact.
 
 Poster and background maintenance are independent. A checksum-matching missing
 or outdated poster can be rebuilt without replacing the background, and a
-degraded background can be upgraded without repainting the poster. Manual changes
-remain protected and are reported.
+degraded background can be upgraded without repainting the poster. When an
+edited background blocks a race-week update, the next verified managed
+poster and its episode artwork can advance while the edited background stays
+in place. The Formula 1 issue report gives the protected file path. To resume
+its automatic rotation, move the edited file to a backup location or restore
+the previously generated bytes. The next eligible run resumes the background
+for the active race. An edited poster still protects the current show artwork.
+
+Episode artwork can reuse a successful checksum verification for seven days
+while its file signature and render inputs agree. A missing, edited or
+replaced file is evaluated again, and a changed render still verifies
+ownership before any write. Checksums are saved in a batch in the existing
+Formula 1 database. A round with a known photo binding and no episode cards
+requiring rendering skips loading its source photo. Missing or changed
+managed cards still use the normal source validation and rendering path.
+The Formula 1 summary counts source photo loads avoided per round and
+episode checksum reads avoided per check.
 
 The constructor roster is discovered for the detected year. Show-poster and
 episode bindings are stored in Formula 1 SQLite state and driven by Plex inventory,
@@ -775,16 +824,33 @@ retained for the same period. After eligibility, YAML, binding state, and an
 otherwise-unused byte-identical managed poster are reconciled together. If
 cleanup is disabled, inventory absence alone never prunes generated records.
 
+### Removing a whole past championship
+
+Enable `cleanup.enabled: true` in `/config/formula1/formula1.yml`. The default is off. After upgrading, let the extension complete an ordinary run **while the show is still in Plex**. This records its library identity and establishes which yearly YAML the extension can reproduce. A year already absent at upgrade requires manual review.
+
+For example, after you remove **Formula 1 (2025)**, a successful inventory of the same Plex server and library starts the absence clock. Both confirmation scans and grace hours must elapse (defaults: 2 scans and 48 hours). If Plex still lists the show, even with zero usable episodes, or the show returns during the grace period, it is preserved. Whole-year retirement applies only to years before the current UTC calendar year. Targeted runs and artwork upgrade commands do not confirm a year’s absence.
+
+An eligible run removes the verified `formula1_2025.yml`, checksum-matching tracked round and episode posters, and tracked show poster/background rotations with matching checksums. Edited or unverified yearly YAML protects the whole set so its artwork references continue to work. Edited images, untracked files, media, backup YAML and shared source caches stay in place. Empty asset directories may remain. The extension records the year, Plex identity and per-file outcomes in its private SQLite cleanup history.
+
+Use the ordinary `--dry_run` option to preview the next observation from a copy of the existing state. Normal runs write the year, first missing time and observation count to the Formula 1 log. Dry runs show the cleanup file count in the console summary by default. Set the extension’s `logging.console` to `full` for the detailed preview. A preview does not advance the live confirmation count.
+
+### Verify Kometa application in Plex
+
 With `verification.enabled: true`, output-changing runs place an expectation in
 the private SQLite database. After `verification.delay_hours` (default one
 hour), a later run reads Plex without changing it and compares generated show,
-season, and episode fields plus selected show, season, and episode artwork. Perceptually
-equivalent Plex transcodes are accepted within
+season, and episode fields. Artwork checks prioritize new and changed outputs,
+including landscape episode cards. A run starts at most 12 artwork checks
+within an eight-second artwork budget. Remaining checks are stored in SQLite
+and continue on later runs. A new show binding starts with all referenced
+artwork. Perceptually equivalent Plex transcodes are accepted within
 `verification.perceptual_distance`. Results are written to
 `/config/formula1/reports/formula1-application-verification-<run-id>.json` and
-retained according to `verification.retention`. A partial result means Kometa
-has not applied every expected value or Plex currently selects different
-artwork; it does not trigger a Plex edit or refresh.
+retained according to `verification.retention`. A pending result still has
+checks queued. A partial result means at least one output differed or could
+not be verified. Completed verification reports record the result at the time
+of the check. A fresh queued check is needed to record a new result. Checks do
+not trigger Plex edits or refreshes.
 
 `logging.console` accepts `off`, `summary`, or `full`. The default prints one
 Formula 1 summary through the main logger while retaining item details in the
@@ -796,7 +862,7 @@ no template, database, artwork, metadata, log, or report files.
 
 1. Back up `/config`, the Kometa metadata directory, and existing Formula 1
    assets. Keep `cleanup.enabled: false`.
-2. Confirm Plex already exposes one dedicated library, one championship show,
+2. Confirm Plex already exposes the selected TV library, one championship show,
    race-round seasons, and correctly numbered episodes. Resolve duplicates and
    Season 0 content before enabling the extension.
 3. Set `RUN_MODE=kometa` and `FORMULA1_ENABLED=True`, start one normal run to
@@ -826,7 +892,7 @@ no template, database, artwork, metadata, log, or report files.
 ## Troubleshooting boundaries
 
 - **Library not detected:** verify the exact `library.name`, Kometa mode, explicit
-  extension opt-in, Plex connection, and that the dedicated library contains a
+  extension opt-in, Plex connection, and that the selected library contains a
   year-bearing show title.
 - **No metadata file:** confirm `metadata.enabled`, a supported non-Season-0
   episode, a valid filename, and a schedule match for its championship year and
@@ -857,3 +923,12 @@ redacted Formula 1 log excerpt, naming profile, one representative media filenam
 Plex show/season/episode identity, and the relevant redacted JSON report. Never
 share Plex tokens, private RSS URLs, NZB contents, indexer credentials, or an
 unredacted private configuration.
+
+Championship cleanup holds and application verification also appear in MetaFusion's
+[native findings snapshot](diagnostics.md#native-findings-for-weekly-reviews).
+
+### Protection when championships disappear
+
+The extension compares its previously managed championships with Plex independently of the number of other shows in a mixed Sports library. A complete disappearance, a loss of at least two championships representing half the baseline, or the normal large-library drop threshold holds absence-based cleanup. Visible championships continue to process. Returning championships clear the hold on a reliable scan. For intentional mass removal, review the scoped finding in `findings.json` and run `metafusion --accept-inventory-drop TOKEN`. Existing grace periods and checksum checks still apply.
+
+The extension creates a verified pre-migration SQLite snapshot on the first writable upgrade from schema 1. Read-only previews migrate only their in-memory copy.

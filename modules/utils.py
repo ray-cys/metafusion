@@ -799,17 +799,7 @@ def asset_write_allowed(
     return True, "managed"
 
 
-def claim_asset_destination(registry, cache_key, asset_path):
-    """Reserve a destination synchronously so concurrent builders cannot collide."""
-    normalized = _normalized_asset_path(asset_path)
-    existing_owner = registry.get(normalized)
-    if existing_owner not in (None, cache_key):
-        return False, existing_owner
-    registry[normalized] = cache_key
-    return True, cache_key
-
-
-def _canonical_upgrade_decision(
+def canonical_upgrade_decision(
     cached,
     new_image_data,
     *,
@@ -845,7 +835,9 @@ def _canonical_upgrade_decision(
     suffix = "_SEASON" if season else ""
     if applied_source == source_path:
         return True, f"UPGRADE_TMDB_CANONICAL{suffix}", context
-    if pending_path == source_path and pending_observations >= 1:
+    prior_observation = cached.get(f"{asset_type}_canonical_pending_observation")
+    observation = new_image_data.get("tmdb_observation")
+    if pending_path == source_path and prior_observation and observation and observation != prior_observation:
         return True, f"UPGRADE_TMDB_CANONICAL{suffix}", context
     return False, f"TMDB_CANONICAL_CHANGE_PENDING{suffix}", context
 
@@ -926,7 +918,7 @@ def smart_asset_upgrade(
         context["error"] = str(e)
         return False, "ERROR_IMAGE_COMPARE", context
 
-    canonical_decision = _canonical_upgrade_decision(
+    canonical_decision = canonical_upgrade_decision(
         cached if isinstance(cached, dict) else {},
         new_image_data,
         asset_type=asset_type,
@@ -1030,7 +1022,7 @@ def smart_season_asset_upgrade(
     season_entry = {}
     if isinstance(cached, dict) and season_number is not None:
         season_entry = (cached.get("seasons") or {}).get(str(season_number), {})
-    canonical_decision = _canonical_upgrade_decision(
+    canonical_decision = canonical_upgrade_decision(
         season_entry if isinstance(season_entry, dict) else {},
         new_image_data,
         asset_type="season",
@@ -1186,7 +1178,8 @@ async def download_poster(
                 session=session,
                 retries=retries,
             )
-            status = None
+            lookup_status = config.get("_lookup_outcomes", {}).get(url)
+            status = {"source_empty": 404, "invalid_image": 422}.get(lookup_status)
             request_error = None
         else:
             response_content, status, request_error = await _download_external_artwork(
@@ -1218,7 +1211,7 @@ async def download_poster(
         )
         if result is True or result == "ALREADY_UP_TO_DATE":
             return True, status or 200, error
-        return False, status, error or "File not saved after download"
+        return False, 422 if isinstance(error, ArtworkValidationFailure) else status, error or "File not saved after download"
     except Exception as error:
         return False, getattr(error, "status", None), str(error)
 
@@ -1374,6 +1367,10 @@ def analyze_image_content(image_content, *, asset_type="poster", expected_image=
         }
 
 
+class ArtworkValidationFailure(str):
+    """A rejected image, distinguishable from a storage failure by callers."""
+
+
 async def save_poster(
     image_content,
     save_path,
@@ -1391,20 +1388,23 @@ async def save_poster(
         }.get(asset_type, "poster_set"), {})
         # Validate provider-declared dimensions against original bytes first.
         # Intentional normalization must not look like a mismatched download.
-        analysis = await asyncio.to_thread(
-            analyze_image_content, image_content,
-            asset_type=asset_type, expected_image=expected_image,
-        )
-        normalized = await asyncio.to_thread(
-            fit_artwork_bytes, image_content,
-            minimum=(max(1, int(image_settings.get("min_width") or 1)),
-                     max(1, int(image_settings.get("min_height") or 1))),
-        )
-        if normalized is not image_content:
-            image_content = normalized
+        try:
             analysis = await asyncio.to_thread(
-                analyze_image_content, image_content, asset_type=asset_type,
+                analyze_image_content, image_content,
+                asset_type=asset_type, expected_image=expected_image,
             )
+            normalized = await asyncio.to_thread(
+                fit_artwork_bytes, image_content,
+                minimum=(max(1, int(image_settings.get("min_width") or 1)),
+                         max(1, int(image_settings.get("min_height") or 1))),
+            )
+            if normalized is not image_content:
+                image_content = normalized
+                analysis = await asyncio.to_thread(
+                    analyze_image_content, image_content, asset_type=asset_type,
+                )
+        except (OSError, ValueError, SyntaxError) as error:
+            return False, ArtworkValidationFailure(str(error))
         if (
             config
             and provider
@@ -1442,12 +1442,12 @@ async def save_poster(
         if below_minimum and not declared_fallback:
             return (
                 False,
-                "Downloaded artwork is below configured minimum dimensions: "
+                ArtworkValidationFailure("Downloaded artwork is below configured minimum dimensions: "
                 f"required {minimum_width}x{minimum_height}, got "
-                f"{analysis.get('width')}x{analysis.get('height')}",
+                f"{analysis.get('width')}x{analysis.get('height')}"),
             )
         if config and analysis.get("blank"):
-            return False, "Artwork was rejected because it appears blank"
+            return False, ArtworkValidationFailure("Artwork was rejected because it appears blank")
         new_checksum = hashlib.md5(image_content).hexdigest()
         if save_path.exists():
             existing_checksum = await asyncio.to_thread(_md5_file, save_path)
@@ -1457,17 +1457,3 @@ async def save_poster(
         return True, None
     except Exception as e:
         return False, str(e)
-
-def format_runtime(minutes):
-    if minutes is None or minutes == "":
-        return ""
-    try:
-        minutes = int(minutes)
-        hours = minutes // 60
-        mins = minutes % 60
-        if hours > 0:
-            return f"{hours} hr{'s' if hours > 1 else ''} {mins} min{'s' if mins != 1 else ''}"
-        else:
-            return f"{mins} min{'s' if mins != 1 else ''}"
-    except (ValueError, TypeError):
-        return str(minutes)

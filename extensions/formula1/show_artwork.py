@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from stat import S_ISREG
 
 from PIL import (
     Image,
@@ -81,6 +82,7 @@ class ShowArtworkResult:
     background_vehicle: str | None = None
     poster_renderer_version: int | None = None
     poster_checksum: str | None = None
+    episode_source_skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,7 @@ class EpisodeRoundArtworkResult:
     references: dict[int, str] = field(default_factory=dict)
     actions: dict[int, str] = field(default_factory=dict)
     issue: str | None = None
+    source_skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -316,58 +319,6 @@ def _episode_circuit_box(width, height, text_side):
     if text_side == "left":
         return (width * 0.045, height * 0.20, width * 0.245, height * 0.40)
     return (width * 0.755, height * 0.20, width * 0.955, height * 0.40)
-
-
-def _photo_band(photo, size):
-    contained = ImageOps.contain(photo.convert("RGB"), size, Image.Resampling.LANCZOS)
-    layer = Image.new("RGB", size, (8, 9, 12))
-    layer.paste(contained, ((size[0] - contained.width) // 2, (size[1] - contained.height) // 2))
-    return layer
-
-
-def _grade_photo(photo, size, *, contain=False, centering=(0.5, 0.5), strong=False):
-    """Contain bright trackside scenery without flattening the car or team colours."""
-    if contain:
-        image = _photo_band(photo, size)
-    else:
-        image = ImageOps.fit(
-            photo.convert("RGB"), size, Image.Resampling.LANCZOS, centering=centering
-        )
-    image = ImageEnhance.Color(image).enhance(0.90)
-    image = ImageEnhance.Contrast(image).enhance(1.03)
-    shoulder = 0.54
-    strength = 0.58 if strong else 0.66
-    exposure = 0.84 if strong else 0.88
-    lookup = []
-    for value in range(256):
-        normalized = value / 255
-        compressed = (
-            normalized
-            if normalized <= shoulder
-            else shoulder + (normalized - shoulder) * strength
-        )
-        lookup.append(round(min(1.0, compressed * exposure) * 255))
-    image = image.point(lookup * 3)
-
-    width, height = size
-    top_alpha = 62 if strong else 50
-    bottom_alpha = 20 if strong else 16
-    shade = Image.new("L", (1, height))
-    shade.putdata(
-        [
-            round(top_alpha + (bottom_alpha - top_alpha) * y / max(1, height - 1))
-            for y in range(height)
-        ]
-    )
-    black = Image.new("RGB", size, (3, 5, 9))
-    image = Image.composite(black, image, shade.resize(size))
-
-    vignette = Image.new("L", size, 0)
-    vignette_draw = ImageDraw.Draw(vignette)
-    border = max(12, round(min(size) * 0.08))
-    vignette_draw.rectangle((0, 0, width - 1, height - 1), outline=38, width=border)
-    vignette = vignette.filter(ImageFilter.GaussianBlur(border * 1.4))
-    return Image.composite(black, image, vignette)
 
 
 def _poster_photo_profile(photo):
@@ -615,18 +566,46 @@ def _episode_fingerprint(episode, race, path_data, source_identity, config):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _managed_episode_action(state, episode, destination, fingerprint):
-    previous = state.artwork(episode.logical_key)
-    if not destination.exists():
+def _episode_file_signature(path):
+    try:
+        stat = path.lstat()
+    except OSError:
+        return None
+    if not S_ISREG(stat.st_mode):
+        return None
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _episode_checksum_matches(state, logical_key, destination, previous, fingerprint):
+    if not previous:
+        return False
+    signature = _episode_file_signature(destination)
+    if signature is None:
+        return False
+    unchanged_inputs = fingerprint == previous["fingerprint"]
+    proof = [str(destination), fingerprint, previous["checksum"], signature]
+    if unchanged_inputs and state.episode_checksum_proof(logical_key) == proof:
+        state.episode_checksum_reuses += 1
+        return True
+    try:
+        checksum = _checksum(destination)
+    except OSError:
+        return False
+    if checksum != previous["checksum"] or _episode_file_signature(destination) != signature:
+        return False
+    if unchanged_inputs:
+        state.remember_episode_checksum(logical_key, proof)
+    return True
+
+
+def _managed_episode_action(state, episode, destination, fingerprint, *, previous=None):
+    if not destination.exists() and not destination.is_symlink():
         return "create"
-    checksum = _checksum(destination)
     if previous is None:
+        previous = state.artwork(episode.logical_key)
+    if not _episode_checksum_matches(state, episode.logical_key, destination, previous, fingerprint):
         return "preserve-manual"
-    if checksum != previous["checksum"]:
-        return "preserve-manual"
-    if previous["fingerprint"] == fingerprint:
-        return "unchanged"
-    return "update"
+    return "unchanged" if previous["fingerprint"] == fingerprint else "update"
 
 
 def _episode_text_side(profile):
@@ -1030,12 +1009,11 @@ def _existing_episode_outputs(state, config, show, race):
         previous = state.artwork(episode.logical_key)
         if not destination.is_file():
             continue
-        if previous and _checksum(destination) != previous["checksum"]:
-            actions[episode.episode_number] = "preserve-manual"
-        else:
-            actions[episode.episode_number] = (
-                "unchanged" if previous else "preserve-manual"
-            )
+        actions[episode.episode_number] = (
+            "unchanged" if previous and _episode_checksum_matches(
+                state, episode.logical_key, destination, previous, previous["fingerprint"]
+            ) else "preserve-manual"
+        )
         references[episode.episode_number] = _episode_reference(config, episode)
     return references, actions
 
@@ -1050,7 +1028,9 @@ def reconcile_episode_posters(
     source_identity,
     *,
     missing_only=False,
+    skip_source_if_current=False,
 ):
+    """Return no result in preflight when any card needs the source to render."""
     references = {}
     actions = {}
     for episode in show.episodes:
@@ -1061,7 +1041,9 @@ def reconcile_episode_posters(
             previous = state.artwork(episode.logical_key)
             actions[episode.episode_number] = (
                 "unchanged"
-                if previous and _checksum(destination) == previous["checksum"]
+                if previous and _episode_checksum_matches(
+                    state, episode.logical_key, destination, previous, previous["fingerprint"]
+                )
                 else "preserve-manual"
             )
             references[episode.episode_number] = _episode_reference(config, episode)
@@ -1070,15 +1052,18 @@ def reconcile_episode_posters(
             episode, race, path_data, source_identity, config
         )
         previous = state.artwork(episode.logical_key)
-        if path_data is None and previous is not None:
+        if path_data is None and previous is not None and not skip_source_if_current:
             fingerprint = previous["fingerprint"]
-        action = _managed_episode_action(state, episode, destination, fingerprint)
+        action = _managed_episode_action(state, episode, destination, fingerprint, previous=previous)
         actions[episode.episode_number] = action
-        if action in {"create", "update"} and not config["dry_run"]:
-            checksum = render_episode_poster(
-                episode, race, path_data, photo_path, config, destination
-            )
-            state.save_artwork(episode.logical_key, destination, fingerprint, checksum)
+        if action in {"create", "update"}:
+            if skip_source_if_current:
+                return None
+            if not config["dry_run"]:
+                checksum = render_episode_poster(
+                    episode, race, path_data, photo_path, config, destination
+                )
+                state.save_artwork(episode.logical_key, destination, fingerprint, checksum)
         if destination.exists() or action in {"create", "update"}:
             references[episode.episode_number] = _episode_reference(config, episode)
     return references, actions
@@ -1130,6 +1115,13 @@ async def reconcile_episode_round_artwork(
         if binding is not None:
             source = binding["source"]
             candidate = CommonsCandidate.from_dict(source["candidate"])
+            source_identity = candidate.source_sha1 or hashlib.sha256(candidate.image_url.encode()).hexdigest()
+            ready = reconcile_episode_posters(
+                state, config, show, race, path_data, None, source_identity, skip_source_if_current=True
+            )
+            if ready is not None:
+                references, actions = ready
+                return EpisodeRoundArtworkResult(candidate.constructor_name, references, actions, source_skipped=True)
             photo_path, image_source = await acquire_candidate_image(
                 session, config, candidate
             )
@@ -1195,14 +1187,10 @@ def _asset_integrity(path, expected_checksum):
     return "managed"
 
 
-def _pair_integrity(current):
-    statuses = {
-        _asset_integrity(current["poster_destination"], current["poster_checksum"]),
-        _asset_integrity(current["background_destination"], current["background_checksum"]),
-    }
-    if "manual" in statuses:
+def _pair_integrity(poster_integrity, background_integrity):
+    if "manual" in (poster_integrity, background_integrity):
         return "manual"
-    if "missing" in statuses:
+    if "missing" in (poster_integrity, background_integrity):
         return "missing"
     return "managed"
 
@@ -1823,13 +1811,14 @@ def _rerender_current_poster(
     background_integrity,
     action,
     planned_action,
+    provider_sources=None,
 ):
     """Restore or update a managed poster without touching its background."""
     trigger_round = int(race.round_number)
     source_identity = candidate.source_sha1 or hashlib.sha256(
         candidate.image_url.encode()
     ).hexdigest()
-    provider_sources = {"roster": "state", "search": "state", "image": image_source}
+    provider_sources = provider_sources or {"roster": "state", "search": "state", "image": image_source}
     _save_round_source(
         state,
         config,
@@ -1851,8 +1840,8 @@ def _rerender_current_poster(
     )
     poster_reference, background_reference = _current_references(current)
     issue = (
-        "Background artwork is manually modified; it was preserved while the managed "
-        "poster renderer was updated"
+        f"Background artwork is manually modified and was preserved at {current['background_destination']}. "
+        "Move the edited file to a backup location to resume automatic background rotation."
         if background_integrity == "manual"
         else None
     )
@@ -2100,13 +2089,13 @@ async def run_show_artwork_rotation(
     poster_repairing = False
     background_integrity = "managed"
     if current is not None:
-        integrity = _pair_integrity(current)
         poster_integrity = _asset_integrity(
             current["poster_destination"], current["poster_checksum"]
         )
         background_integrity = _asset_integrity(
             current["background_destination"], current["background_checksum"]
         )
+        integrity = _pair_integrity(poster_integrity, background_integrity)
         poster_reference, background_reference = _current_references(current)
         same_round = trigger_round == int(current["trigger_round"])
         current_source = current.get("source", {})
@@ -2139,6 +2128,31 @@ async def run_show_artwork_rotation(
             and poster_integrity in {"managed", "missing"}
             and background_integrity != "missing"
         )
+        if background_integrity == "manual" and poster_integrity == "managed" and trigger_round > int(current["trigger_round"]):
+            try:
+                candidate, photo_path, providers = await _select_source(
+                    session, state, config, show.year, current, trigger_round, logger
+                )
+                source_identity = candidate.source_sha1 or hashlib.sha256(candidate.image_url.encode()).hexdigest()
+                relative = Path(str(show.year)) / (
+                    f"round-{trigger_round:02d}-{_slug(candidate.constructor_id)}-{source_identity[:10]}"
+                ) / "poster.png"
+                target = config["paths"]["show_assets"] / relative
+                if target.exists() or target.is_symlink():
+                    raise RuntimeError(f"Existing poster at {target} requires ownership verification")
+                return _rerender_current_poster(
+                    state, config, show, race, path_data,
+                    {**current, "poster_destination": str(target), "source": {
+                        **current_source, "poster_reference": _asset_reference(config, relative),
+                        "background_rotation_held": True,
+                    }},
+                    candidate, photo_path, providers.get("image"), poster_render_fingerprint,
+                    background_render_fingerprint, render_fingerprint,
+                    background_integrity="manual", action="rotated", planned_action="rotate-planned",
+                    provider_sources=providers,
+                )
+            except RuntimeError as error:
+                logger.warning("[Show Artwork] Managed poster rotation deferred | Reason: %s", error)
         if integrity == "manual" and not poster_only_maintenance:
             episode_references, episode_actions = _existing_episode_outputs(
                 state, config, show, race
@@ -2149,7 +2163,11 @@ async def run_show_artwork_rotation(
                 poster_reference,
                 background_reference,
                 current["constructor_id"],
-                "Managed show artwork was modified; automatic rotation is paused",
+                "Edited artwork is protected at "
+                + ", ".join(current[f"{asset}_destination"] for asset, status in (
+                    ("poster", poster_integrity), ("background", background_integrity)
+                ) if status == "manual")
+                + ". Move the edited file to a backup location to resume its automatic rotation.",
                 episode_references=episode_references,
                 episode_actions=episode_actions,
             )
@@ -2181,6 +2199,7 @@ async def run_show_artwork_rotation(
                 episode_actions=episode_actions,
             )
         if same_round and integrity == "managed":
+            background_rerendering = background_rerendering or bool(current_source.get("background_rotation_held"))
             rerendering = poster_rerendering or background_rerendering
             poster_only_maintenance = (
                 poster_rerendering and not background_rerendering
@@ -2205,15 +2224,25 @@ async def run_show_artwork_rotation(
                 current_source = current.get("source", {})
             if not rerendering:
                 candidate = CommonsCandidate.from_dict(current["source"]["candidate"])
+                source_identity = candidate.source_sha1 or hashlib.sha256(candidate.image_url.encode()).hexdigest()
+                binding = state.episode_round_source(show.year, trigger_round)
+                if binding and binding["source"].get("source_identity") == source_identity:
+                    ready = reconcile_episode_posters(
+                        state, config, show, race, path_data, None, source_identity, skip_source_if_current=True
+                    )
+                    if ready is not None:
+                        episode_references, episode_actions = ready
+                        return ShowArtworkResult(
+                            "unchanged", trigger_round, poster_reference, background_reference, current["constructor_id"],
+                            episode_references=episode_references, episode_actions=episode_actions,
+                            background_vehicle=_current_background_vehicle(current), episode_source_skipped=True,
+                        )
                 available_photo = None
                 available_identity = None
                 try:
                     photo_path, _image_source = await acquire_candidate_image(
                         session, config, candidate
                     )
-                    source_identity = candidate.source_sha1 or hashlib.sha256(
-                        candidate.image_url.encode()
-                    ).hexdigest()
                     available_photo = str(photo_path)
                     available_identity = source_identity
                     _save_round_source(
@@ -2255,11 +2284,7 @@ async def run_show_artwork_rotation(
                     background_vehicle=_current_background_vehicle(current),
                 )
 
-    restoring = (
-        current is not None
-        and trigger_round == int(current["trigger_round"])
-        and _pair_integrity(current) == "missing"
-    )
+    restoring = current is not None and same_round and integrity == "missing"
     try:
         if restoring or rerendering:
             candidate = CommonsCandidate.from_dict(current["source"]["candidate"])

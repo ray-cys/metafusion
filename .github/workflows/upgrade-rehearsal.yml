@@ -1,0 +1,38 @@
+name: Candidate image upgrade rehearsal
+on:
+  pull_request:
+    branches: [main, develop]
+    paths: &upgrade_paths
+      - 'helper/**'
+      - 'extensions/formula1/**'
+      - 'modules/cleanup*.py'
+      - 'config/**'
+      - 'config_schema.yml'
+      - 'docker-compose.yml'
+      - 'Dockerfile'
+      - 'docker_entrypoint.py'
+      - 'metafusion.py'
+      - 'requirements*.txt'
+      - '.github/scripts/upgrade_rehearsal.py'
+      - '.github/workflows/upgrade-rehearsal.yml'
+      - 'tests/fixtures/upgrade/**'
+  push:
+    branches: [develop]
+    paths: *upgrade_paths
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t metafusion-upgrade-check .
+      - name: Upgrade historical appdata twice around an interrupted migration
+        run: |
+          docker run --rm --user 10001:10001 --network none --env PYTHONPATH=/app \
+            --volume "${PWD}/tests/fixtures/upgrade:/fixtures:ro" \
+            --volume "${PWD}/.github/scripts/upgrade_rehearsal.py:/drill.py:ro" \
+            --entrypoint python metafusion-upgrade-check /drill.py /fixtures

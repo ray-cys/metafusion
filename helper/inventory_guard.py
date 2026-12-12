@@ -7,6 +7,12 @@ from uuid import uuid4
 from helper.state_db import load_application_record, save_application_record
 
 
+def suspicious_loss(total, missing):
+    return ((missing > 0 and missing == total) or
+            (missing >= 2 and missing * 2 >= total) or
+            (missing >= 20 and missing * 4 >= total))
+
+
 def inspect_inventory(scope, records, *, accept=None, full=False, writable=False, path=None):
     key = "inventory_guard:" + json.dumps([scope["server_id"], scope["library_uuid"]])
     current = {str(r["rating_key"]): r.get("title") for r in records if r.get("rating_key")}
@@ -16,7 +22,7 @@ def inspect_inventory(scope, records, *, accept=None, full=False, writable=False
     if previous is not None:
         baseline = previous["items"]
         missing = sorted(baseline.keys() - current.keys())
-        if len(missing) >= 20 and len(missing) * 4 >= len(baseline):
+        if suspicious_loss(len(baseline), len(missing)):
             evidence = [key, previous["generation"], sorted(current)]
             token = hashlib.sha256(json.dumps(evidence).encode()).hexdigest()[:24]
             if not (full and writable and accept == token):
@@ -34,6 +40,9 @@ def inspect_inventory(scope, records, *, accept=None, full=False, writable=False
         status = "initializing"
     if full and writable and (previous is None or current != previous["items"]):
         save_application_record(key, {"generation": uuid4().hex, "items": current}, path=path)
+    elif writable and previous is not None and current.keys() - previous["items"].keys():
+        # An incremental scan can prove presence. Only a full scan can retire a key.
+        save_application_record(key, {"generation": uuid4().hex, "items": previous["items"] | current}, path=path)
     return {"status": status}
 
 
@@ -62,7 +71,7 @@ def evaluate_inventories(config, scopes, inventories, full_scans, logger, *, wri
                 report.get("observed"),
                 len(report.get("missing", [])),
             )
-    if accept and not any(r["status"] == "accepted" for r in reports.values()):
+    if accept and not config.get("_formula1_drop_accepted") and not any(r["status"] == "accepted" for r in reports.values()):
         raise ValueError(
             "Inventory acknowledgement did not match this full scan; review --library-audit"
         )

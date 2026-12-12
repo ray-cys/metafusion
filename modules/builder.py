@@ -1,15 +1,35 @@
 import asyncio
+import copy
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from typing import Any
 from urllib.parse import urljoin
 
-from helper.asset_registry import AssetDestinationRegistry, normalize_destination
+from helper.asset_registry import AssetDestinationRegistry
 from helper.cache import load_cache, meta_cache_async
 from helper.concurrency import bounded_callables, bounded_map
 from helper.config import get_image_upgrade_days, mode_check
 from helper.diagnostics import record_kometa_metadata_audit
+from helper.episode_identity import (
+    EPISODE_DETAIL_JOB_LIMIT,
+    EPISODE_DETAIL_SHOW_LIMIT,
+    TMDB_AIRED,
+    anthology_sources,
+    displaced_episode_by_guid,
+    episode_detail_gaps,
+    episode_evidence,
+    episode_layout_holds,
+    episode_target,
+    fill_episode_detail_gaps,
+    matches_episode_detail,
+    normalize_episode,
+    numbered_episode_rows,
+    reciprocal_episode_ids,
+    slot_evidence,
+    verified_group,
+)
 from helper.fanart import fanart_artwork_candidates
 from helper.identity import (
     cache_key_for_meta,
@@ -17,15 +37,31 @@ from helper.identity import (
     metadata_key_for_meta,
     plex_identity_fingerprint,
 )
-from helper.incremental import same_source_verification_due
+from helper.incremental import (
+    canonical_confirmation_due,
+    premiere_due_seasons,
+    same_source_verification_due,
+)
 from helper.io import atomic_replace_file, sha256_file
 from helper.kometa_reconciliation import record_generated_definition
 from helper.logging import format_fields, log_asset_status, log_builder_event
-from helper.metadata_provenance import kometa_provenance_records
+from helper.metadata_provenance import (
+    kometa_coverage_delta,
+    kometa_provenance_records,
+    value_fingerprint,
+)
+from helper.performance import tracker_for
 from helper.plex import get_plex_country
 from helper.provider_mappings import (
     resolve_episode_overrides,
     resolve_split_series_mapping,
+    reviewed_episode_bindings,
+)
+from helper.provider_retry import (
+    changed_binding,
+    episode_binding,
+    episode_overview_retry_after,
+    held_episode_output,
 )
 from helper.report_identity import item_report_record
 from helper.runtime import DiskPressureError
@@ -39,6 +75,7 @@ from helper.tmdb import (
     tmdb_identity_consistent,
     tmdb_unfiltered_images,
 )
+from helper.tmdb_change_details import verified_season_numbers
 from modules.kometa import (
     EPISODE_BASIC_FIELDS,
     build_episode_metadata,
@@ -51,6 +88,7 @@ from modules.utils import (
     artwork_quality_score,
     asset_temp_path,
     asset_write_allowed,
+    canonical_upgrade_decision,
     download_poster,
     get_asset_path,
     get_best_background,
@@ -60,6 +98,7 @@ from modules.utils import (
     recursive_season_diff,
     smart_asset_upgrade,
     smart_season_asset_upgrade,
+    stale_image,
 )
 
 
@@ -104,7 +143,7 @@ def _best_candidate(config, candidates, asset_type):
     return get_best_poster(config, candidates, preferred_language=preferred)
 
 
-def _tmdb_canonical_candidate(candidates, canonical_path):
+def _tmdb_canonical_candidate(candidates, canonical_path, observation=None):
     """Return TMDb's canonical candidate without trying to recreate its ranking."""
     if not canonical_path:
         return None
@@ -113,6 +152,7 @@ def _tmdb_canonical_candidate(candidates, canonical_path):
         if str(candidate.get("file_path") or "") == canonical_path:
             selected = dict(candidate)
             selected["tmdb_canonical"] = True
+            selected["tmdb_observation"] = observation
             return selected
     return None
 
@@ -178,6 +218,7 @@ async def _select_artwork_with_fallback(
     plex_season_number=None,
     session=None,
     canonical_path=None,
+    canonical_observation=None,
     attempts_out=None,
     excluded_providers=None,
 ):
@@ -209,7 +250,7 @@ async def _select_artwork_with_fallback(
     tmdb_canonical = (
         None
         if "tmdb" in excluded
-        else _tmdb_canonical_candidate(tmdb_pool, canonical_path)
+        else _tmdb_canonical_candidate(tmdb_pool, canonical_path, canonical_observation)
     )
     canonical_acceptable = artwork_candidate_acceptable(
         config, tmdb_canonical, asset_type=asset_type
@@ -218,11 +259,13 @@ async def _select_artwork_with_fallback(
         None if "tmdb" in excluded else _best_candidate(config, tmdb_pool, asset_type)
     )
     unfiltered_response = None
+    looked_up_unfiltered = False
     if (
         "tmdb" not in excluded
         and not artwork_candidate_acceptable(config, tmdb_best, asset_type=asset_type)
         and config.get("tmdb", {}).get("artwork_allow_any_language", True)
     ):
+        looked_up_unfiltered = True
         unfiltered_response = await tmdb_unfiltered_images(
             config,
             media_type,
@@ -241,7 +284,7 @@ async def _select_artwork_with_fallback(
             if normalized and normalized.get("file_path"):
                 combined[str(normalized["file_path"])] = normalized
         tmdb_pool = list(combined.values())
-        tmdb_canonical = _tmdb_canonical_candidate(tmdb_pool, canonical_path)
+        tmdb_canonical = _tmdb_canonical_candidate(tmdb_pool, canonical_path, canonical_observation)
         canonical_acceptable = artwork_candidate_acceptable(
             config, tmdb_canonical, asset_type=asset_type
         )
@@ -399,7 +442,7 @@ async def _select_artwork_with_fallback(
         return selected
     if destination_missing:
         relaxed_tmdb_pool = [] if "tmdb" in excluded else list(tmdb_pool)
-        if "tmdb" not in excluded and unfiltered_response is None:
+        if "tmdb" not in excluded and not looked_up_unfiltered:
             unfiltered_response = await tmdb_unfiltered_images(
                 config,
                 media_type,
@@ -475,6 +518,18 @@ async def _select_artwork_with_fallback(
             if attempts_out is not None:
                 attempts_out.extend(attempts)
             return selected
+    outcomes = config.get("_lookup_outcomes", {})
+    endpoint = f"{media_type}/{tmdb_id}"
+    if season_number is not None:
+        endpoint += f"/season/{season_number}"
+    if "provider_unavailable" in (outcomes.get(endpoint), outcomes.get(endpoint + "/images")):
+        attempts[0]["status"] = "provider_unavailable"
+    fanart_id = tvdb_id if media_type == "tv" else tmdb_id
+    fanart_status = outcomes.get(f"fanart/{'tv' if media_type == 'tv' else 'movies'}/{fanart_id}")
+    if fanart_status or not fanart_id:
+        attempts[1]["status"] = fanart_status or "identity_unresolved"
+    if fanart_all_pool and not fanart_pool:
+        attempts[1].update(status="policy_rejected", candidates=len(fanart_all_pool))
     if attempts_out is not None:
         attempts_out.extend(attempts)
     return None
@@ -496,22 +551,30 @@ async def _download_with_missing_failover(
     plex_season_number=None,
     session=None,
     canonical_path=None,
+    canonical_observation=None,
 ):
     """Retry a failed missing-destination download through later providers."""
     candidate = initial_candidate
     failed_providers = set()
     failure_details: list[dict[str, Any]] = []
-    for _attempt in range(3):
+    tried = set()
+    alternate_providers = set()
+    retry_state = config.get("_provider_retry_state")
+    cooldown = retry_state.artwork if retry_state is not None else None
+    for _attempt in range(5):
         provider = _candidate_provider(candidate)
-        success, status, error = await download_poster(
-            config,
-            candidate.get("file_path"),
-            temp_path,
-            session=session,
-            provider=provider,
-            asset_type=asset_type,
-            expected_image=candidate,
-        )
+        source = candidate.get("file_path")
+        known_status = cooldown.status(provider, source) if cooldown is not None else None
+        if known_status is not None:
+            _count_artwork_cooldown(config)
+            success, status, error = False, known_status, "Source temporarily skipped after a confirmed missing response"
+        else:
+            success, status, error = await download_poster(
+                config, source, temp_path, session=session, provider=provider,
+                asset_type=asset_type, expected_image=candidate,
+            )
+            if not success and cooldown is not None:
+                cooldown.remember(provider, source, status)
         if success:
             if failure_details:
                 candidate = dict(candidate)
@@ -528,9 +591,23 @@ async def _download_with_missing_failover(
                 "error": str(error or "download failed"),
             }
         )
-        failed_providers.add(provider)
         if destination.exists():
             break
+        tried.add((provider, candidate.get("file_path")))
+        if status in {404, 410, 422} and provider not in alternate_providers:
+            pool = [
+                image for image in candidate.get("candidate_pool", [])
+                if (provider, image.get("file_path")) not in tried
+                and (cooldown is None or cooldown.status(provider, image.get("file_path")) is None)
+                and _artwork_language_allowed(config, image)
+                and artwork_candidate_acceptable(config, image, asset_type=asset_type)
+            ]
+            alternate = _best_candidate(config, pool, asset_type)
+            if alternate:
+                alternate_providers.add(provider)
+                candidate = {**alternate, "provider": provider}
+                continue
+        failed_providers.add(provider)
         candidate = await _select_artwork_with_fallback(
             config,
             meta,
@@ -543,6 +620,7 @@ async def _download_with_missing_failover(
             plex_season_number=plex_season_number,
             session=session,
             canonical_path=canonical_path,
+            canonical_observation=canonical_observation,
             excluded_providers=failed_providers,
         )
         if not candidate:
@@ -554,6 +632,131 @@ async def _download_with_missing_failover(
     return initial_candidate, False, (
         failure_details[-1]["status"] if failure_details else None
     ), detail or "Artwork download failed"
+
+
+def _count_artwork_cooldown(config):
+    tracker = tracker_for(config)
+    if tracker:
+        tracker.increment("artwork_missing_url_cooldown_hits")
+
+
+_QUALITY_REJECTION_TTL = 24 * 3600
+_QUALITY_REJECTION_CODES = {
+    "QUALITY_GUARD_REJECTED", "QUALITY_GUARD_REJECTED_SEASON",
+    "STALE_CANDIDATE_DOWNGRADE", "STALE_CANDIDATE_DOWNGRADE_SEASON",
+}
+
+
+def _quality_rejection_signature(config, candidate, destination, asset_type, entry, stale_days, tmdb_id):
+    try:
+        stat = destination.stat()
+    except OSError:
+        return None
+    return value_fingerprint({
+        "version": 1,
+        "item": tmdb_id,
+        "provider": _candidate_provider(candidate),
+        "canonical": bool(candidate.get("tmdb_canonical")),
+        "candidate": {key: candidate.get(key) for key in (
+            "file_path", "provider_image_id", "iso_639_1", "width", "height", "vote_average", "vote_count",
+        )},
+        "destination": str(destination),
+        "file": (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns),
+        "installed": {key: entry.get(key) for key in (
+            "bg_average" if asset_type == "background" else f"{asset_type}_average",
+            *(f"{asset_type}_{field}" for field in ("checksum", "source_path", "provider", "vote_count", "language")),
+        )},
+        "stale": stale_image(entry.get(f"{asset_type}_last_upgraded"), stale_days),
+        "upgrade_days": stale_days,
+        "policy": config.get(asset_type + "_set", {}),
+        "language": config.get("tmdb", {}).get("language"),
+        "fallback": config.get("tmdb", {}).get("fallback"),
+    })
+
+
+async def _download_and_compare(
+    config, meta, candidate, temp_path, destination, tmdb_candidates, *,
+    cache_key, protection_status, **selection,
+):
+    asset_type = selection["asset_type"]
+    season = selection.get("plex_season_number")
+    media_type = selection["media_type"]
+    interval_scope = "season" if season is not None else "series" if media_type == "tv" else "movie"
+    stale_days = get_image_upgrade_days(config, interval_scope)
+    signature = None
+    memo_key = f"{asset_type}_quality_rejection"
+    tracker = tracker_for(config)
+    retry_state = config.get("_provider_retry_state")
+    if (
+        retry_state is not None and destination.exists()
+        and retry_state.artwork.status(_candidate_provider(candidate), candidate.get("file_path")) is not None
+    ):
+        _count_artwork_cooldown(config)
+        return candidate, True, None, None, (False, "ARTWORK_SOURCE_COOLDOWN", {"source_not_fetched": True})
+    provider = _candidate_provider(candidate)
+    memo_eligible = protection_status == "managed" and provider in {"tmdb", "fanart"}
+    if memo_eligible:
+        cached = load_cache().get(cache_key, {})
+        entry = cached if season is None else cached.get("seasons", {}).get(str(season), {})
+        if provider == "tmdb" and candidate.get("tmdb_canonical") and stale_days > 0 and destination.is_file():
+            canonical = canonical_upgrade_decision(
+                entry, candidate, asset_type=asset_type, source_key=f"{asset_type}_source_path",
+                season=season is not None,
+            )
+            if canonical is not None and not canonical[0]:
+                if tracker:
+                    tracker.increment("artwork_canonical_downloads_avoided")
+                return candidate, True, None, None, (False, canonical[1], {**canonical[2], "source_not_fetched": True})
+    if memo_eligible:
+        signature = _quality_rejection_signature(
+            config, candidate, destination, asset_type, entry, stale_days, selection["tmdb_id"]
+        )
+        memo = entry.get(memo_key) or {}
+        if (
+            signature and memo.get("signature") == signature
+            and memo.get("status") in _QUALITY_REJECTION_CODES
+            and isinstance(memo.get("checked"), (int, float))
+            and 0 <= datetime.now(timezone.utc).timestamp() - memo["checked"] < _QUALITY_REJECTION_TTL
+        ):
+            if tracker:
+                tracker.increment("artwork_quality_rejections_reused")
+            context = {**memo.get("scores", {}), "cached_quality_rejection": True}
+            return candidate, True, None, None, (False, memo["status"], context)
+
+    best, success, status, error = await _download_with_missing_failover(
+        config, meta, candidate, temp_path, destination, tmdb_candidates, **selection,
+    )
+    if not success or not temp_path.exists():
+        return best, success, status, error, None
+    compare = smart_asset_upgrade if season is None else smart_season_asset_upgrade
+    options = {"asset_type": asset_type} if season is None else {"season_number": season}
+    cached = load_cache().get(cache_key, {})
+    comparison = await asyncio.to_thread(
+        compare, config, destination, best, new_image_path=temp_path, cache_key=cache_key,
+        stale_days=stale_days, cached_entry=cached, **options,
+    )
+    _, code, context = comparison
+    if tracker:
+        tracker.increment("artwork_quality_comparisons")
+        if code in _QUALITY_REJECTION_CODES:
+            tracker.increment("artwork_quality_rejections")
+    if signature and code in _QUALITY_REJECTION_CODES:
+        entry = cached if season is None else cached.get("seasons", {}).get(str(season), {})
+        if signature == _quality_rejection_signature(
+            config, best, destination, asset_type, entry, stale_days, selection["tmdb_id"]
+        ):
+            await meta_cache_async(
+                cache_key, meta.get("tmdb_id") or selection["tmdb_id"], meta.get("title"), meta.get("year"),
+                media_type, update_timestamp=False, season_number=season,
+                **{memo_key: {
+                    "signature": signature, "status": code,
+                    "checked": datetime.now(timezone.utc).timestamp(),
+                    "scores": {key: (context or {}).get(key, "?") for key in (
+                        "new_quality_score", "existing_quality_score", "quality_delta",
+                    )},
+                }},
+            )
+    return best, success, status, error, comparison
 
 
 def _asset_temp_path_or_defer(config, meta):
@@ -662,6 +865,10 @@ def _record_artwork_gap(
     asset_type="metadata",
     detail=None,
     identity=None,
+    attempts=None,
+    destination=None,
+    conflicting_owner=None,
+    season_air_date=None,
 ):
     gaps = config.get("_artwork_gaps")
     if gaps is None:
@@ -669,6 +876,9 @@ def _record_artwork_gap(
     identity = identity or config.get("_item_report_identities", {}).get(
         (str(media_type), str(full_title))
     )
+    scope = config.get("_findings_scope", {})
+    server_id = scope.get("server_id") or (identity.get("server_id") if isinstance(identity, dict) else None)
+    library_uuid = scope.get("library_uuid") or (identity.get("library_uuid") if isinstance(identity, dict) else None)
     asset_parts = str(asset_type).split()
     season_number = (
         int(asset_parts[1])
@@ -677,19 +887,48 @@ def _record_artwork_gap(
         and asset_parts[1].lstrip("-").isdigit()
         else None
     )
+    if category in {"artwork_missing", "artwork_preserved"} and attempts:
+        statuses = {attempt.get("status") for attempt in attempts}
+        if "provider_unavailable" in statuses:
+            category, detail = "provider_unavailable", "Artwork lookup incomplete; retry pending"
+        elif category == "artwork_missing" and "policy_rejected" in statuses:
+            category, detail = "no_eligible_candidate", "Available images did not meet artwork policy"
+        elif category == "artwork_missing" and "identity_unresolved" in statuses:
+            category, detail = "identity_unresolved", "A required provider identifier is unavailable"
     gaps.append(
         item_report_record({
             "library": config.get("_library_name"),
-            "server_id": identity.get("server_id") if isinstance(identity, dict) else None,
-            "library_uuid": identity.get("library_uuid") if isinstance(identity, dict) else None,
+            "server_id": server_id,
+            "library_uuid": library_uuid,
             "category": category,
             "media_type": media_type,
             "title": full_title,
             "year": identity.get("year") if isinstance(identity, dict) else None,
             "asset_type": asset_type,
             "detail": detail,
+            **({"season_air_date": season_air_date} if season_air_date else {}),
+            **({"conflicting_owner": conflicting_owner} if conflicting_owner else {}),
+            **({"provider_attempts": attempts} if attempts is not None else {}),
+            **({"destination": str(destination)} if destination else {}),
         }, identity, season_number=season_number)
     )
+
+
+def _metadata_sections_ready(config, kind, identifier, meta, title):
+    sections = (
+        ("release_dates", "credits", "external_ids")
+        if kind == "movie" else ("content_ratings", "external_ids")
+    )
+    unavailable = [name for name in sections if config.get("_lookup_outcomes", {}).get(
+        f"{kind}/{identifier}/{name}") == "provider_unavailable"]
+    if unavailable:
+        _record_artwork_gap(config, "provider_unavailable", "Movie" if kind == "movie" else "TV Show",
+                            title, "metadata_sections", "Preserving metadata until retry: " + ", ".join(unavailable))
+        return False
+    config.setdefault("_native_observations", []).append((
+        meta or {}, "metadata_sections", "sections_available", True, {},
+    ))
+    return True
 
 
 def _remember_item_report_identity(config, media_type, full_title, meta):
@@ -871,10 +1110,6 @@ def _episode_pair_labels(pairs, limit=12):
     return ", ".join(labels)
 
 
-def _normalized_destination(path):
-    return normalize_destination(path)
-
-
 def _asset_registry(config):
     registry = config.get("_asset_destination_registry")
     if isinstance(registry, AssetDestinationRegistry):
@@ -1005,6 +1240,7 @@ def protected_asset_destination(
     shared_managed=False,
     automatic_relaxed=False,
     permission=None,
+    known_protection=False,
 ):
     if automatic_relaxed and asset_path.exists():
         log_builder_event(
@@ -1038,6 +1274,9 @@ def protected_asset_destination(
             destination=asset_path,
             owner=owner,
         )
+        _record_artwork_gap(config, "ownership_collision", media_type, full_title,
+                            f"season {season_number} poster" if season_number is not None else asset_type,
+                            destination=asset_path, conflicting_owner=owner)
         raise AssetDestinationCollisionError(
             f"Artwork destination {asset_path} is already claimed by {owner}"
         )
@@ -1065,7 +1304,7 @@ def protected_asset_destination(
         == "managed"
         and reason in {"no_ownership_record", "missing_checksum"}
     )
-    if not allowed and not adoptable_unmanaged:
+    if not allowed and not adoptable_unmanaged and not known_protection:
         log_builder_event(
             "builder_preserving_existing_asset",
             media_type=media_type,
@@ -1102,23 +1341,37 @@ async def protected_asset_destination_async(
 ):
     """Run destination checksum I/O off the event loop without sharing SQLite."""
     cached_entry = load_cache().get(cache_key, {})
-    permission = await asyncio.to_thread(
-        asset_write_allowed,
-        config,
-        cache_key,
-        asset_path,
-        asset_type,
-        season_number=kwargs.get("season_number"),
-        cached_entry=cached_entry,
+    season = kwargs.get("season_number")
+    entry = cached_entry if season is None else cached_entry.get("seasons", {}).get(str(season), {})
+    policy = str(config.get("assets", {}).get("update_policy", "managed")).strip().lower()
+    def proof():
+        return _quality_rejection_signature(
+            config, {"file_path": kwargs.get("source_path")}, asset_path, asset_type,
+            entry, 0, kwargs.get("tmdb_id"),
+        )
+    signature = proof() if (
+        policy == "managed" and entry.get(f"{asset_type}_checksum") and not asset_path.is_symlink()
+    ) else None
+    memo_key = f"{asset_type}_modified_destination"
+    known = bool(signature and signature == entry.get(memo_key))
+    if known:
+        if tracker := tracker_for(config):
+            tracker.increment("artwork_ownership_comparisons_avoided")
+        permission = (False, "modified")
+    else:
+        permission = await asyncio.to_thread(
+            asset_write_allowed, config, cache_key, asset_path, asset_type,
+            season_number=season, cached_entry=cached_entry,
+        )
+    result = protected_asset_destination(
+        config, cache_key, asset_path, asset_type, permission=permission, known_protection=known, **kwargs,
     )
-    return protected_asset_destination(
-        config,
-        cache_key,
-        asset_path,
-        asset_type,
-        permission=permission,
-        **kwargs,
-    )
+    if signature and not known and result == (False, "modified") and signature == proof():
+        await meta_cache_async(
+            cache_key, None, None, None, None, update_timestamp=False, season_number=season,
+            **{memo_key: signature},
+        )
+    return result
 
 
 def _mark_asset_verified(
@@ -1259,6 +1512,7 @@ async def _record_asset_observation(
         kwargs["poster_candidate_vote_count"] = vote_count
         kwargs["poster_candidate_provider"] = _candidate_provider(candidate)
         kwargs["poster_candidate_source_path"] = source_path
+        kwargs["poster_candidate_observation"] = candidate.get("tmdb_observation")
         kwargs["poster_candidate_canonical"] = bool(
             candidate.get("tmdb_canonical")
         )
@@ -1279,6 +1533,7 @@ async def _record_asset_observation(
         kwargs["background_candidate_vote_count"] = vote_count
         kwargs["background_candidate_provider"] = _candidate_provider(candidate)
         kwargs["background_candidate_source_path"] = source_path
+        kwargs["background_candidate_observation"] = candidate.get("tmdb_observation")
         kwargs["background_candidate_canonical"] = bool(
             candidate.get("tmdb_canonical")
         )
@@ -1300,6 +1555,7 @@ async def _record_asset_observation(
             season_candidate_vote_count=vote_count,
             season_candidate_provider=_candidate_provider(candidate),
             season_candidate_source_path=source_path,
+            season_candidate_observation=candidate.get("tmdb_observation"),
             season_candidate_canonical=bool(candidate.get("tmdb_canonical")),
         )
         if asset_path is not None and checksum:
@@ -1382,6 +1638,25 @@ async def adopt_exact_tmdb_asset(
             )
         return False
 
+    cached = load_cache().get(cache_key, {})
+    entry = cached if season_number is None else cached.get("seasons", {}).get(str(season_number), {})
+    memo_key = f"{asset_type}_adoption_mismatch"
+    signature = _quality_rejection_signature(config, candidate, asset_path, asset_type, entry, 0, tmdb_id)
+    memo = entry.get(memo_key) or {}
+    now = datetime.now(timezone.utc).timestamp()
+    if (
+        signature and signature == memo.get("signature") and memo.get("policy") == protection_status
+        and isinstance(memo.get("checked"), (int, float)) and 0 <= now - memo["checked"] < _QUALITY_REJECTION_TTL
+    ):
+        tracker = tracker_for(config)
+        if tracker:
+            tracker.increment("artwork_adoption_comparisons_avoided")
+        if asset_type in {"poster", "background"}:
+            await _record_asset_observation(
+                cache_key, tmdb_id, title, year, media_type, asset_type, candidate,
+            )
+        return False
+
     temp_path = _asset_temp_path_or_defer(config, meta)
     if temp_path is None:
         return None
@@ -1446,6 +1721,14 @@ async def adopt_exact_tmdb_asset(
             return False
 
         if existing_checksum != candidate_checksum:
+            if signature and signature == _quality_rejection_signature(
+                config, candidate, asset_path, asset_type, entry, 0, tmdb_id
+            ):
+                await meta_cache_async(
+                    cache_key, tmdb_id, title, year, media_type, update_timestamp=False,
+                    season_number=season_number,
+                    **{memo_key: {"signature": signature, "policy": protection_status, "checked": now}},
+                )
             log_builder_event(
                 "builder_preserving_existing_asset",
                 media_type=log_media_type,
@@ -1568,6 +1851,33 @@ def tv_plex_candidate(metadata, seasons, countries=None):
     }
 
 
+def _tmdb_detail_options(config, sections, *, artwork, previous_sections=None):
+    params = {
+        "language": config.get("tmdb", {}).get("language", "en-US"),
+        "region": config.get("tmdb", {}).get("region", "US"),
+    }
+    image_languages = artwork_language_codes(config)
+    image_query = {
+        "append_to_response": f"{sections},images" if sections else "images",
+        "include_image_language": image_languages,
+    }
+    compatible = []
+    if artwork:
+        params.update(image_query)
+    else:
+        if sections:
+            params["append_to_response"] = sections
+        compatible.append(image_query)
+    if previous_sections:
+        if not artwork:
+            compatible.append({"append_to_response": previous_sections})
+        compatible.append({
+            "append_to_response": f"{previous_sections},images",
+            "include_image_language": image_languages,
+        })
+    return {"params": params, "cache_superset_params": tuple(compatible)}
+
+
 async def tmdb_details_with_recovery(
     config,
     media_type,
@@ -1578,8 +1888,11 @@ async def tmdb_details_with_recovery(
     title=None,
     year=None,
     params=None,
+    cache_superset_params=(),
     session=None,
     authoritative=False,
+    refresh_reason=None,
+    include_observation=False,
 ):
     """Fetch details and safely replace a stale Plex-supplied TMDb ID."""
     normalized_type = "tv" if str(media_type).lower() in {"tv", "show"} else "movie"
@@ -1589,11 +1902,14 @@ async def tmdb_details_with_recovery(
             config,
             f"{normalized_type}/{candidate_id}",
             params=params,
+            cache_superset_params=cache_superset_params,
             session=session,
+            **({"include_observation": True} if include_observation else {}),
+            **({"refresh_cache": True, "refresh_reason": refresh_reason} if refresh_reason else {}),
         )
 
     details = await fetch(tmdb_id)
-    if authoritative:
+    if authoritative or (not details and config.get("_lookup_outcomes", {}).get(f"{normalized_type}/{tmdb_id}") == "provider_unavailable"):
         return str(tmdb_id), details, None
     if details:
         split_mapping = resolve_split_series_mapping(
@@ -1684,7 +2000,7 @@ async def _build_movie(
     metadata_action = "skipped" if run_metadata else "not_due"
     poster_action = "skipped" if run_poster else "not_due"
     background_action = "skipped" if run_background else "not_due"
-    result = {
+    result: dict[str, Any] = {
         "poster": {"size": 0},
         "background": {"size": 0},
         "artwork_providers": {},
@@ -1747,6 +2063,7 @@ async def _build_movie(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": "TMDb identity unresolved",
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             **result,
@@ -1758,6 +2075,7 @@ async def _build_movie(
     if not mapping_id and imdb_id:
         mapping_id = imdb_id
     if run_metadata and not mapping_id:
+        result["metadata_failure_reason"] = "No TMDb or IMDb match ID"
         log_builder_event("builder_missing_tmdb_and_imdb_id", media_type="Movie", full_title=full_title)
         metadata_action = "failed"
         return {
@@ -1770,6 +2088,12 @@ async def _build_movie(
             **result,
         }
 
+    artwork_state = load_cache().get(cache_key, {}) if run_poster or run_background else {}
+    artwork_confirmation = any(
+        enabled and get_image_upgrade_days(config, meta.get("library_type")) > 0
+        and canonical_confirmation_due(artwork_state, kind, datetime.now(timezone.utc))
+        for kind, enabled in (("poster", run_poster), ("background", run_background))
+    )
     tmdb_id, details, recovered_from_tmdb_id = await tmdb_details_with_recovery(
         config,
         "movie",
@@ -1777,19 +2101,18 @@ async def _build_movie(
         imdb_id=imdb_id,
         title=title,
         year=year,
-        params={
-            "append_to_response": "credits,release_dates,external_ids,images",
-            "language": config.get("tmdb", {}).get("language", "en-US"),
-            "region": config.get("tmdb", {}).get("region", "US"),
-            "include_image_language": artwork_language_codes(config),
-        },
+        **_tmdb_detail_options(
+            config, "credits,release_dates,external_ids", artwork=run_poster or run_background
+        ),
         session=session,
         authoritative=bool(meta and meta.get("manual_identity_override")),
+        refresh_reason="artwork" if artwork_confirmation else None,
+        include_observation=run_poster or run_background,
     )
     if not details:
         log_builder_event("builder_invalid_tmdb_id", media_type="Movie", full_title=full_title)
         _record_artwork_gap(
-            config, "tmdb_failure", "Movie", full_title,
+            config, config.get("_lookup_outcomes", {}).get(f"movie/{tmdb_id}", "tmdb_failure"), "Movie", full_title,
             detail="TMDb details were unavailable",
         )
         metadata_action = "failed"
@@ -1798,6 +2121,7 @@ async def _build_movie(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": "TMDb details unavailable",
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             **result,
@@ -1851,10 +2175,15 @@ async def _build_movie(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": identity_reason,
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             **result,
         }
+    config.setdefault("_native_observations", []).append((
+        {k: meta.get(k) for k in ("library_name","server_id","library_uuid","ratingKey","title","tmdb_id")},
+        "metadata", "identity_verified", True, {},
+    ))
     if identity_reason.startswith("trusted external ID"):
         log_builder_event(
             "builder_tmdb_identity_alias",
@@ -1978,12 +2307,20 @@ async def _build_movie(
     percent = percent_filled
     is_complete = (percent >= 90)
 
+    if run_metadata and not _metadata_sections_ready(config, "movie", tmdb_id, meta, full_title):
+        run_metadata = False
+        metadata_action = "deferred"
     metadata_changed = False
     changes = []
     if run_metadata:
         existing_metadata = (existing_yaml_data or {}).get("metadata", {}).get(
             full_title, {}
         )
+        if tracker := tracker_for(config):
+            missing_fields = [field for field in filtered_fields if not new_metadata.get(field)]
+            preserved = sum(bool(existing_metadata.get(field)) for field in missing_fields)
+            tracker.increment("tmdb_movie_provider_missing_fields", len(missing_fields))
+            tracker.increment("tmdb_movie_existing_fields_preserved", preserved)
         generated_entry = {
             "match": match_for_meta(meta, mapping_id),
             **new_metadata,
@@ -2010,6 +2347,11 @@ async def _build_movie(
                 merged=merged_entry,
             )
         changes = recursive_season_diff(existing_metadata, merged_entry)
+        if existing_metadata and mode_check(config, "kometa"):
+            result["kometa_coverage_delta"] = (
+                kometa_coverage_delta(existing_metadata, merged_entry)
+                if changes else {"new_episodes": 0, "lost_fields": 0}
+            )
         if changes:
             consolidated_metadata["metadata"][full_title] = merged_entry
             metadata_changed = True
@@ -2070,16 +2412,21 @@ async def _build_movie(
             poster_action = "not_due"
             return
         images = get_meta_field(details, "posters", [], path=["images"])
+        provider_attempts: list[dict[str, Any]] = []
         best = await _select_artwork_with_fallback(
             config, meta, images, asset_type="poster", media_type="movie",
             tmdb_id=tmdb_id, session=session,
             canonical_path=details.get("poster_path"),
+            canonical_observation=details.get("_metafusion_observation"),
+            attempts_out=provider_attempts,
         )
+        result.setdefault("artwork_provider_attempts", {})["poster"] = provider_attempts
         candidate_pool = list((best or {}).get("candidate_pool") or [])
         if not best:
             log_builder_event("builder_no_suitable_asset", media_type="Movie", asset_type="poster", full_title=full_title, extra="")
             existing_path = get_asset_path(config, meta, asset_type="poster")
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -2089,8 +2436,9 @@ async def _build_movie(
                 "No provider supplied a replacement; existing artwork was preserved"
                 if preserved
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
+                attempts=provider_attempts, destination=existing_path,
             )
-            if not feature_flags.get("dry_run", False):
+            if not unavailable and not feature_flags.get("dry_run", False):
                 await meta_cache_async(
                     cache_key, tmdb_id, title, year, "movie",
                     update_timestamp=False, poster_checked=True,
@@ -2099,7 +2447,7 @@ async def _build_movie(
             if preserved:
                 existing_assets.add(str(existing_path.resolve()))
             result["poster"]["size"] = poster_size
-            poster_action = "preserved" if preserved else "missing"
+            poster_action = "deferred" if unavailable else ("preserved" if preserved else "missing")
             return
         result["artwork_providers"]["poster"] = _candidate_provider(best)
         result["artwork_selection_stages"]["poster"] = best.get("selection_stage")
@@ -2221,18 +2569,21 @@ async def _build_movie(
             poster_action = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="poster",
                 media_type="movie",
                 tmdb_id=tmdb_id,
                 session=session,
                 canonical_path=details.get("poster_path"),
+                canonical_observation=details.get("_metafusion_observation"),
             )
             result["artwork_providers"]["poster"] = _candidate_provider(best)
             result["artwork_selection_stages"]["poster"] = best.get(
@@ -2249,17 +2600,12 @@ async def _build_movie(
                     f"Artwork provider chain failed: {error}",
                 )
                 poster_action = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "movie")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path, asset_type="poster",
-                    cache_key=cache_key, stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "movie", "poster", best,
-                    source_verified=True,
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2331,16 +2677,21 @@ async def _build_movie(
             background_action = "not_due"
             return
         images = get_meta_field(details, "backdrops", [], path=["images"])
+        provider_attempts: list[dict[str, Any]] = []
         best = await _select_artwork_with_fallback(
             config, meta, images, asset_type="background", media_type="movie",
             tmdb_id=tmdb_id, session=session,
             canonical_path=details.get("backdrop_path"),
+            canonical_observation=details.get("_metafusion_observation"),
+            attempts_out=provider_attempts,
         )
+        result.setdefault("artwork_provider_attempts", {})["background"] = provider_attempts
         candidate_pool = list((best or {}).get("candidate_pool") or [])
         if not best:
             log_builder_event("builder_no_suitable_asset", media_type="Movie", asset_type="background", full_title=full_title, extra="")
             existing_path = get_asset_path(config, meta, asset_type="background")
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -2350,8 +2701,9 @@ async def _build_movie(
                 "No provider supplied a replacement; existing artwork was preserved"
                 if preserved
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
+                attempts=provider_attempts, destination=existing_path,
             )
-            if not feature_flags.get("dry_run", False):
+            if not unavailable and not feature_flags.get("dry_run", False):
                 await meta_cache_async(
                     cache_key, tmdb_id, title, year, "movie",
                     update_timestamp=False, background_checked=True,
@@ -2360,7 +2712,7 @@ async def _build_movie(
             if preserved:
                 existing_assets.add(str(existing_path.resolve()))
             result["background"]["size"] = background_size
-            background_action = "preserved" if preserved else "missing"
+            background_action = "deferred" if unavailable else ("preserved" if preserved else "missing")
             return
         result["artwork_providers"]["background"] = _candidate_provider(best)
         result["artwork_selection_stages"]["background"] = best.get("selection_stage")
@@ -2482,18 +2834,21 @@ async def _build_movie(
             background_action = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="background",
                 media_type="movie",
                 tmdb_id=tmdb_id,
                 session=session,
                 canonical_path=details.get("backdrop_path"),
+                canonical_observation=details.get("_metafusion_observation"),
             )
             result["artwork_providers"]["background"] = _candidate_provider(best)
             result["artwork_selection_stages"]["background"] = best.get(
@@ -2510,17 +2865,12 @@ async def _build_movie(
                     f"Artwork provider chain failed: {error}",
                 )
                 background_action = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "movie")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path, asset_type="background",
-                    cache_key=cache_key, stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "movie", "background", best,
-                    source_verified=True,
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2631,6 +2981,226 @@ async def build_tv(
         )
 
 
+async def _retry_tv_episode_slots(config, document, existing_yaml, meta, feature_flags, session):
+    """Retry only verified episode work without rebuilding the show or its season inventory."""
+    retry = config.get("_provider_retry_state")
+    scope = config.get("_provider_retry_scope")
+    if retry is None or not scope or not meta.get("child_inventory_complete"):
+        return None
+    queue = retry.episodes
+    rows = queue.selected((*scope, str(meta.get("ratingKey"))))
+    if not rows:
+        return None
+    tmdb_id = str(meta.get("tmdb_id") or "")
+    identity = {"tmdb_id": tmdb_id, "tvdb_id": meta.get("tvdb_id"), "imdb_id": meta.get("imdb_id")}
+    if (not tmdb_id or len(meta.get("plex_tmdb_ids") or ()) > 1
+            or resolve_split_series_mapping(config, **identity) or resolve_episode_overrides(config, **identity)):
+        return None
+    language = config.get("tmdb", {}).get("language")
+    title = metadata_key_for_meta(meta)
+    kometa = mode_check(config, "kometa")
+    existing = (existing_yaml or {}).get("metadata", {}).get(title, {})
+    inventory = meta.get("seasons_episodes") or {}
+    evidence = meta.get("episode_evidence") or {}
+    season_documents = {}
+    output_only = {}
+    for key, row in rows:
+        hold_slot = tuple(row.get("slot", ()))
+        if not kometa and row.get("language") == language and row.get("policy_hold") and row["source"][0] == tmdb_id:
+            proof = held_episode_output(row, evidence.get(hold_slot, {}))
+            if proof and hold_slot[1] in inventory.get(hold_slot[0], ()) and hold_slot[0] not in config.get("_excluded_seasons", ()):
+                output_only[key] = proof
+                continue
+        if (not row.get("direct") or row["source"][0] != tmdb_id or row["language"] != language
+                or any(peer[0] != tmdb_id for peer in row.get("related_slots", ()))):
+            return None
+        season, number = row["slot"]
+        local = evidence.get((season, number), {})
+        if changed_binding(row.get("binding", {}), episode_binding(local)):
+            return None
+        if number not in inventory.get(season, ()) or season in config.get("_excluded_seasons", ()):
+            return None
+        if row["kind"] == "fields" and str(evidence.get((season, number), {}).get("tmdb_id")) != row["source"][2]:
+            return None
+        if row["kind"] == "mapping" and str(meta.get("episode_ordering") or "").casefold() not in TMDB_AIRED:
+            return None
+        if kometa:
+            seasons = (existing or {}).get("seasons", {})
+            season_key = season if season in seasons else str(season)
+            if not isinstance(seasons.get(season_key, {}).get("episodes"), dict):
+                return None
+            season_documents[season] = season_key
+
+    budget = config.setdefault("_tmdb_episode_detail_budget", [EPISODE_DETAIL_JOB_LIMIT])
+    routes = {
+        (row["source"][0], row["target"][0], None if row["kind"] in {"conflict", "mapping"} else row["target"][1])
+        for key, row in rows if key not in output_only
+    }
+    routes.update(
+        (show, season, None) for key, row in rows if key not in output_only
+        for show, season, _ in row.get("related_slots", ())
+    )
+    if len(routes) > min(budget[0], EPISODE_DETAIL_SHOW_LIMIT):
+        return None
+    budget[0] -= len(routes)
+    updated = {}
+    receipts = {}
+    held = {}
+    mapping_held = set()
+    fetched_seasons: dict[int, Any] = {}
+    for key, row in rows:
+        season, number = row["slot"]
+        if key in output_only:
+            receipts[season, number] = queue.receipt(key)
+            updated[season, number] = output_only[key]
+            continue
+        season_route = f"tv/{tmdb_id}/season/{season}"
+        queue.claim(key, len(routes), EPISODE_DETAIL_SHOW_LIMIT)
+        kind = row["kind"]
+        if kind in {"conflict", "mapping"}:
+            affected = {season} | {peer[1] for peer in row.get("related_slots", ())}
+            for affected_season in affected - fetched_seasons.keys():
+                fetched_seasons[affected_season] = await tmdb_api_request(
+                    config, f"tv/{tmdb_id}/season/{affected_season}", session=session, refresh_cache=True,
+                    refresh_reason="episode_conflict", retries=1, timeout=3,
+                )
+            details = fetched_seasons[season]
+            indexed, conflicts = numbered_episode_rows(details or {})
+            # Hand a shifted season to the normal builder so every affected slot is held.
+            if episode_layout_holds(meta, season, indexed):
+                return None
+            source = normalize_episode(indexed.get(number, {}))
+            verified = number in indexed and episode_evidence(evidence.get((season, number), {}), source) in {"id", "title_date"}
+            if verified and kind == "mapping":
+                identifier = str(source.get("id") or "")
+                verified = (
+                    sum(str(episode.get("id") or "") == identifier for episode in indexed.values()) == 1
+                    and all(identifier not in ids for ids in conflicts.values())
+                    and not any(
+                        slot != (season, number) and str(local.get("tmdb_id") or "") == identifier
+                        for slot, local in evidence.items()
+                    )
+                )
+            source_slot = (season, number)
+            if not verified and kind == "mapping":
+                moved = displaced_episode_by_guid(
+                    source_slot, inventory, evidence, {
+                        season_number: numbered_episode_rows(season_details)
+                        for season_number, season_details in fetched_seasons.items()
+                        if isinstance(season_details, dict)
+                    },
+                )
+                if moved:
+                    source_slot, source = moved
+                    source = normalize_episode(source)
+                    verified = True
+            if verified and row.get("related_slots"):
+                for _, peer_season, peer_number in row["related_slots"]:
+                    peer_details = fetched_seasons[peer_season]
+                    peers, peer_conflicts = numbered_episode_rows(peer_details or {})
+                    peer_ids = peer_conflicts.get(peer_number) or [str(peers.get(peer_number, {}).get("id"))]
+                    if not isinstance((peer_details or {}).get("episodes"), list) or str(source.get("id")) in peer_ids:
+                        verified = False
+                        break
+            ids = []
+            catalogue_gap = row.get("catalogue_gap") and number > max(indexed.keys() | conflicts.keys(), default=0)
+            if verified:
+                fields = {"title": source["name"], "summary": source["overview"], "originally_available": source["air_date"]}
+            elif kind == "mapping":
+                if not catalogue_gap:
+                    mapping_held.add((season, number))
+            else:
+                ids = conflicts.get(number, row["conflicting_ids"])
+                held[(season, number)] = ids
+                row["conflicting_ids"] = ids
+            if verified:
+                receipts[(season, number)] = queue.receipt(key)
+            else:
+                queue.finish(key, recovered=False, confirmed=bool(details))
+            details_for_finding = {
+                "source_tmdb_id": tmdb_id, "source_season_number": source_slot[0],
+                "source_episode_number": source_slot[1], "tmdb_episode_ids": ids,
+            }
+            if kind == "mapping":
+                plex_episode = evidence.get((season, number), {})
+                details_for_finding.update(
+                    plex_air_date=plex_episode.get("date"), plex_tmdb_episode_id=plex_episode.get("tmdb_id"),
+                    plex_episode_order=meta.get("episode_ordering"), expected_tmdb_slot=[season, number],
+                    last_tmdb_episode_number=max(indexed.keys() | conflicts.keys(), default=0),
+                    verified_binding=episode_binding(plex_episode) if verified else {},
+                )
+            config.setdefault("_native_observations", []).append((
+                {"library": config.get("_library_name"), "rating_key": meta.get("ratingKey"),
+                 "title": title, "media_type": "tv", "tmdb_id": tmdb_id,
+                 "season_number": season, "episode_number": number},
+                "episode_mapping", "mapped" if verified else (
+                    ("awaiting_provider_episode" if catalogue_gap else "episode_order_unresolved")
+                    if kind == "mapping" else "tmdb_slot_conflict"
+                ), verified, details_for_finding,
+            ))
+            if not verified:
+                continue
+        else:
+            detail = await tmdb_api_request(
+                config, f"{season_route}/episode/{number}", session=session, refresh_cache=True,
+                refresh_reason="episode_retry", retries=1, timeout=3,
+            )
+            expected = {"id": row["source"][2]}
+            verified = matches_episode_detail(expected, detail, season, number)
+            filled = fill_episode_detail_gaps(expected, detail, season, number, row["fields"])
+            if all(field in filled for field in row["fields"]):
+                receipts[(season, number)] = queue.receipt(key)
+            else:
+                queue.finish(key, recovered=False, confirmed=verified)
+            names = {"name": "title", "overview": "summary", "air_date": "originally_available"}
+            fields = {names[field]: filled[field] for field in row["fields"] if field in filled}
+            tracker = tracker_for(config)
+            if tracker:
+                tracker.increment("tmdb_episode_gap_lookups")
+                tracker.increment("tmdb_episode_fields_recovered", len(fields))
+
+        fields = {field: value for field, value in fields.items() if value}
+        if fields:
+            updated[(season, number)] = fields
+
+    episode_writes = 0
+    plex_seasons: dict[int, dict] = {}
+    if kometa and updated:
+        revised = copy.deepcopy(existing)
+        for (season, number), fields in updated.items():
+            episodes = revised["seasons"][season_documents[season]]["episodes"]
+            slot = str(number) if str(number) in episodes and number not in episodes else number
+            previous = episodes.get(slot, {})
+            merged = {**previous, **fields}
+            if merged != previous:
+                episodes[slot] = merged
+                episode_writes += 1
+        if episode_writes:
+            document["metadata"][title] = revised
+    elif updated:
+        for (season, number), fields in updated.items():
+            plex_fields = {("originallyAvailableAt" if name == "originally_available" else name): value
+                           for name, value in fields.items()}
+            plex_seasons.setdefault(season, {"episodes": {}})["episodes"][number] = {"fields": plex_fields}
+    reasons = []
+    if held:
+        reasons.append("Conflicting TMDb episode records: " + _episode_pair_labels(held))
+    if mapping_held:
+        reasons.append("Past-airdate Plex episodes need mapping review: " + _episode_pair_labels(mapping_held))
+    return {
+        "metadata_action": "partial" if reasons else "upgraded" if episode_writes else "skipped",
+        "metadata_recovery_only": True,
+        "metadata_episodes_held": len(held) + len(mapping_held),
+        "metadata_episodes_updated": episode_writes,
+        "_episode_recoveries": {pair: (receipt, updated[pair]) for pair, receipt in receipts.items() if pair in updated},
+        "_episode_recovery_title": title,
+        **({"metadata_failure_reason": " | ".join(reasons)} if reasons else {}),
+        "poster_action": "not_due", "background_action": "not_due", "season_poster_actions": {},
+        "is_complete": False, "percent": None,
+        "plex_candidate": {"seasons": plex_seasons, "_count_episode_writes": True, "_episode_scope_only": True} if plex_seasons else None,
+    }
+
+
 async def _build_tv(
     config, consolidated_metadata, feature_flags=None, existing_yaml_data=None, session=None, ignored_fields=None,
     existing_assets=None, meta=None, 
@@ -2643,6 +3213,10 @@ async def _build_tv(
     metadata_action = "skipped" if run_metadata else "not_due"
     poster_action = "skipped" if run_poster else "not_due"
     background_action = "skipped" if run_background else "not_due"
+    if config.get("_episode_gap_only") and run_metadata and not any((run_poster, run_background, run_season)) and meta:
+        scoped = await _retry_tv_episode_slots(config, consolidated_metadata, existing_yaml_data, meta, feature_flags, session)
+        if scoped is not None:
+            return scoped
     season_poster_actions: dict[int | None, str] = {}
     season_candidate_sources: dict[int, str] = {}
     result: dict[str, Any] = {
@@ -2718,12 +3292,19 @@ async def _build_tv(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": "TMDb identity unresolved",
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             "seasons": {},
             "season_poster_actions": season_poster_actions,
             **result,
         }
+    artwork_state = load_cache().get(cache_key, {}) if run_poster or run_background else {}
+    artwork_confirmation = any(
+        enabled and get_image_upgrade_days(config, meta.get("library_type")) > 0
+        and canonical_confirmation_due(artwork_state, kind, datetime.now(timezone.utc))
+        for kind, enabled in (("poster", run_poster), ("background", run_background))
+    )
     tmdb_id, details, recovered_from_tmdb_id = await tmdb_details_with_recovery(
         config,
         "tv",
@@ -2732,19 +3313,19 @@ async def _build_tv(
         tvdb_id=tvdb_id,
         title=title,
         year=year,
-        params={
-            "append_to_response": "credits,keywords,content_ratings,external_ids,images",
-            "language": config.get("tmdb", {}).get("language", "en-US"),
-            "region": config.get("tmdb", {}).get("region", "US"),
-            "include_image_language": artwork_language_codes(config),
-        },
+        **_tmdb_detail_options(
+            config, "content_ratings,external_ids", artwork=run_poster or run_background,
+            previous_sections="credits,keywords,content_ratings,external_ids",
+        ),
         session=session,
         authoritative=bool(meta and meta.get("manual_identity_override")),
+        refresh_reason="artwork" if artwork_confirmation else None,
+        include_observation=run_poster or run_background,
     )
     if not details:
         log_builder_event("builder_invalid_tmdb_id", media_type="TV Show", full_title=full_title)
         _record_artwork_gap(
-            config, "tmdb_failure", "TV Show", full_title,
+            config, config.get("_lookup_outcomes", {}).get(f"tv/{tmdb_id}", "tmdb_failure"), "TV Show", full_title,
             detail="TMDb details were unavailable",
         )
         metadata_action = "failed"
@@ -2753,6 +3334,7 @@ async def _build_tv(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": "TMDb details unavailable",
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             "seasons": {},
@@ -2818,12 +3400,17 @@ async def _build_tv(
             "incomplete_percent": 100,
             "is_complete": False,
             "metadata_action": "failed" if run_metadata else metadata_action,
+            "metadata_failure_reason": identity_reason,
             "poster_action": "failed" if run_poster else poster_action,
             "background_action": "failed" if run_background else background_action,
             "seasons": {},
             "season_poster_actions": season_poster_actions,
             **result,
         }
+    config.setdefault("_native_observations", []).append((
+        {k: meta.get(k) for k in ("library_name","server_id","library_uuid","ratingKey","title","tmdb_id")},
+        "metadata", "identity_verified", True, {},
+    ))
     if identity_reason.startswith("trusted external ID"):
         log_builder_event(
             "builder_tmdb_identity_alias",
@@ -2858,8 +3445,17 @@ async def _build_tv(
         match_reason=f"{consensus_reason}; {identity_reason}",
     )
 
+    async def installment(identifier):
+        return await tmdb_api_request(config, f"tv/{identifier}/season/1", session=session)
+
+    series_mapping = await anthology_sources(meta or {}, series_mapping, installment)
     if not feature_flags.get("dry_run", False):
-        cache_fields = {}
+        cache_fields = {
+            "episode_mapping": {
+                "ordering": meta.get("episode_ordering"),
+                "season_sources": (series_mapping or {}).get("seasons", {}),
+            }
+        }
         if recovery_source_id is not None:
             cache_fields["tmdb_recovery_source_id"] = recovery_source_id
             cache_fields["tmdb_recovery_identity_fingerprint"] = (
@@ -2875,6 +3471,7 @@ async def _build_tv(
             **cache_fields,
         )
 
+    # Kometa's numeric show mapping IDs use TVDb, even when Plex uses TMDb ordering.
     mapping_id = None
     if tvdb_id:
         mapping_id = int(tvdb_id)
@@ -2887,14 +3484,10 @@ async def _build_tv(
             session=session,
         )
         if external_ids:
-            tvdb_id_from_tmdb = external_ids.get("tvdb_id", "")
-            imdb_id_from_tmdb = external_ids.get("imdb_id", "")
-            if tvdb_id_from_tmdb:
-                mapping_id = tvdb_id_from_tmdb
-            elif imdb_id_from_tmdb:
-                mapping_id = imdb_id_from_tmdb
+            mapping_id = external_ids.get("tvdb_id") or external_ids.get("imdb_id")
 
     if run_metadata and mode_check(config, "kometa") and not mapping_id:
+        result["metadata_failure_reason"] = "No TVDb or IMDb match ID for Kometa"
         log_builder_event("builder_missing_tvdb_id_and_imdb_id", media_type="TV Show", full_title=full_title)
         metadata_action = "failed"
         run_metadata = False
@@ -2928,11 +3521,22 @@ async def _build_tv(
         tvdb_id=tvdb_id,
         imdb_id=imdb_id,
     )
+    reviews = reviewed_episode_bindings(config, tmdb_id=tmdb_id, tvdb_id=tvdb_id, imdb_id=imdb_id)
+    provider_seasons = get_meta_field(details, "seasons", [])
     season_info_by_number = {
         int(info["season_number"]): info
-        for info in get_meta_field(details, "seasons", [])
+        for info in provider_seasons
         if info.get("season_number") is not None
     }
+    season_request_config = config
+    changed_season_ids = (config.get("_tmdb_refresh_window") or {}).get("season_ids", {}).get(str(tmdb_id))
+    if (changed_season_ids and not (series_mapping or episode_overrides)
+            and len(season_info_by_number) == len(provider_seasons)):
+        numbers = verified_season_numbers(changed_season_ids, season_info_by_number)
+        if numbers is not None:
+            season_request_config = {**config, "_tmdb_season_refresh": (str(tmdb_id), frozenset(map(str, numbers)))}
+            if tracker := tracker_for(config):
+                tracker.increment("tmdb_shows_with_scoped_season_refresh")
     mapped_inventory_seasons = {
         int(number)
         for number in (seasons_episodes or {})
@@ -2949,6 +3553,7 @@ async def _build_tv(
         )
     season_infos = [
         season_info_by_number[number] for number in sorted(season_info_by_number)
+        if not (series_mapping or {}).get("ambiguous_installments") or number in season_sources
     ]
     plex_season_numbers = {
         int(number)
@@ -2957,10 +3562,14 @@ async def _build_tv(
             or (seasons_episodes or {}).keys()
         )
     }
+    selected_seasons = config.get("_repair_seasons", config.get("_premiere_seasons", plex_season_numbers))
+    artwork_season_numbers = plex_season_numbers.intersection(selected_seasons)
     artwork_season_infos = [
         season_info_by_number.get(number, {"season_number": number})
-        for number in sorted(plex_season_numbers)
+        for number in sorted(artwork_season_numbers)
     ]
+    use_season_artwork = bool(feature_flags and feature_flags.get("season", True))
+    excluded_seasons = set(config.get("_excluded_seasons", set()))
     if mapped_inventory_seasons:
         log_builder_event(
             "builder_split_series_mapping",
@@ -2981,6 +3590,20 @@ async def _build_tv(
             media_type="TV Show",
             full_title=full_title,
         )
+    retry_state = config.get("_provider_retry_state")
+    queue = retry_state.episodes if retry_state is not None else None
+    scope = config.get("_provider_retry_scope")
+    rating = meta.get("ratingKey")
+    queue_item = (*scope, str(rating)) if scope and rating is not None else None
+    queued_rows = queue.selected(queue_item) if queue is not None and queue_item is not None and run_metadata else ()
+    queued_conflicts = {
+        (row["source"][0], row["target"][0]) for _, row in queued_rows if row.get("kind") == "conflict" and not row.get("policy_hold")
+    }
+    queued_conflicts.update(
+        (show, season) for _, row in queued_rows if not row.get("policy_hold")
+        for show, season, _ in row.get("related_slots", ())
+    )
+
     season_details_by_number: dict[tuple[int, str, int], Any] = {}
 
     def season_source(season_number):
@@ -2989,6 +3612,10 @@ async def _build_tv(
             source.get("tmdb_id", tmdb_id),
             int(source.get("season_number", season_number)),
         )
+
+    season_state = load_cache().get(cache_key, {})
+    premiere_due = premiere_due_seasons(season_state, datetime.now(timezone.utc))
+    gap_air_dates = {}
 
     async def get_season_details(season_number, target_season_number=None):
         source_tmdb_id, default_source_season = season_source(season_number)
@@ -3000,14 +3627,32 @@ async def _build_tv(
         cache_key = (int(season_number), str(source_tmdb_id), source_season_number)
         if cache_key in season_details_by_number:
             return season_details_by_number[cache_key]
+        artwork_due = (
+            use_season_artwork and season_number in artwork_season_numbers
+            and season_number not in excluded_seasons and source_season_number == default_source_season
+        )
+        refresh_reason = None
+        if (str(source_tmdb_id), source_season_number) in queued_conflicts:
+            refresh_reason = "episode_conflict"
+        elif str(season_number) in premiere_due:
+            refresh_reason = "premiere"
+        elif artwork_due and get_image_upgrade_days(config, "season") > 0 and canonical_confirmation_due(
+            {"seasons": {str(season_number): season_state.get("seasons", {}).get(str(season_number))}},
+            "season", datetime.now(timezone.utc),
+        ):
+            refresh_reason = "artwork"
         season_details = await tmdb_api_request(
-            config,
+            season_request_config,
             f"tv/{source_tmdb_id}/season/{source_season_number}",
-            params={
-                "append_to_response": "credits,images",
-                "include_image_language": artwork_language_codes(config),
-            },
+            **({"refresh_cache": True, "refresh_reason": refresh_reason} if refresh_reason else {}),
+            **_tmdb_detail_options(
+                config,
+                "",
+                previous_sections="credits",
+                artwork=artwork_due,
+            ),
             session=session,
+            **({"include_observation": True} if artwork_due else {}),
         )
         if season_details:
             season_details_by_number[cache_key] = season_details
@@ -3018,8 +3663,13 @@ async def _build_tv(
     is_complete = metadata_action != "failed"
     grand_percent = 100 if is_complete else 0
     metadata_fetch_failed = False
+    if run_metadata and not _metadata_sections_ready(config, "tv", tmdb_id, meta, full_title):
+        run_metadata = False
+        metadata_action = "deferred"
     metadata_pending_count = 0
+    metadata_pending_signature = None
     changes = []
+    episode_receipts: dict[tuple[int, int], tuple] = {}
     if run_metadata:
         inventory = {
             int(season): {int(episode) for episode in episodes}
@@ -3060,6 +3710,11 @@ async def _build_tv(
 
         def episode_metadata(episode):
             crew = get_meta_field(episode, "crew", []) or []
+            crew = [
+                member for member in crew
+                if isinstance(member, dict) and isinstance(member.get("job"), str)
+                and isinstance(member.get("name"), str)
+            ] if isinstance(crew, list) else []
             generated = build_episode_metadata(
                 episode,
                 directors=_crew_names(crew, director_jobs),
@@ -3098,6 +3753,110 @@ async def _build_tv(
                 },
             }
 
+        split_pairs = set()
+        layout_holds = {}
+        conflicting_pairs = {}
+        primary_slots: dict[tuple[int, int], tuple[tuple[str, int, int], list[str], Any]] = {}
+        held_cross_slots: dict[tuple[int, int], tuple] = {}
+        source_indexes: dict[tuple[str, int], tuple] = {}
+
+        def register_conflict(pair, source, ids, season_id, related=()):
+            source_id, target_season, target_episode = source
+            conflicting_pairs[pair] = {
+                "source_tmdb_id": source_id, "source_season_number": target_season,
+                "source_episode_number": target_episode, "tmdb_episode_ids": ids,
+            }
+            if queue is None or queue_item is None:
+                return
+            signature = value_fingerprint((source, ids, related))
+            conflict_key = queue.observe(
+                queue_item, pair, signature, ("identity",),
+                source=(source_id, str(season_id) if season_id else None, None),
+                target=(target_season, target_episode), kind="conflict",
+                language=config.get("tmdb", {}).get("language"),
+                evidence=meta.get("episode_evidence", {}).get(pair),
+                direct=(not series_mapping and not episode_overrides and source_id == str(tmdb_id)
+                        and pair == (target_season, target_episode)),
+            )
+            row = queue.rows[conflict_key]
+            row["conflicting_ids"] = ids
+            row["related_slots"] = [list(peer) for peer in related]
+            if not row["due"] or conflict_key in queue.reserved:
+                queue.finish(conflict_key, recovered=False, confirmed=True)
+
+        episode_detail_budget = config.setdefault(
+            "_tmdb_episode_detail_budget", [EPISODE_DETAIL_JOB_LIMIT]
+        )
+        show_probes_remaining = EPISODE_DETAIL_SHOW_LIMIT
+
+        async def fill_missing_episode_fields(episode, decision, source_id, season_id, season_number, episode_number, slot):
+            nonlocal show_probes_remaining
+            gaps = episode_detail_gaps(episode, decision)
+            queue_key = None
+            local_evidence = meta.get("episode_evidence", {}).get(slot, {})
+            if queue is not None and queue_item is not None and mode_check(config, "plex"):
+                key = queue.key(queue_item, slot)
+                row = queue.rows.get(key, {})
+                if (row.get("source", [None])[0] == str(source_id)
+                        and row.get("target") == [season_number, episode_number]
+                        and row.get("language") == config.get("tmdb", {}).get("language")):
+                    proof = held_episode_output(row, local_evidence)
+                    if proof:
+                        episode_receipts[slot] = queue.receipt(key)
+                        names = {"title": "name", "summary": "overview", "originally_available": "air_date"}
+                        return {**episode, **{names[field]: value for field, value in proof.items() if not episode.get(names[field])}}
+            if queue is not None and queue_item is not None and gaps:
+                premiere = episode_overview_retry_after(episode, gaps)
+                signature = value_fingerprint((
+                    source_id, season_number, episode_number, episode.get("id"), gaps,
+                    local_evidence or meta.get("episode_evidence", {}).get(slot),
+                    config.get("tmdb", {}).get("language"),
+                    *((premiere,) if premiere and premiere > queue.now else ()),
+                ))
+                queue_key = queue.observe(
+                    queue_item, slot, signature, gaps,
+                    source=(str(source_id), str(season_id) if season_id else None, str(episode.get("id"))),
+                    target=(season_number, episode_number), language=config.get("tmdb", {}).get("language"),
+                    evidence=local_evidence, not_before=premiere,
+                    direct=(decision == "id" and not series_mapping and not episode_overrides
+                            and str(source_id) == str(tmdb_id) and slot == (season_number, episode_number)),
+                )
+            if not gaps and queue is not None and queue_item is not None:
+                key = queue.key(queue_item, slot)
+                row = queue.rows.get(key)
+                if (row and row.get("kind") in {"fields", "mapping"}
+                        and decision in {"id", "title_date", "reviewed", "reciprocal_id_swap"}
+                        and (row["kind"] == "mapping" or row.get("source", [None, None, None])[2] == str(episode.get("id")))):
+                    episode_receipts[slot] = queue.receipt(key)
+            if not gaps or not show_probes_remaining or not episode_detail_budget[0]:
+                return episode
+            if queue is not None and queue_key and not queue.claim(queue_key, episode_detail_budget[0], show_probes_remaining):
+                return episode
+            show_probes_remaining -= 1
+            episode_detail_budget[0] -= 1
+            endpoint = f"tv/{source_id}/season/{season_number}/episode/{episode_number}"
+            detail = await tmdb_api_request(
+                season_request_config, endpoint, session=session, retries=1, timeout=3,
+                **({"refresh_cache": True, "refresh_reason": "episode_retry"} if queue is not None and queue_key and queue.retrying(queue_key) else {}),
+            )
+            filled = fill_episode_detail_gaps(episode, detail, season_number, episode_number, gaps)
+            if queue is not None and queue_key:
+                if all(filled.get(field) != episode.get(field) for field in gaps):
+                    episode_receipts[slot] = queue.receipt(queue_key)
+                else:
+                    queue.finish(
+                        queue_key, recovered=False,
+                        confirmed=matches_episode_detail(episode, detail, season_number, episode_number),
+                    )
+            tracker = tracker_for(config)
+            if tracker:
+                tracker.increment("tmdb_episode_gap_lookups")
+                tracker.increment(
+                    "tmdb_episode_fields_recovered",
+                    sum(filled.get(field) != episode.get(field) for field in gaps),
+                )
+            return filled
+
         async def process_season(season_info):
             season_number = season_info.get("season_number")
             if (
@@ -3120,11 +3879,8 @@ async def _build_tv(
 
             episode_sources: dict[int, list[tuple[int, int]]] = {}
             for plex_episode in inventory[season_number]:
-                default_target_season = season_source(season_number)[1]
-                target_season, target_episode = episode_overrides.get(
-                    (int(season_number), int(plex_episode)),
-                    (default_target_season, int(plex_episode)),
-                )
+                target = episode_target(series_mapping, episode_overrides, tmdb_id, int(season_number), int(plex_episode))
+                _, target_season, target_episode = target
                 episode_sources.setdefault(int(target_season), []).append(
                     (int(plex_episode), int(target_episode))
                 )
@@ -3138,16 +3894,54 @@ async def _build_tv(
             episodes = {}
             for target_season, pairs in episode_sources.items():
                 target_details = source_details.get(target_season) or {}
-                indexed = {
-                    int(episode.get("episode_number")): episode
-                    for episode in get_meta_field(target_details, "episodes", [])
-                    if episode.get("episode_number") is not None
-                }
+                rows, conflicts = numbered_episode_rows(target_details)
+                indexed = {number: normalize_episode(episode) for number, episode in rows.items()}
+                swapped = reciprocal_episode_ids(meta, target_season, indexed, episode_overrides, series_mapping)
+                source_id, _ = season_source(season_number)
+                if isinstance(target_details.get("episodes"), list):
+                    source_indexes[str(source_id), target_season] = (indexed, conflicts)
+                layout = episode_layout_holds(meta, season_number, indexed, episode_overrides, series_mapping, reviews)
                 for plex_episode, target_episode in pairs:
+                    pair = (season_number, plex_episode)
+                    if plex_episode in layout:
+                        layout_holds[pair] = layout[plex_episode]
+                        if queue is not None and queue_item is not None:
+                            queue.finish(queue.key(queue_item, pair), recovered=True, confirmed=True)
+                        continue
+                    ids = conflicts.get(target_episode)
+                    source = (str(source_id), target_season, target_episode)
+                    season_id = target_details.get("id")
+                    previous_conflict = queue.conflict(queue_item, pair) if queue is not None and queue_item is not None else None
+                    decision = slot_evidence(meta, pair, indexed, target_episode, episode_overrides, reviews, swapped if season_number == target_season else ())
+                    prior_row = queue.rows[previous_conflict] if queue is not None and previous_conflict else {}
+                    if ids:
+                        register_conflict(pair, source, ids, season_id, tuple(map(tuple, prior_row.get("related_slots", ()))))
+                        primary_slots[pair] = (source, ids, season_id)
+                        continue
+                    if prior_row.get("related_slots"):
+                        held_cross_slots[pair] = (source, season_id, decision, previous_conflict, prior_row)
                     if target_episode in indexed:
-                        episodes[plex_episode] = episode_metadata(
-                            indexed[target_episode]
+                        episode_id = str(indexed[target_episode].get("id"))
+                        if episode_id.isascii() and episode_id.isdecimal():
+                            primary_slots[pair] = (source, [episode_id], season_id)
+                    if pair in held_cross_slots:
+                        continue
+                    if previous_conflict and queue is not None:
+                        if (str(source_id), target_season) in queued_conflicts and decision in {"id", "title_date", "reviewed"}:
+                            episode_receipts[pair] = queue.receipt(previous_conflict)
+                            episodes[plex_episode] = episode_metadata(indexed[target_episode])
+                            continue
+                        else:
+                            register_conflict(pair, source, prior_row["conflicting_ids"], season_id)
+                            continue
+                    if decision == "split_preserved":
+                        split_pairs.add(pair)
+                    elif target_episode in indexed and decision != "conflict":
+                        episode = await fill_missing_episode_fields(
+                            indexed[target_episode], decision, source_id, target_details.get("id"),
+                            target_season, target_episode, pair
                         )
+                        episodes[plex_episode] = episode_metadata(episode)
             season_metadata = {
                 "title": get_meta_field(season_details, "name", "") or "",
                 "summary": get_meta_field(season_details, "overview", "") or "",
@@ -3174,6 +3968,40 @@ async def _build_tv(
             if plex_season:
                 plex_seasons[season_number] = plex_season
 
+        sources_by_id: dict[str, set[tuple[str, int, int]]] = {}
+        sources_by_pair = {source: ids for source, ids, _ in primary_slots.values()}
+        for source, ids in sources_by_pair.items():
+            for identifier in ids:
+                if identifier != "unknown":
+                    sources_by_id.setdefault(identifier, set()).add(source)
+        for pair, (source, ids, season_id) in primary_slots.items():
+            duplicate_sources = set().union(*(sources_by_id.get(identifier, set()) for identifier in ids)) - {source}
+            if duplicate_sources:
+                register_conflict(pair, source, ids, season_id, tuple(sorted(duplicate_sources)))
+                seasons_data[pair[0]]["episodes"].pop(pair[1], None)
+                plex_seasons[pair[0]]["episodes"].pop(pair[1], None)
+        cross_updates = set()
+        for pair, (source, season_id, decision, key, row) in held_cross_slots.items():
+            if pair in conflicting_pairs:
+                continue
+            related = tuple(map(tuple, row["related_slots"]))
+            if (queue is not None and source[:2] in queued_conflicts and decision in {"id", "title_date", "reviewed"}
+                    and all(peer[:2] in queued_conflicts and peer[:2] in source_indexes for peer in related)):
+                episode = source_indexes[source[:2]][0][source[2]]
+                episode_id = str(episode.get("id"))
+                if all(
+                    episode_id not in (source_indexes[peer[:2]][1].get(peer[2])
+                                       or [str(source_indexes[peer[:2]][0].get(peer[2], {}).get("id"))])
+                    for peer in related
+                ):
+                    episode_receipts[pair] = queue.receipt(key)
+                    seasons_data[pair[0]]["episodes"][pair[1]] = episode_metadata(episode)
+                    cross_updates.add(pair[0])
+                    continue
+            register_conflict(pair, source, row["conflicting_ids"], season_id, related)
+        for season in cross_updates:
+            plex_seasons[season] = plex_season_candidate(seasons_data[season])
+
         wanted_pairs = {
             (season, episode)
             for season, episodes in inventory.items()
@@ -3184,11 +4012,58 @@ async def _build_tv(
             for season, season_data in seasons_data.items()
             for episode in season_data.get("episodes", {})
         }
-        missing_pairs = wanted_pairs - generated_pairs
+        missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys() - layout_holds.keys()
+        displaced_sources = {}
+        if (missing_pairs and meta.get("child_inventory_complete") and not failed_seasons
+                and not series_mapping and not episode_overrides
+                and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED):
+            direct_seasons = {
+                season_number: rows for (show_id, season_number), rows in source_indexes.items()
+                if show_id == str(tmdb_id)
+            }
+            plex_evidence = meta.get("episode_evidence") or {}
+            unreviewed = sorted(missing_pairs - reviews.keys())
+            nearby = set()
+            for pair in unreviewed:
+                if str(plex_evidence.get(pair, {}).get("tmdb_id", "")).isdigit() and not displaced_episode_by_guid(
+                    pair, seasons_episodes, plex_evidence, direct_seasons
+                ):
+                    nearby.update(({pair[0] - 1, pair[0] + 1} & season_info_by_number.keys()) - direct_seasons.keys())
+            extra_seasons: dict[int, tuple] = {}
+            for number in sorted(nearby - {0})[:min(show_probes_remaining, episode_detail_budget[0])]:
+                episode_detail_budget[0] -= 1
+                extra = await tmdb_api_request(
+                    season_request_config, f"tv/{tmdb_id}/season/{number}", session=session, retries=1, timeout=3,
+                )
+                provider_id = season_info_by_number[number].get("id")
+                if not isinstance(extra, dict) or not provider_id or extra.get("id") != provider_id or (
+                    extra.get("season_number") != number or not isinstance(extra.get("episodes"), list)
+                ):
+                    extra_seasons.clear()
+                    break
+                extra_seasons[number] = numbered_episode_rows(extra)
+            inspected = {**direct_seasons, **extra_seasons}
+            for pair in unreviewed:
+                # An additional season can establish a match only for its adjacent Plex season.
+                moved = displaced_episode_by_guid(pair, seasons_episodes, plex_evidence, inspected)
+                if (not moved or pair[0] not in seasons_data
+                        or (moved[0][0] in extra_seasons and abs(moved[0][0] - pair[0]) != 1)):
+                    continue
+                source_slot, episode = moved
+                seasons_data[pair[0]]["episodes"][pair[1]] = episode_metadata(episode)
+                plex_seasons[pair[0]] = plex_season_candidate(seasons_data[pair[0]])
+                displaced_sources[pair] = source_slot
+                if queue is not None and queue_item is not None:
+                    key = queue.key(queue_item, pair)
+                    if queue.rows.get(key, {}).get("kind") == "mapping":
+                        episode_receipts[pair] = queue.receipt(key)
+            missing_pairs.difference_update(displaced_sources)
         pending_pairs = set()
         unresolved_pairs = set()
+        mature_unmapped = {}
+        confirmed_catalogue_gaps = {}
         if missing_pairs:
-            group_mapping = None if episode_overrides else await resolve_episode_group_mapping(
+            group_mapping = None if episode_overrides or series_mapping else await resolve_episode_group_mapping(
                 config,
                 tmdb_id,
                 inventory,
@@ -3196,8 +4071,15 @@ async def _build_tv(
                 session=session,
             )
             if group_mapping:
-                seasons_data = {}
-                plex_seasons = {}
+                group_mapping = {
+                    **group_mapping,
+                    "episodes": {
+                        pair: normalize_episode(episode)
+                        for pair, episode in group_mapping["episodes"].items()
+                    },
+                }
+            group_mapping = verified_group(meta, group_mapping, missing_pairs, split_pairs | conflicting_pairs.keys() | episode_receipts.keys() | layout_holds.keys())
+            if group_mapping:
                 for (season_number, episode_number), episode in sorted(
                     group_mapping["episodes"].items()
                 ):
@@ -3235,17 +4117,63 @@ async def _build_tv(
                     season_details = season_details_by_number.get(
                         (int(season_number), str(source_tmdb_id), int(target_season))
                     )
-                    available = {
-                        int(episode.get("episode_number"))
-                        for episode in get_meta_field(
-                            season_details or {}, "episodes", []
-                        )
-                        if episode.get("episode_number") is not None
-                    }
-                    if season_details and (
+                    rows, conflicts = numbered_episode_rows(season_details or {})
+                    available = rows.keys() | conflicts.keys()
+                    if (season_number, episode_number) not in reviews and season_details and (
                         not available or target_episode > max(available)
                     ):
-                        pending_pairs.add((season_number, episode_number))
+                        pair = (season_number, episode_number)
+                        plex_episode = (meta.get("episode_evidence") or {}).get(pair, {})
+                        plex_air_date = plex_episode.get("date")
+                        catalogue_air_date = None
+                        if not plex_air_date and not series_mapping and not episode_overrides and (
+                            str(details.get("status") or "").casefold() in {"ended", "canceled"}
+                            or 0 < target_season < max(season_info_by_number, default=0)
+                        ):
+                            catalogue_air_date = max(
+                                (normalize_episode(row)["air_date"] for row in rows.values()),
+                                default="",
+                            ) or normalize_episode(season_info_by_number.get(target_season, {}))["air_date"]
+                        try:
+                            air_date = date.fromisoformat(plex_air_date or catalogue_air_date or "")
+                        except ValueError:
+                            air_date = None
+                        if air_date and air_date < datetime.now(timezone.utc).date() - timedelta(days=30):
+                            slot_details = {
+                                "plex_air_date": plex_air_date,
+                                "catalogue_air_date": catalogue_air_date,
+                                "plex_tmdb_episode_id": plex_episode.get("tmdb_id"),
+                                "plex_episode_order": meta.get("episode_ordering"),
+                                "expected_tmdb_slot": [target_season, target_episode],
+                                "last_tmdb_episode_number": max(available, default=0),
+                            }
+                            catalogue_gap = bool(rows and not plex_episode.get("tmdb_id") and plex_air_date
+                                                 and not series_mapping and not episode_overrides
+                                                 and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED)
+                            if catalogue_gap:
+                                confirmed_catalogue_gaps[pair] = slot_details
+                                pending_pairs.add(pair)
+                            else:
+                                mature_unmapped[pair] = slot_details
+                            if (queue is not None and queue_item is not None
+                                    and not series_mapping and not episode_overrides
+                                    and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED):
+                                season_id = season_details.get("id")
+                                episode_id = plex_episode.get("tmdb_id")
+                                key = queue.observe(
+                                    queue_item, pair, value_fingerprint((str(tmdb_id), pair, plex_episode)), (),
+                                    source=(str(tmdb_id), str(season_id) if season_id else None,
+                                            str(episode_id) if episode_id else None),
+                                    target=pair, kind="mapping", evidence=plex_episode, direct=True,
+                                    language=config.get("tmdb", {}).get("language"),
+                                )
+                                if catalogue_gap:
+                                    queue.rows[key]["catalogue_gap"] = True
+                                if queue.rows[key]["due"] <= queue.now or key in queue.reserved:
+                                    queue.finish(key, recovered=False, confirmed=True)
+
+                        else:
+                            pending_pairs.add(pair)
                     else:
                         unresolved_pairs.add((season_number, episode_number))
                 if pending_pairs:
@@ -3254,6 +4182,12 @@ async def _build_tv(
                         full_title=full_title, count=len(pending_pairs),
                         episodes=_episode_pair_labels(pending_pairs),
                     )
+                if mature_unmapped:
+                    log_builder_event(
+                        "builder_episode_order_unresolved", media_type="TV Show",
+                        full_title=full_title, count=len(mature_unmapped),
+                        episodes=_episode_pair_labels(mature_unmapped),
+                    )
                 if unresolved_pairs:
                     metadata_fetch_failed = True
                     log_builder_event(
@@ -3261,7 +4195,48 @@ async def _build_tv(
                         full_title=full_title, count=len(unresolved_pairs),
                         episodes=_episode_pair_labels(unresolved_pairs),
                     )
+        if conflicting_pairs:
+            log_builder_event(
+                "builder_episode_rows_conflicting", media_type="TV Show", full_title=full_title,
+                count=len(conflicting_pairs),
+                episodes="; ".join(
+                    f"{_episode_pair_labels([pair])} (TMDb episode IDs: {', '.join(details['tmdb_episode_ids'])})"
+                    for pair, details in sorted(conflicting_pairs.items())[:12]
+                ),
+            )
+        for season, episode in wanted_pairs:
+            subject = {"library": config.get("_library_name"), "rating_key": meta.get("ratingKey"),
+                       "title": full_title, "media_type": "tv", "tmdb_id": tmdb_id,
+                       "season_number": season, "episode_number": episode}
+            mapped = episode in seasons_data.get(season, {}).get("episodes", {})
+            if (season, episode) in split_pairs:
+                config.setdefault("_native_observations", []).append((subject, "episode_mapping", "split_preserved", True, {}))
+            elif (season, episode) in layout_holds:
+                config.setdefault("_native_observations", []).append((
+                    subject, "episode_mapping", "episode_layout_conflict", False,
+                    {**layout_holds[(season, episode)], "existing_metadata_preserved": True},
+                ))
+            elif (season, episode) in conflicting_pairs:
+                config.setdefault("_native_observations", []).append(
+                    (subject, "episode_mapping", "tmdb_slot_conflict", False, conflicting_pairs[(season, episode)])
+                )
+            elif (season, episode) in displaced_sources:
+                source_season, source_episode = displaced_sources[(season, episode)]
+                config.setdefault("_native_observations", []).append((
+                    subject, "episode_mapping", "mapped", True,
+                    {"source_season_number": source_season, "source_episode_number": source_episode,
+                     "binding": "unique_plex_tmdb_guid"},
+                ))
+            elif (season, episode) in mature_unmapped:
+                config.setdefault("_native_observations", []).append((
+                    subject, "episode_mapping", "episode_order_unresolved", False, mature_unmapped[(season, episode)],
+                ))
+            elif mapped or (season, episode) in pending_pairs or (season, episode) in unresolved_pairs:
+                reason = "mapped" if mapped else "awaiting_provider_episode" if (season, episode) in pending_pairs else "episode_order_unresolved"
+                config.setdefault("_native_observations", []).append((subject, "episode_mapping", reason, mapped, confirmed_catalogue_gaps.get((season, episode), {})))
         metadata_pending_count = len(pending_pairs)
+        if pending_pairs:
+            metadata_pending_signature = value_fingerprint((tmdb_id, sorted(pending_pairs)))
         if failed_seasons:
             metadata_fetch_failed = True
 
@@ -3288,6 +4263,7 @@ async def _build_tv(
         all_total = len(filtered_fields) + episode_total
         grand_percent = round((all_filled / all_total) * 100) if all_total else 100
         is_complete = grand_percent >= 70
+        result["field_coverage_met"] = is_complete
 
         metadata_changed = False
         existing_metadata = (existing_yaml_data or {}).get("metadata", {}).get(
@@ -3319,6 +4295,11 @@ async def _build_tv(
                 merged=merged_entry,
             )
         changes = recursive_season_diff(existing_metadata, merged_entry)
+        if existing_metadata and mode_check(config, "kometa"):
+            result["kometa_coverage_delta"] = (
+                kometa_coverage_delta(existing_metadata, merged_entry)
+                if changes else {"new_episodes": 0, "lost_fields": 0}
+            )
         if changes:
             consolidated_metadata["metadata"][full_title] = merged_entry
             metadata_changed = True
@@ -3351,15 +4332,36 @@ async def _build_tv(
                 full_title=full_title, percent=grand_percent,
                 incomplete_percent=100 - grand_percent,
             )
-        diagnostics["fetch_failed"] = len(failed_seasons) + len(unresolved_pairs)
+        diagnostics["fetch_failed"] = len(failed_seasons) + len(unresolved_pairs) + len(conflicting_pairs)
         diagnostics["pending"] = len(pending_pairs)
         log_builder_event(
             "builder_metadata_diagnostics", media_type="TV Show",
             full_title=full_title, diagnostics=diagnostics,
         )
-        if metadata_fetch_failed:
-            metadata_action = "failed"
+        if metadata_fetch_failed or conflicting_pairs or mature_unmapped or layout_holds:
+            reasons = []
+            if failed_seasons:
+                reasons.append("Season data unavailable: " + ", ".join(map(str, sorted(failed_seasons))))
+            if unresolved_pairs:
+                reasons.append("Episode mapping unresolved: " + _episode_pair_labels(unresolved_pairs))
+            if mature_unmapped:
+                reasons.append("Past-airdate Plex episodes need mapping review: " + _episode_pair_labels(mature_unmapped))
+            if layout_holds:
+                reasons.append("Plex episode file layout differs from TMDb: " + _episode_pair_labels(layout_holds))
+            if conflicting_pairs:
+                reasons.append("Conflicting TMDb episode records: " + _episode_pair_labels(conflicting_pairs))
+            result["metadata_failure_reason"] = " | ".join(reasons)
+            metadata_action = "failed" if metadata_fetch_failed else "partial"
             is_complete = False
+            result["metadata_episodes_held"] = len(mature_unmapped) + len(conflicting_pairs) + len(layout_holds)
+            if conflicting_pairs or layout_holds:
+                previous_seasons = existing_metadata.get("seasons", {})
+                result["metadata_episodes_updated"] = sum(
+                    episode != previous_seasons.get(season, {}).get("episodes", {}).get(number)
+                    for season, data in merged_entry.get("seasons", {}).items()
+                    for number, episode in data.get("episodes", {}).items()
+                    if (season, number) in generated_pairs
+                ) if mode_check(config, "kometa") else 0
 
         if feature_flags.get("dry_run", False):
             log_builder_event(
@@ -3402,18 +4404,23 @@ async def _build_tv(
             poster_action = "policy_preserved" if present else "policy_missing"
             return
         images = get_meta_field(details, "posters", [], path=["images"])
+        provider_attempts: list[dict[str, Any]] = []
         best = await _select_artwork_with_fallback(
             config, meta, images, asset_type="poster", media_type="tv",
             tmdb_id=tmdb_id,
             tvdb_id=tvdb_id or (details.get("external_ids") or {}).get("tvdb_id"),
             session=session,
             canonical_path=details.get("poster_path"),
+            canonical_observation=details.get("_metafusion_observation"),
+            attempts_out=provider_attempts,
         )
+        result.setdefault("artwork_provider_attempts", {})["poster"] = provider_attempts
         candidate_pool = list((best or {}).get("candidate_pool") or [])
         if not best:
             log_builder_event("builder_no_suitable_asset", media_type="TV Show", asset_type="poster", full_title=full_title, extra="")
             existing_path = get_asset_path(config, meta, asset_type="poster")
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -3423,8 +4430,9 @@ async def _build_tv(
                 "No provider supplied a replacement; existing artwork was preserved"
                 if preserved
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
+                attempts=provider_attempts, destination=existing_path,
             )
-            if not feature_flags.get("dry_run", False):
+            if not unavailable and not feature_flags.get("dry_run", False):
                 await meta_cache_async(
                     cache_key, tmdb_id, title, year, "tv",
                     update_timestamp=False, poster_checked=True,
@@ -3433,7 +4441,7 @@ async def _build_tv(
             if preserved:
                 existing_assets.add(str(existing_path.resolve()))
             result["poster"]["size"] = poster_size
-            poster_action = "preserved" if preserved else "missing"
+            poster_action = "deferred" if unavailable else ("preserved" if preserved else "missing")
             return
         result["artwork_providers"]["poster"] = _candidate_provider(best)
         result["artwork_selection_stages"]["poster"] = best.get("selection_stage")
@@ -3530,19 +4538,22 @@ async def _build_tv(
             poster_action = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="poster",
                 media_type="tv",
                 tmdb_id=tmdb_id,
                 tvdb_id=tvdb_id,
                 session=session,
                 canonical_path=details.get("poster_path"),
+                canonical_observation=details.get("_metafusion_observation"),
             )
             result["artwork_providers"]["poster"] = _candidate_provider(best)
             result["artwork_selection_stages"]["poster"] = best.get(
@@ -3559,17 +4570,12 @@ async def _build_tv(
                     f"Artwork provider chain failed: {error}",
                 )
                 poster_action = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "series")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path, asset_type="poster",
-                    cache_key=cache_key, stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "poster", best,
-                    source_verified=True,
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3663,18 +4669,23 @@ async def _build_tv(
             background_action = "policy_preserved" if present else "policy_missing"
             return
         images = get_meta_field(details, "backdrops", [], path=["images"])
+        provider_attempts: list[dict[str, Any]] = []
         best = await _select_artwork_with_fallback(
             config, meta, images, asset_type="background", media_type="tv",
             tmdb_id=tmdb_id,
             tvdb_id=tvdb_id or (details.get("external_ids") or {}).get("tvdb_id"),
             session=session,
             canonical_path=details.get("backdrop_path"),
+            canonical_observation=details.get("_metafusion_observation"),
+            attempts_out=provider_attempts,
         )
+        result.setdefault("artwork_provider_attempts", {})["background"] = provider_attempts
         candidate_pool = list((best or {}).get("candidate_pool") or [])
         if not best:
             log_builder_event("builder_no_suitable_asset", media_type="TV Show", asset_type="background", full_title=full_title, extra="")
             existing_path = get_asset_path(config, meta, asset_type="background")
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -3684,8 +4695,9 @@ async def _build_tv(
                 "No provider supplied a replacement; existing artwork was preserved"
                 if preserved
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
+                attempts=provider_attempts, destination=existing_path,
             )
-            if not feature_flags.get("dry_run", False):
+            if not unavailable and not feature_flags.get("dry_run", False):
                 await meta_cache_async(
                     cache_key, tmdb_id, title, year, "tv",
                     update_timestamp=False, background_checked=True,
@@ -3694,7 +4706,7 @@ async def _build_tv(
             if preserved:
                 existing_assets.add(str(existing_path.resolve()))
             result["background"]["size"] = background_size
-            background_action = "preserved" if preserved else "missing"
+            background_action = "deferred" if unavailable else ("preserved" if preserved else "missing")
             return
         result["artwork_providers"]["background"] = _candidate_provider(best)
         result["artwork_selection_stages"]["background"] = best.get("selection_stage")
@@ -3791,19 +4803,22 @@ async def _build_tv(
             background_action = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="background",
                 media_type="tv",
                 tmdb_id=tmdb_id,
                 tvdb_id=tvdb_id,
                 session=session,
                 canonical_path=details.get("backdrop_path"),
+                canonical_observation=details.get("_metafusion_observation"),
             )
             result["artwork_providers"]["background"] = _candidate_provider(best)
             result["artwork_selection_stages"]["background"] = best.get(
@@ -3820,17 +4835,12 @@ async def _build_tv(
                     f"Artwork provider chain failed: {error}",
                 )
                 background_action = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "series")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path, asset_type="background",
-                    cache_key=cache_key, stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "background", best,
-                    source_verified=True,
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3898,7 +4908,7 @@ async def _build_tv(
         season_poster_size = 0
         season_number = season_info.get("season_number")
         nonlocal season_poster_actions
-        if int(season_number) in set(config.get("_excluded_seasons", set())):
+        if int(season_number) in excluded_seasons:
             season_poster_actions[season_number] = "not_due"
             return
         
@@ -3914,6 +4924,7 @@ async def _build_tv(
             plex_season_number=season_number,
             session=session,
             canonical_path=season_details.get("poster_path"),
+            canonical_observation=season_details.get("_metafusion_observation"),
             attempts_out=provider_attempts,
         )
         candidate_pool = list((best or {}).get("candidate_pool") or [])
@@ -3927,6 +4938,13 @@ async def _build_tv(
                 config, meta, asset_type="season", season_number=season_number
             )
             preserved = bool(existing_path and existing_path.exists())
+            unavailable = any(a.get("status") == "provider_unavailable" for a in provider_attempts)
+            air_date = season_details.get("air_date", season_info.get("air_date") if season_number not in season_sources else None)
+            if not preserved and air_date:
+                try:
+                    gap_air_dates[str(season_number)] = date.fromisoformat(air_date).isoformat()
+                except (TypeError, ValueError):
+                    pass
             _record_artwork_gap(
                 config,
                 "artwork_preserved" if preserved else "artwork_missing",
@@ -3935,13 +4953,15 @@ async def _build_tv(
                 "No provider supplied a replacement; existing artwork was preserved"
                 if preserved
                 else "TMDb, Fanart.tv, Plex, and best-available fallback had no candidate",
+                attempts=provider_attempts, destination=existing_path,
+                season_air_date=gap_air_dates.get(str(season_number)),
             )
             season_candidate_sources[int(season_number)] = ""
             if preserved:
                 result["season_posters"][season_number] = existing_path.stat().st_size
                 existing_assets.add(str(existing_path.resolve()))
             season_poster_actions[season_number] = (
-                "preserved" if preserved else "missing"
+                "deferred" if unavailable else ("preserved" if preserved else "missing")
             )
             return
 
@@ -4052,13 +5072,15 @@ async def _build_tv(
             season_poster_actions[season_number] = "deferred"
             return
         try:
-            best, success, status, error = await _download_with_missing_failover(
+            best, success, status, error, comparison = await _download_and_compare(
                 config,
                 meta,
                 best,
                 temp_path,
                 asset_path,
                 images,
+                cache_key=cache_key,
+                protection_status=protection_status,
                 asset_type="season",
                 media_type="tv",
                 tmdb_id=source_tmdb_id,
@@ -4067,6 +5089,7 @@ async def _build_tv(
                 plex_season_number=season_number,
                 session=session,
                 canonical_path=season_details.get("poster_path"),
+                canonical_observation=season_details.get("_metafusion_observation"),
             )
             result["season_artwork_providers"][season_number] = _candidate_provider(
                 best
@@ -4086,19 +5109,13 @@ async def _build_tv(
                     f"Artwork provider chain failed: {error}",
                 )
                 season_poster_actions[season_number] = "failed"
-            if success and temp_path.exists():
+            if comparison is not None:
+                should_upgrade, status_code, context = comparison
                 stale_days = get_image_upgrade_days(config, "season")
-                should_upgrade, status_code, context = await asyncio.to_thread(
-                    smart_season_asset_upgrade,
-                    config, asset_path, best, new_image_path=temp_path,
-                    cache_key=cache_key, season_number=season_number,
-                    stale_days=stale_days,
-                    cached_entry=load_cache().get(cache_key, {}),
-                )
                 await _record_asset_observation(
                     cache_key, tmdb_id, title, year, "tv", "season", best,
                     season_number=season_number,
-                    source_verified=True,
+                    source_verified=not any((context or {}).get(key) for key in ("cached_quality_rejection", "source_not_fetched")),
                 )
                 if should_upgrade:
                     asset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4168,7 +5185,7 @@ async def _build_tv(
         process_tv_poster,
         process_tv_background,
     ]
-    if feature_flags and feature_flags.get("season", True):
+    if use_season_artwork:
         for season_info in artwork_season_infos:
             season_number = season_info.get("season_number")
             if season_number is not None:
@@ -4181,16 +5198,18 @@ async def _build_tv(
         config=config,
     )
     if (
-        feature_flags
-        and feature_flags.get("season", True)
+        use_season_artwork
         and not feature_flags.get("dry_run", False)
+        and "_repair_seasons" not in config
+        and meta.get("child_inventory_complete", True)
+        and "_premiere_seasons" not in config
         and not {"failed", "deferred"}.intersection(
             season_poster_actions.values()
         )
     ):
         await meta_cache_async(
             cache_key, tmdb_id, title, year, "tv",
-            update_timestamp=False, season_checked=True,
+            update_timestamp=False, season_checked=True, season_gap_air_dates=gap_air_dates,
             season_candidate_fingerprint="|".join(
                 f"{number}:{source}"
                 for number, source in sorted(season_candidate_sources.items())
@@ -4200,6 +5219,27 @@ async def _build_tv(
             ),
         )
 
+    if config.get("_premiere_seasons") and feature_flags.get("season") and not feature_flags.get("dry_run"):
+        # Consume only finished premiere checks; retain other dates and the full-season clock.
+        remaining = dict(season_state.get("season_gap_air_dates") or {})
+        for number in config["_premiere_seasons"]:
+            if number not in plex_season_numbers or season_poster_actions.get(number) in {
+                "downloaded", "upgraded", "skipped", "adopted", "missing", "preserved", "not_due",
+            }:
+                remaining.pop(str(number), None)
+                revised = gap_air_dates.get(str(number))
+                if revised and revised > datetime.now(timezone.utc).date().isoformat():
+                    remaining[str(number)] = revised
+        if remaining != season_state.get("season_gap_air_dates"):
+            await meta_cache_async(cache_key, tmdb_id, title, year, "tv", update_timestamp=False,
+                                   season_gap_air_dates=remaining)
+
+    recoveries = {}
+    for (season, episode), receipt in episode_receipts.items():
+        published = seasons_data.get(season, {}).get("episodes", {}).get(episode, {})
+        proof = {field: published[field] for field in ("title", "summary", "originally_available") if published.get(field)}
+        if proof:
+            recoveries[season, episode] = receipt, proof
     return {
         "percent": grand_percent,
         "incomplete_percent": 100 - grand_percent,
@@ -4211,12 +5251,15 @@ async def _build_tv(
         "seasons": seasons_data,
         "season_poster_actions": season_poster_actions,
         "metadata_pending_count": metadata_pending_count,
+        "metadata_pending_signature": metadata_pending_signature,
+        "_episode_recoveries": recoveries,
+        "_episode_recovery_title": full_title,
         "plex_candidate": (
             tv_plex_candidate(
                 new_metadata,
                 plex_seasons,
                 countries=[] if preserve_split_show else countries,
-            )
+            ) | ({"_count_episode_writes": True} if result.get("metadata_episodes_held") else {})
             if run_metadata else None
         ),
         "_metadata_provenance": metadata_provenance,

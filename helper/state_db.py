@@ -14,12 +14,14 @@ from typing import Any
 from urllib.parse import quote
 
 from helper.asset_registry import normalize_destination
-from helper.config import CACHE_DIR
+from helper.config import CACHE_DIR, DEFAULT_CONFIG
 from helper.logging import format_fields
+from helper.migration_snapshot import migration_snapshot
 from helper.report_identity import report_identity
 
 STATE_DATABASE = CACHE_DIR / "meta_db.sqlite3"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
+_PROVIDER_RETRY_RECORD = "provider_retry_windows"
 FILE_MODE = 0o664
 IDENTITY_HISTORY_LIMIT = 10_000
 UNRESOLVED_HISTORY_LIMIT = 10_000
@@ -81,22 +83,7 @@ def _backup_before_schema_upgrade(connection, path, version):
     identity = (str(Path(path).absolute()), stat.st_dev, stat.st_ino, version)
     if identity in _backed_up_databases:
         return None
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-    backup_path = Path(f"{path}.pre-v{version}-{timestamp}.bak")
-    backup = sqlite3.connect(backup_path)
-    try:
-        connection.backup(backup)
-    finally:
-        backup.close()
-    os.chmod(backup_path, FILE_MODE)
-    backups = sorted(
-        Path(path).parent.glob(f"{Path(path).name}.pre-v*.bak"),
-        key=lambda candidate: candidate.stat().st_mtime,
-        reverse=True,
-    )
-    for expired in backups[2:]:
-        with suppress(OSError):
-            expired.unlink()
+    backup_path = migration_snapshot(connection, path, version, "PRAGMA user_version")
     _backed_up_databases.add(identity)
     return backup_path
 
@@ -206,10 +193,30 @@ def _initialize_schema(connection):
                 ON DELETE CASCADE
         ) WITHOUT ROWID;
 
+        CREATE TABLE IF NOT EXISTS extraction_inventory (
+            mode TEXT, server TEXT, library TEXT, rating TEXT, payload TEXT NOT NULL,
+            PRIMARY KEY(mode,server,library,rating)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS readback_outbox (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS native_findings (
+            id TEXT NOT NULL, first_seen TEXT NOT NULL, resolved_at TEXT, payload TEXT NOT NULL,
+            PRIMARY KEY(id, first_seen)
+        );
+        CREATE INDEX IF NOT EXISTS findings_resolution ON native_findings(resolved_at);
+        CREATE TABLE IF NOT EXISTS findings_runs (
+            run_id TEXT PRIMARY KEY, finished_at TEXT NOT NULL, payload TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS application_state (
             state_key TEXT PRIMARY KEY,
             state_value TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS provider_episode_retries (
+            retry_key TEXT PRIMARY KEY,
+            payload TEXT NOT NULL
         ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS library_scan_state (
@@ -650,6 +657,8 @@ def _initialize_schema(connection):
             )
     if version < 3:
         _backfill_asset_ownership(connection)
+    if version < 10:
+        _migrate_provider_episode_retries(connection)
     connection.execute(
         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
         (SCHEMA_VERSION, utc_now()),
@@ -1078,6 +1087,68 @@ def _set_state_value(connection, key, value):
     )
 
 
+def _migrate_provider_episode_retries(connection):
+    # Valid legacy episode entries and removal from the JSON record commit together.
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO provider_episode_retries(retry_key, payload)
+        SELECT episode.key, episode.value
+        FROM application_state,
+             json_each(CASE WHEN json_valid(state_value) THEN state_value ELSE '{}' END, '$.episodes') episode
+        WHERE state_key = ? AND episode.type = 'object'
+          AND json_type(CASE WHEN json_valid(state_value) THEN state_value ELSE '{}' END, '$.episodes') = 'object'
+        """,
+        (_PROVIDER_RETRY_RECORD,),
+    )
+    connection.execute(
+        """
+        UPDATE application_state SET state_value = json_remove(state_value, '$.episodes')
+        WHERE state_key = ?
+          AND json_type(CASE WHEN json_valid(state_value) THEN state_value ELSE '{}' END, '$.episodes') = 'object'
+        """,
+        (_PROVIDER_RETRY_RECORD,),
+    )
+
+
+def load_provider_retry_records(*, path=None, writable=True):
+    connection = _connect(path, writable=writable)
+    if connection is None:
+        return {}
+    try:
+        raw = _state_value(connection, _PROVIDER_RETRY_RECORD)
+        record = _json_load(raw, "provider retry record") if raw else {}
+        # A dry run on an older database reads the legacy record without upgrading it.
+        if connection.execute("PRAGMA user_version").fetchone()[0] >= 10:
+            record["episodes"] = {
+                key: _json_load(payload, "episode retry row")
+                for key, payload in connection.execute("SELECT retry_key, payload FROM provider_episode_retries")
+            }
+        return record
+    finally:
+        connection.close()
+
+
+def save_provider_retry_changes(episodes, removed=(), artwork=None, *, path=None):
+    connection = _connect(path, writable=True)
+    try:
+        with connection:
+            connection.executemany(
+                """
+                INSERT INTO provider_episode_retries(retry_key, payload) VALUES (?, ?)
+                ON CONFLICT(retry_key) DO UPDATE SET payload = excluded.payload
+                WHERE payload <> excluded.payload
+                """,
+                ((key, _json_dump(row)) for key, row in episodes.items()),
+            )
+            connection.executemany(
+                "DELETE FROM provider_episode_retries WHERE retry_key = ?", ((key,) for key in removed),
+            )
+            if artwork is not None:
+                _set_state_value(connection, _PROVIDER_RETRY_RECORD, _json_dump({"artwork": artwork}))
+    finally:
+        connection.close()
+
+
 def load_application_record(key, *, path=None):
     """Load one JSON object from durable application state without creating it."""
     connection = _connect(path, writable=False)
@@ -1092,14 +1163,36 @@ def load_application_record(key, *, path=None):
         connection.close()
 
 
-def save_application_record(key, value, *, path=None):
-    """Atomically replace one JSON object in durable application state."""
+def load_application_pair(key, related_key, *, path=None):
+    """Read a queue and its journal from one SQLite snapshot."""
+    connection = _connect(path, writable=False)
+    if connection is None:
+        return {}, {}
+    try:
+        rows = connection.execute(
+            "SELECT state_key, state_value FROM application_state WHERE state_key IN (?, ?)",
+            (key, related_key),
+        )
+        records = {name: _json_load(raw, f"application state {name!r}") for name, raw in rows}
+        return records.get(key, {}), records.get(related_key, {})
+    finally:
+        connection.close()
+
+
+def save_application_record(key, value, *, path=None, related=None, readback_events=()):
+    """Commit a primary JSON record and any related records in one transaction."""
     if not isinstance(value, dict):
         raise TypeError("application state records must be dictionaries")
     connection = _connect(path, writable=True)
     try:
         with connection:
             _set_state_value(connection, str(key), _json_dump(value))
+            connection.executemany(
+                "INSERT INTO readback_outbox(event) VALUES(?)",
+                ((_json_dump(event),) for event in readback_events),
+            )
+            for other_key, record in (related or {}).items():
+                _set_state_value(connection, other_key, _json_dump(record))
         return True
     finally:
         connection.close()
@@ -1322,13 +1415,72 @@ class MediaStateStore(MutableMapping):
                     records.append(dict(row))
         return records
 
-    def flush(self):
+    def destination_claimed(self, destination):
+        """Check the current destination index and the unflushed session overlay."""
+        path = str(destination)
+        overlays = self._memory | self._pending
+        for key, entry in overlays.items():
+            if key not in self._deleted and any(
+                row[6] == path for row in _asset_rows(key, entry, entry.get("seasons"))
+            ):
+                return True
+        if self._connection is None:
+            return False
+        try:
+            owners = self._connection.execute(
+                "SELECT cache_key FROM asset_ownership WHERE destination = ?", (path,)
+            )
+            return any(row[0] not in overlays and row[0] not in self._deleted for row in owners)
+        except sqlite3.OperationalError:
+            # Older read-only databases may lack the index table.
+            return None
+
+    def _sync_child_rows(self, key, entry, seasons):
+        connection = self._connection
+        old_seasons = dict(connection.execute(
+            "SELECT season_number, payload FROM season_state WHERE cache_key = ?", (key,)
+        ))
+        for number, season in (seasons or {}).items():
+            if not isinstance(season, dict):
+                continue
+            number = str(number)
+            payload = _json_dump(season)
+            if old_seasons.pop(number, None) != payload:
+                connection.execute(
+                    "INSERT INTO season_state(cache_key, season_number, payload) VALUES (?, ?, ?) "
+                    "ON CONFLICT(cache_key, season_number) DO UPDATE SET payload=excluded.payload",
+                    (key, number, payload),
+                )
+        connection.executemany("DELETE FROM season_state WHERE cache_key=? AND season_number=?",
+                               ((key, number) for number in old_seasons))
+
+        old_assets = {(row[3], row[4]): tuple(row) for row in connection.execute(
+            "SELECT cache_key, media_type, tmdb_id, asset_type, season_number, source_path, destination, checksum "
+            "FROM asset_ownership WHERE cache_key = ?", (key,)
+        )}
+        asset_rows = _asset_rows(key, entry, seasons)
+        for row in asset_rows:
+            if old_assets.pop((row[3], row[4]), None) != row:
+                connection.execute(
+                    "INSERT INTO asset_ownership(cache_key, media_type, tmdb_id, asset_type, season_number, "
+                    "source_path, destination, checksum) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(cache_key, asset_type, season_number) DO UPDATE SET media_type=excluded.media_type, "
+                    "tmdb_id=excluded.tmdb_id, source_path=excluded.source_path, destination=excluded.destination, "
+                    "checksum=excluded.checksum", row,
+                )
+        connection.executemany("DELETE FROM asset_ownership WHERE cache_key=? AND asset_type=? AND season_number=?",
+                               ((key, kind, number) for kind, number in old_assets))
+        return len(asset_rows)
+
+    def flush(self, *, metrics=None):
         if (
             not self.writable
             or self._connection is None
             or (not self._pending and not self._deleted)
         ):
             return False
+        rows_before = self._connection.total_changes if metrics is not None else 0
+        paths_resolved = 0
         try:
             with self._connection:
                 if self._deleted:
@@ -1337,7 +1489,7 @@ class MediaStateStore(MutableMapping):
                         ((key,) for key in self._deleted),
                     )
                 for key, raw_entry in self._pending.items():
-                    entry = copy.deepcopy(raw_entry)
+                    entry = dict(raw_entry)
                     seasons = entry.pop("seasons", {})
                     if entry.get("media_type") == "tv":
                         entry.pop("season_average", None)
@@ -1361,6 +1513,14 @@ class MediaStateStore(MutableMapping):
                             plex_updated_at = excluded.plex_updated_at,
                             config_fingerprint = excluded.config_fingerprint,
                             payload = excluded.payload
+                        WHERE (media_state.server_id, media_state.library_uuid, media_state.library_name,
+                               media_state.rating_key, media_state.media_type, media_state.tmdb_id,
+                               media_state.title, media_state.year, media_state.plex_updated_at,
+                               media_state.config_fingerprint, media_state.payload)
+                           IS NOT
+                              (excluded.server_id, excluded.library_uuid, excluded.library_name,
+                               excluded.rating_key, excluded.media_type, excluded.tmdb_id, excluded.title,
+                               excluded.year, excluded.plex_updated_at, excluded.config_fingerprint, excluded.payload)
                         """,
                         (
                             key,
@@ -1379,31 +1539,10 @@ class MediaStateStore(MutableMapping):
                             _json_dump(entry),
                         ),
                     )
-                    self._connection.execute(
-                        "DELETE FROM season_state WHERE cache_key = ?", (key,)
-                    )
-                    if isinstance(seasons, dict):
-                        self._connection.executemany(
-                            "INSERT INTO season_state(cache_key, season_number, payload) "
-                            "VALUES (?, ?, ?)",
-                            (
-                                (key, str(number), _json_dump(season_entry))
-                                for number, season_entry in seasons.items()
-                                if isinstance(season_entry, dict)
-                            ),
-                        )
-                    self._connection.execute(
-                        "DELETE FROM asset_ownership WHERE cache_key = ?", (key,)
-                    )
-                    asset_rows = _asset_rows(key, entry, seasons)
-                    if asset_rows:
-                        self._connection.executemany(
-                            "INSERT INTO asset_ownership("
-                            "cache_key, media_type, tmdb_id, asset_type, "
-                            "season_number, source_path, destination, checksum) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            asset_rows,
-                        )
+                    paths_resolved += self._sync_child_rows(key, entry, seasons)
+            if metrics is not None:
+                metrics.update(rows_changed=self._connection.total_changes - rows_before,
+                               ownership_paths_resolved=paths_resolved)
             self._pending.clear()
             self._deleted.clear()
             return True
@@ -1576,56 +1715,60 @@ def save_metadata_provenance(records, *, prune=True, path=None):
     connection = _connect(path, writable=True)
     try:
         with connection:
-            changed = 0
-            for record in normalized:
-                media_exists = connection.execute(
-                    "SELECT 1 FROM media_state WHERE cache_key = ?",
-                    (str(record["cache_key"]),),
-                ).fetchone()
-                if media_exists is None:
-                    continue
-                cursor = connection.execute(
-                    """
-                    INSERT INTO metadata_field_provenance(
-                        cache_key, server_id, library_uuid, library_name,
-                        rating_key, media_type, title, tmdb_id, target,
-                        child_key, field_name, field_path, source_provider,
-                        source_id, action, policy, reason, value_fingerprint,
-                        first_recorded_at, last_changed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(cache_key, target, field_path) DO UPDATE SET
-                        server_id = excluded.server_id,
-                        library_uuid = excluded.library_uuid,
-                        library_name = excluded.library_name,
-                        rating_key = excluded.rating_key,
-                        media_type = excluded.media_type,
-                        title = excluded.title,
-                        tmdb_id = excluded.tmdb_id,
-                        child_key = excluded.child_key,
-                        field_name = excluded.field_name,
-                        source_provider = excluded.source_provider,
-                        source_id = excluded.source_id,
-                        action = excluded.action,
-                        policy = excluded.policy,
-                        reason = excluded.reason,
-                        value_fingerprint = excluded.value_fingerprint,
-                        last_changed_at = excluded.last_changed_at
-                    WHERE metadata_field_provenance.server_id IS NOT excluded.server_id
-                       OR metadata_field_provenance.library_uuid IS NOT excluded.library_uuid
-                       OR metadata_field_provenance.library_name IS NOT excluded.library_name
-                       OR metadata_field_provenance.rating_key IS NOT excluded.rating_key
-                       OR metadata_field_provenance.media_type IS NOT excluded.media_type
-                       OR metadata_field_provenance.title IS NOT excluded.title
-                       OR metadata_field_provenance.tmdb_id IS NOT excluded.tmdb_id
-                       OR metadata_field_provenance.child_key IS NOT excluded.child_key
-                       OR metadata_field_provenance.field_name IS NOT excluded.field_name
-                       OR metadata_field_provenance.source_provider IS NOT excluded.source_provider
-                       OR metadata_field_provenance.source_id IS NOT excluded.source_id
-                       OR metadata_field_provenance.action IS NOT excluded.action
-                       OR metadata_field_provenance.policy IS NOT excluded.policy
-                       OR metadata_field_provenance.reason IS NOT excluded.reason
-                       OR metadata_field_provenance.value_fingerprint IS NOT excluded.value_fingerprint
-                    """,
+            connection.execute("BEGIN IMMEDIATE")
+            keys = list(dict.fromkeys(str(record["cache_key"]) for record in normalized))
+            existing: set[str] = set()
+            for offset in range(0, len(keys), 500):
+                batch = keys[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                existing.update(row[0] for row in connection.execute(
+                    f"SELECT cache_key FROM media_state WHERE cache_key IN ({placeholders})",
+                    batch,
+                ))
+            normalized = [record for record in normalized if str(record["cache_key"]) in existing]
+            cursor = connection.executemany(
+                """
+                INSERT INTO metadata_field_provenance(
+                    cache_key, server_id, library_uuid, library_name,
+                    rating_key, media_type, title, tmdb_id, target,
+                    child_key, field_name, field_path, source_provider,
+                    source_id, action, policy, reason, value_fingerprint,
+                    first_recorded_at, last_changed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key, target, field_path) DO UPDATE SET
+                    server_id = excluded.server_id,
+                    library_uuid = excluded.library_uuid,
+                    library_name = excluded.library_name,
+                    rating_key = excluded.rating_key,
+                    media_type = excluded.media_type,
+                    title = excluded.title,
+                    tmdb_id = excluded.tmdb_id,
+                    child_key = excluded.child_key,
+                    field_name = excluded.field_name,
+                    source_provider = excluded.source_provider,
+                    source_id = excluded.source_id,
+                    action = excluded.action,
+                    policy = excluded.policy,
+                    reason = excluded.reason,
+                    value_fingerprint = excluded.value_fingerprint,
+                    last_changed_at = excluded.last_changed_at
+                WHERE metadata_field_provenance.server_id IS NOT excluded.server_id
+                   OR metadata_field_provenance.library_uuid IS NOT excluded.library_uuid
+                   OR metadata_field_provenance.library_name IS NOT excluded.library_name
+                   OR metadata_field_provenance.rating_key IS NOT excluded.rating_key
+                   OR metadata_field_provenance.media_type IS NOT excluded.media_type
+                   OR metadata_field_provenance.title IS NOT excluded.title
+                   OR metadata_field_provenance.tmdb_id IS NOT excluded.tmdb_id
+                   OR metadata_field_provenance.child_key IS NOT excluded.child_key
+                   OR metadata_field_provenance.field_name IS NOT excluded.field_name
+                   OR metadata_field_provenance.source_provider IS NOT excluded.source_provider
+                   OR metadata_field_provenance.source_id IS NOT excluded.source_id
+                   OR metadata_field_provenance.action IS NOT excluded.action
+                   OR metadata_field_provenance.policy IS NOT excluded.policy
+                   OR metadata_field_provenance.reason IS NOT excluded.reason
+                   OR metadata_field_provenance.value_fingerprint IS NOT excluded.value_fingerprint
+                """,
+                (
                     (
                         str(record["cache_key"]),
                         str(record.get("server_id") or "unknown"),
@@ -1651,9 +1794,11 @@ def save_metadata_provenance(records, *, prune=True, path=None):
                         ),
                         current,
                         current,
-                    ),
-                )
-                changed += max(0, int(cursor.rowcount))
+                    )
+                    for record in normalized
+                ),
+            )
+            changed = max(0, int(cursor.rowcount))
             if prune:
                 grouped: dict[tuple[str, str], set[str]] = {}
                 for record in normalized:
@@ -3437,7 +3582,7 @@ def record_cleanup_quarantine(
     quarantine_path,
     checksum,
     size_bytes,
-    retention_days=14,
+    retention_days=DEFAULT_CONFIG["cleanup"]["quarantine_days"],
     season_number=None,
     reason="confirmed absent from Plex",
     path=None,
@@ -3639,6 +3784,41 @@ def cancel_cleanup_candidate(candidate_key, *, reason="media returned", path=Non
     )
     complete_cleanup_candidate(candidate_key, path=path)
     return True
+
+
+def cancel_live_cleanup_candidates(candidate_keys, *, path=None, now=None):
+    """Cancel a verified live inventory batch and record it in one transaction."""
+    current = _as_utc(now).isoformat()
+    connection = _connect(path, writable=True)
+    try:
+        with connection:
+            connection.executemany(
+                """
+                INSERT INTO cleanup_history(
+                    occurred_at, source, action, status, server_id, library_uuid,
+                    library_name, rating_key, cache_key, media_type, title, year,
+                    tmdb_id, imdb_id, tvdb_id, edition, output_type, season_number,
+                    episode_number, reason
+                ) SELECT ?, 'automated', 'candidate_cancelled', 'cancelled',
+                    server_id, library_uuid, library_name, rating_key, cache_key,
+                    media_type, title, year, tmdb_id, imdb_id, tvdb_id, edition,
+                    scope, season_number, episode_number, 'media is listed in Plex'
+                  FROM cleanup_candidates WHERE candidate_key=?
+                """,
+                ((current, key) for key in candidate_keys),
+            )
+            deleted = connection.executemany(
+                "DELETE FROM cleanup_candidates WHERE candidate_key=?",
+                ((key,) for key in candidate_keys),
+            ).rowcount
+            connection.execute(
+                "DELETE FROM cleanup_history WHERE id NOT IN "
+                "(SELECT id FROM cleanup_history ORDER BY id DESC LIMIT ?)",
+                (CLEANUP_HISTORY_LIMIT,),
+            )
+        return deleted
+    finally:
+        connection.close()
 
 
 def load_cleanup_candidates(*, statuses=None, libraries=None, rating_keys=None, path=None):

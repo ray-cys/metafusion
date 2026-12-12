@@ -78,7 +78,7 @@ modes](docs/modes.md) before choosing paths or enabling direct Plex metadata.
 | `KOMETA_TAG_POLICY` | `append` | Add supported generated tags while preserving existing tags. |
 | `RUN_CLEANUP` | `False` | Do not reconcile stale generated output until explicitly enabled and dry-run reviewed. |
 | Cleanup confirmation | 2 scans plus 48 hours | Keep a missing item pending before any eligible state/output removal. |
-| Cleanup quarantine | 14 days | Retain checksum-proven artwork removed by automatic cleanup so it can be restored before expiry. |
+| Cleanup quarantine | 7 days | Keep checksum-proven artwork recoverable for the configured retention. See [quarantine and restoration](docs/lifecycle-management.md#cleanup-quarantine-and-restoration). |
 
 Keep these defaults for the first full run and use `DRY_RUN=True` before
 enabling cleanup or aggressive metadata/artwork replacement. The

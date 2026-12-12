@@ -1,10 +1,6 @@
 # Runtime safeguards and application verification
 
-MetaFusion uses three independent safeguards to catch upstream changes, qualify
-new container builds, and confirm that Kometa applied generated output. The
-first two run automatically. The post-Kometa audit is an explicit read-only
-command because MetaFusion does not start Kometa and cannot know when a
-separately scheduled Kometa job has finished.
+MetaFusion checks provider responses, qualifies new container builds, and verifies generated output against Plex. Kometa mode checks changed outputs directly in Plex on later runs. Stock Kometa can use its own scheduler.
 
 ## At a glance
 
@@ -12,7 +8,7 @@ separately scheduled Kometa job has finished.
 | --- | --- | --- | --- |
 | TMDb change-aware rechecks | `TMDB_CHANGE_RECHECKS=True` | Eligible non-targeted, non-dry-run incremental jobs | Refreshed TMDb cache rows and a successful-job checkpoint in `meta_db.sqlite3` |
 | Upgrade canary | `UPGRADE_CANARY=True` | Once per published commit, Plex server, mode, and compatibility profile | Detailed qualification state in `meta_db.sqlite3`; a report only when `--upgrade-canary-report` is requested |
-| Post-Kometa application verification | `metafusion --kometa-application-audit` | Manually, after Kometa processes MetaFusion output | A text/JSON report only |
+| Post-Kometa application verification | `metafusion --kometa-application-audit` | During eligible later MetaFusion runs, or manually after Kometa runs | Automatic readback updates a SQLite queue and native findings. Manual audit writes a report |
 
 Neither automatic safeguard changes the configured metadata or artwork policy.
 They decide when an existing policy must be reevaluated and whether a newly
@@ -30,6 +26,35 @@ eligible. Unknown change-feed IDs are ignored. A matching item is selected as
 `tmdb_change_detected`; its cached movie/show detail and applicable season
 responses are refreshed, then the normal metadata, artwork, lock, ownership,
 quality, and output-mode policies decide whether anything changes.
+
+MetaFusion can inspect a changed local title's TMDb item history to narrow the
+work even when there is no open finding. An overview change selects metadata.
+A clearly identified poster or backdrop change selects that artwork operation.
+Independent upgrade deadlines, missing-file repair, and premiere work still
+apply. A Plex change, retry, configuration change, or full scan keeps broader
+processing. Empty, malformed, paginated, or ambiguous detail also keeps broader
+processing.
+
+Each run probes up to 12 unique TMDb titles, with a four-second timeout per
+probe. The budget favors TV shows, reserves up to four slots for movies, and
+rotates candidates across UTC dates. Plex editions sharing one TMDb ID share a
+probe. Titles outside the budget follow the usual change-aware path. The
+change-feed log shows the number of detail probes and Plex items classified.
+
+When a season already in Plex is missing its poster, MetaFusion records its
+known TMDb air date alongside the gap. In addition to ordinary artwork retries,
+the first eligible run on or after that UTC date checks season artwork and
+refreshes that season's cached TMDb details. A successful check consumes that
+date. A later observed premiere date reschedules the extra check; an absent
+or invalid date leaves ordinary retries in place. The normal language, quality,
+fallback, and ownership rules still apply.
+
+With a complete Plex season inventory, a premiere-only artwork check visits
+just the due seasons. Other seasons keep their regular upgrade schedule. A
+full scan, broader season refresh, or incomplete inventory checks the wider
+set. Incomplete inventory and failed or deferred checks leave the premiere
+eligible for another run. The planner and both summaries reuse one library
+state lookup per run.
 
 TMDb change windows use calendar dates and can overlap between scheduled runs.
 The run log therefore reports selected movie and television Plex-item counts
@@ -55,6 +80,12 @@ only when TMDb-side changes should wait for the next normal full scan:
 ```env
 TMDB_CHANGE_RECHECKS=False
 ```
+
+## Incomplete provider responses
+
+During scheduled processing MetaFusion examines fresh TMDb movie, show and season responses. A missing expected field or a sharply reduced season or episode list can indicate a provider issue. When a matching cached response is available, MetaFusion retains the affected field and uses the healthy fields from the fresh response. It leaves the incomplete response out of the cache. A first lookup without a usable prior response cannot reconstruct missing values. An empty optional overview is valid.
+
+Three distinct affected resources for the same provider and field in one job open one finding. Three healthy resources without an affected sample in a later job resolve it. Repeat requests for one title count once. Formula 1 uses the same findings mechanism for official circuit facts and previously available history or profile text. These checks reuse normal provider traffic.
 
 ## One-time upgrade canary
 
@@ -96,9 +127,15 @@ UPGRADE_CANARY=False
 
 ## Post-Kometa application verification
 
-Kometa mode generates YAML and artwork; Kometa later applies them to Plex.
-MetaFusion cannot verify that final state during generation because Kometa may
-run on a different schedule. After Kometa completes, run:
+MetaFusion queues changed, verifiable metadata and downloaded or upgraded artwork by Plex server, library, item and destination. The next eligible ordinary run at least one hour later checks Plex directly. The automatic queue runs only in Kometa mode. Dry runs skip it; targeted writes may queue changes for later. Unchanged outputs make no new work. Existing queue records carry forward on upgrade.
+
+MetaFusion verifies each changed field against the generated YAML at the correct movie, show, season or episode. A manually managed studio or genre can differ while a changed summary still confirms. Each field and artwork destination has its own first-check time and retry schedule. Older queue records retain their deadlines; a legacy record without field names expands to the verifiable fields in that YAML entry.
+
+The budget is shared across libraries: up to four groups of due work in a five-second observation window per job. Due fields on the same Plex node share one group and one response. Episode checks within one observation window also reuse successful show and season listings. Each episode still gets its own verification. Each artwork destination uses its own group in the same budget. No due work means no readback requests. Mismatches and unavailable results retry after 2, 4, 8, 16, then 24 hours. A Plex outage leaves work pending. Updating a poster does not postpone a summary check.
+
+The final summary shows **Confirmed**, **Different in Plex** and **Unverifiable** for outputs observed during this run. **Due remaining** counts pending outputs whose deadline has passed, including work held by inventory safeguards. **Pending outputs** also includes outputs waiting for their grace period or retry time. **Awaiting first check** counts recently queued outputs still waiting for their first deadline. **Repeated differences** counts outputs with at least two consecutive differences. The log lists up to five oldest repeated differences with the Plex rating key, field or artwork output, and age. An unverifiable check resets the consecutive-difference count. **Oldest pending age** measures minutes since the oldest outstanding output was written, across the libraries included in the readback summary. Confirmation counters count fields and artwork destinations, so a single Plex response can confirm multiple fields. A pending result does not establish whether Kometa ran.
+
+Run an immediate, broader read-only audit when needed:
 
 ```bash
 metafusion --kometa-application-audit
@@ -154,7 +191,7 @@ behavior.
 ## Native Kometa metadata reconciliation (develop)
 
 Develop builds advertise `kometa_metadata_reconciliation: 1`,
-`kometa_output_lock: 1` and `kometa_artwork_max_bytes: 10000000` in the runtime
+`kometa_direct_readback: 1` and `kometa_artwork_max_bytes: 10000000` in the runtime
 status `capabilities`. The existing `develop` version plus full source commit
 continues to identify builds; this change does not create a stable release tag.
 
@@ -167,12 +204,10 @@ protected. Dry runs and incomplete/failed inventories do not reconcile.
 
 Absent owned definitions are preserved in
 `<Kometa root>/.metafusion/metadata-reconciliation.json`; exact returning targets
-can be restored without overwriting newer active aliases. The old
-`.preflight/*.deferred.yml` catalogues are imported non-destructively and retained
-as migration evidence. After a successful import, MetaFusion never probes that
-legacy file again while its import marker remains in the native catalogue. An
-unreadable legacy file logs a warning and stays pending for the next eligible
-run. Native reconciliation continues. Errors reading an existing native
+can be restored without overwriting newer active aliases. MetaFusion uses only this native catalogue.
+You can remove the legacy `.preflight` directory if no other script uses it.
+Previously imported definitions remain available in the native catalogue.
+Keep the `.metafusion` directory. Errors reading an existing native
 catalogue or active metadata file still stop reconciliation. A durable catalogue superset precedes YAML removal;
 restored YAML precedes catalogue compaction. The existing validated writer,
 backups, permissions and concurrent-change checks are reused. Unchanged catalogue
@@ -191,50 +226,11 @@ old/new byte sizes and dimensions. Download-size limits remain independent.
 Formula 1 renderer revisions are advanced so managed renders can refresh through
 normal ownership policy; manual artwork is not forcibly rewritten.
 
-## Optional consumer coordination: explicit authorization required
+## Standalone operation with stock Kometa
 
-The Hubble installation keeps stock Kometa's original image, entrypoint and
-internal scheduler. Third-party container startup changes are outside its
-ownership boundary. `kometa_output_lock: 1` advertises a MetaFusion writer lock;
-it does not establish that an unmodified consumer participates. Preflight v2.1
-uses native activity observations and this writer lock, with schedule-based
-coordination rather than guaranteed consumer mutual exclusion.
+MetaFusion serializes its own jobs with a private lock in its configuration directory. Kometa keeps its normal entrypoint and scheduler. MetaFusion neither participates in a consumer lock nor launches Kometa. Atomic output writes keep individual files readable during replacement. Separate schedules are useful if a Kometa run should see the entire generation together.
 
-The launcher below is an optional tool, not installed or invoked automatically.
-It requires separate explicit permission to change the consumer's startup.
-If authorized, both applications must use the same physical Kometa-root bind
-mount. MetaFusion holds `.metafusion/output.lock` during real Kometa-mode jobs.
-MetaFusion creates new lock files with mode `0664`. On reuse it preserves the
-owner, group and permissions. A shared lock can belong to a different user
-if the MetaFusion container user has read/write access. If a scheduled run
-cannot open or write the lock, the job fails before processing and the scheduler
-remains available for the next slot. Check the path and bind-mount permissions
-in the lock error. Keep the lock file in place while either process is running.
-
-For an explicitly opted-in consumer,
-run `tools/kometa_coordinator.py` using Kometa's Python runtime **instead of** its
-internal scheduler. It runs one `kometa.py --run` child at each local four-hour
-boundary, waits up to two hours for the shared lock, forwards termination signals,
-and stays resident between runs. A second scheduler is refused. MetaFusion also
-waits up to two hours for the consumer; no YAML/artwork writes start before its
-lock is acquired. Read-only and Plex-mode jobs do not require this output lock.
-
-Example container entrypoint/command (adapt paths to the Kometa image):
-
-```text
-entrypoint: /tini
-command: -s -- /.venv/bin/python3 /config/.metafusion/kometa_coordinator.py --python /.venv/bin/python3 --script /kometa.py
-```
-
-The `--` separator after `-s` is required: it prevents Tini from parsing the
-launcher's `--python`/`--script` arguments as its own options.
-
-Copy the launcher from this repository to that mounted path. Preserve `TZ` and
-all existing container mounts/environment. This replaces the native scheduler;
-do not also invoke scheduled `--run` commands elsewhere. The host's preflight v2.1 requires native MetaFusion capabilities and its writer
-lock before editing personal overlay/collection templates. It observes stock
-Kometa's run logs without installing a consumer launcher and does not rewrite
-generated metadata. Unraid backup/maintenance locks remain a host responsibility.
+If you previously configured the retired coordinator as Kometa's startup command, restore the stock entrypoint, command and desired Kometa schedule before removing your copied launcher. Existing coordinator files are ignored. Keep the native metadata reconciliation catalogue. External scripts that require the old output-lock capability need to update their coordination assumptions.
 
 When the RAM-backed heartbeat is absent after container recreation, runtime
 status recovers completed outcomes from the existing SQLite job history. Latest
@@ -244,8 +240,122 @@ Unavailable history falls back to unknown outcomes without preventing startup.
 
 ### Large inventory drops and Docker stops
 
-Each successful, untargeted, writable full scan records the Plex rating keys and titles for each library in SQLite. If at least 20 previously present titles disappear and they represent at least 25% of that baseline, MetaFusion holds absence-based cleanup and Kometa deferrals for that library. Newly added titles cannot offset disappearances. Visible items still process normally. Automatic expiry of shared quarantine files pauses while any library is held. The first full scan establishes the baseline. Restoring the library automatically clears the hold on the next verified scan.
+Each successful, untargeted, writable full scan records the Plex rating keys and titles for each library in SQLite. If the inventory becomes empty, at least two titles disappear and represent half the baseline, or at least 20 titles disappear and represent a quarter of the baseline, MetaFusion holds absence-based cleanup and Kometa deferrals for that library. Newly added titles cannot offset disappearances. Visible items still process normally. Automatic expiry of shared quarantine files pauses while any library is held. The first full scan establishes the baseline. Verified incremental observations add newly visible keys to that baseline, so a later mass disappearance also protects titles added between full scans. Only a verified full scan can retire absent keys. Restoring the library automatically clears the hold on the next verified scan.
 
 Run `metafusion --library-audit` to see the missing titles and their Plex IDs. If the removal was intentional, run `metafusion --accept-inventory-drop TOKEN` with the token from that audit. This starts a full run and accepts only that exact change in that library. Normal cleanup ownership and grace rules still apply.
 
-During a wait for the shared Kometa output lock, runtime status shows `waiting_for_kometa_output_lock`. A Docker stop interrupts the wait, releases the local job lock and records an interrupted run before processing.
+MetaFusion does not wait for a shared Kometa output lock during startup or shutdown.
+
+### Partial responses and artwork downloads
+
+When a TMDb detail response omits or malforms its requested credits, external IDs, certification or image lists, MetaFusion requests the affected section once with the original locale settings. A valid empty list needs no extra request. If recovery fails, a previous valid section may be used for the same TMDb ID. An incomplete response does not replace the good cached detail. An outstanding credits, certification or external-ID failure defers metadata for that item while artwork can continue independently.
+
+A missing poster can try one other eligible image from the same provider after an image-specific failure such as a removed or undecodable image. The download sequence has a five-attempt ceiling. A provider outage takes the ordinary retry path. The alternate-download path only applies while the destination is missing.
+
+## Disk I/O during ordinary runs
+
+Kometa processing parses the opening YAML and calculates its checksum from the
+same read. Before replacing a changed file, MetaFusion reads it again to detect
+an intervening edit. An unchanged document requires no rewrite.
+
+The artwork summary obtains file type and size from a single status check per
+destination. A deleted file counts as absent. A failed inspection or a
+non-regular destination counts as unreadable. This check does not open the
+image or grant permission to repair or replace it.
+
+TMDb cache hits coalesce updates to the timestamp used for eviction. Below
+80% of both the entry and byte limits, the interval is one quarter of the
+configured cache lifetime, capped at 12 hours. At or above either threshold,
+the cap drops to one hour. Both intervals have a one-minute floor. Reading a
+cached response never extends its expiry. The DEBUG cache statistics include
+`Access timestamp rows written` to measure this bookkeeping during a run.
+
+Scheduled runs keep library totals and release each detailed item result after
+counting it. TV processing releases the raw Plex episode objects after extracting
+the episode and season information needed later in the run.
+
+Each Kometa metadata worker edits a private copy of its title. A change to a
+single episode is detected even when the input YAML uses an anchor to share data
+between titles. If a worker fails, its edits are discarded while successful
+titles can still be saved. Deferred entries stay in the recovery catalogue until
+the YAML write succeeds. After an interruption, reconciliation compares the full
+restored entry, including nested episodes, before clearing its recovery copy.
+
+At the end of a run, artwork-gap and destination-history diagnostics share one
+snapshot of SQLite media state. When a destination-history entry needs attention,
+MetaFusion reads the current title record. Before removing an obsolete file it
+also checks live ownership and both file checksums. A new claim preserves the file.
+
+During Kometa reconciliation, MetaFusion reads the current YAML bytes and checks
+their SHA-256 checksum. If library processing left that file unchanged and the
+checksum still matches, reconciliation reuses the parsed document from this run.
+A changed file is parsed again. Reconciliation still validates the document and
+checks for intervening edits before replacing it.
+
+When artwork moves, destination history retains the original pathname. Cleanup
+preserves symbolic links and checks both the old file and its replacement
+against the configured managed roots. It rechecks file identity after hashing
+and checks the SQLite destination index, including unflushed ownership changes,
+before removal. If the index is unavailable it checks the full media state.
+
+SQLite commits season and artwork ownership changes in the same transaction as
+their title. Changing only a show timestamp does not rewrite its season or
+ownership rows. An interrupted transaction can be retried as a unit.
+
+The storage summary measures database files and available filesystem space on
+every run. Logs, reports, and quarantine totals are sampled at startup's first
+summary, on the first summary each local day, and after a change to the cleanup
+quarantine directory. The summary prints the sample time. This cache is held
+in memory and requires no configuration.
+
+A season-only change leaves the show row untouched when its stored fields
+match. The run log reports the media-state flush duration, logical SQLite rows
+changed, and artwork ownership paths resolved during the flush. These counts
+help identify database work that produces no changes. Logical row counts do
+not measure physical disk writes.
+
+The final artwork table counts library inventory and the destinations selected
+for this run separately. It reports deferred work and shows with unknown season
+inventories. Missing outcomes trigger attention only when confirmed planning
+counts exceed recorded outcomes.
+
+TMDb change-aware rechecks still read the inclusive change window. A
+successful refresh can be reused for six hours. Reuse across midnight UTC
+requires a complete, dated change record for the same TMDb title. Newer
+evidence, incomplete evidence across midnight, or an expired or unavailable
+cache entry calls for a fresh lookup. For a window crossing adjacent UTC
+dates, the active date is fetched live. A complete snapshot of the closed
+date can be reused for up to eight hours if it was fetched at least two hours
+after UTC midnight. The change-aware recheck log
+reports closed pages reused, and the performance log separates change-feed
+time from Plex inventory time.
+
+The performance log reports each Plex inventory pass separately. Discovery
+fetches lightweight records for library scope and cleanup decisions. Processing
+fetches Plex objects for the selected library. These timings cover the fetches,
+including retries and failures, and exclude the TMDb change feed.
+
+The TMDb ordinary cache hit rate counts ordinary hits and misses. Refresh
+lookups avoided counts detail requests served from a previous refresh in this
+run or a prior run. The prior-run count is a subset. A cached response can still
+require a separate section repair, which is tracked independently.
+
+On eligible incremental runs, MetaFusion plans from lightweight Plex discovery
+records and fetches full objects in batches for the selected titles. It uses
+the complete inventory path for full scans, targeted diagnostics, broad
+selections, or incomplete planning data. If the selected fetch disagrees with
+discovery, MetaFusion checks a complete Plex inventory and plans again.
+Cleanup requires a complete validated processing inventory even when only
+selected titles need TMDb, metadata or artwork processing.
+
+A decline in show coverage during a Kometa update can reflect an added episode
+with incomplete source data. The log distinguishes this from the loss of
+previously populated fields in the generated YAML.
+
+Kometa movie updates also distinguish a drop in source coverage from populated
+fields removed from the output. Movie coverage has no episode component.
+
+Plex discovery reads the edition from the library listing. A blank edition
+does not trigger a separate item request. Named editions remain available for
+identity and ownership checks. Full scans still obtain detailed Plex objects
+and verify inventory before cleanup.

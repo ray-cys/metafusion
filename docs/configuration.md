@@ -61,7 +61,10 @@ secret file. Environment-only operation remains fully supported: omit every
 active YAML and provide any desired values through the container environment.
 
 `CONFIG_PATH` is the Compose host directory mounted at `/config`; it is not the
-name or path of an active YAML file.
+name or path of an active YAML file. The generated variable reference identifies
+which settings the bundled Compose service forwards. For other settings,
+use active YAML or add an entry in a local Compose override. See
+[environment-only and YAML setup](docker-compose.md#choose-environment-only-or-yaml).
 
 Run `metafusion --doctor` inside the container to validate the
 effective configuration without contacting Plex or TMDb. Normal jobs also log
@@ -113,7 +116,7 @@ creating the two required user credentials.
 | `SCHEDULE_CATCH_UP_MAX_HOURS` | `24` | Maximum age of a missed slot eligible for startup catch-up. |
 | `RUN_TIMES` | `06:00,18:30` | Comma-separated daily `HH:MM` times. |
 | `TZ` | `UTC` | Timezone used by the scheduler. |
-| `DRY_RUN` | `False` | Calculate without normal writes/deletions. A direct Plex metadata dry-run still writes a redacted audit report. |
+| `DRY_RUN` | `False` | Calculate without normal writes/deletions. Use `--metadata-audit` for a detailed preview. |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
 | `LOG_MAX_MB` | `10` | Split an individual run log before it exceeds this many MiB; `0` keeps every run in exactly one file. |
 | `LOG_BACKUP_COUNT` | `14` | Number of newest per-run log groups retained. |
@@ -125,7 +128,7 @@ creating the two required user credentials.
 | `RUN_CLEANUP` | `False` | Enable guarded full-scan cleanup. Always test with dry-run. |
 | `CLEANUP_CONFIRMATION_SCANS` | `2` | Require this many separate authoritative full scans to confirm an absence before cleanup becomes eligible. |
 | `CLEANUP_GRACE_HOURS` | `48` | Keep a cleanup candidate pending for at least this many hours after first detection. |
-| `CLEANUP_QUARANTINE_DAYS` | `14` | Retain checksum-proven artwork removed by automated cleanup before automatic purge. |
+| `CLEANUP_QUARANTINE_DAYS` | `7` | Recovery window for newly quarantined artwork, from 1 to 3650 whole days. The YAML key is `cleanup.quarantine_days`. Existing expiry dates are preserved. |
 | `PLEX_CLEANUP_MANAGED_ARTWORK` | `False` | Plex mode only. Opt in to quarantining exact checksum-proven MetaFusion-owned local artwork for confirmed stale items; state-only cleanup remains the default. |
 
 ## Policy controls
@@ -204,7 +207,7 @@ Do not use Compose `user:` or Docker `--user`; those options bypass
 | `OUTPUT_BACKUP_COUNT` | `3` | Kometa metadata backups retained per file. |
 | `REPORT_RETENTION` | `10` | Number of reports retained per report type under `/config/reports`, including Plex metadata and read-only diagnostics. |
 | `REPORT_FORMAT` | `both` | Write conventional diagnostic reports as `text`, `json`, or `both`. The offline dashboard and sanitized replay keep their required structured companions. |
-| `ADOPTION_AUDIT` | `anomalies` | Report only abnormal post-write artwork verification; use `all` for every verification or `off` to suppress this report without disabling verification or unresolved-work tracking. |
+| `ADOPTION_AUDIT` | `anomalies` | Record only abnormal post-write artwork verification for on-demand export; use `all` for every verification or `off` to suppress this report without disabling verification or unresolved-work tracking. |
 | `DASHBOARD_ENABLED` | `False` | Refresh the offline HTML dashboard automatically after successful non-dry runs. The explicit `--dashboard-report` command remains available when false. |
 | `ALLOW_AMBIGUOUS_EDITIONS` | `False` | Permit unsafe duplicate-edition matching. Leave false unless accepting that risk. |
 | `COMPATIBILITY_PROFILE` | `auto` | Select the declared output contract from `RUN_MODE`; explicit `kometa-2.4` or `plex-api-v1` values must match the mode. |
@@ -249,6 +252,52 @@ Mapping keys may use `tmdb:`, `tvdb:`, or `imdb:`. Episode overrides change
 only which TMDb episode supplies metadata; generated output remains under the
 original Plex season and episode number. Add overrides only after confirming a
 stable provider mismatch.
+
+### Automatic episode ID swaps
+
+With TMDb aired ordering, MetaFusion checks for two episodes in the same show
+and season whose Plex TMDb IDs point to each other. If both numbered slots
+have matching titles and air dates across providers, distinct identities, unique
+IDs and complete Plex inventory, both use the TMDb metadata for their numbered
+slots. This happens during normal processing in Kometa and Plex modes, without
+a configuration entry or extra provider requests. MetaFusion rechecks the evidence
+whenever it processes those episodes. Plex provider IDs are left intact.
+
+Use `--mapping-diagnose` to see `reciprocal_id_swap` for the two episodes.
+A one-sided conflict, ambiguous pair, different ordering, or incomplete inventory
+remains subject to the existing mapping checks. Explicit bindings take precedence.
+
+### Reviewed episode IDs
+
+When Plex has the correct episode title, date and number but a stale TMDb episode ID,
+a reviewed binding can identify that specific Plex episode. Compare the media file
+with the provider listing before adding the binding under the show's TMDb ID.
+
+```yaml
+tmdb:
+  episode_overrides:
+    "tmdb:230935":
+      S01E04:
+        season: 1
+        episode: 4
+        review:
+          rating_key: "65470"        # Replace with your local Plex episode key
+          plex_tmdb_id: "6156131"    # ID currently attached to that Plex episode
+          tmdb_id: "6156130"         # Verified TMDb episode at the target slot
+          title: Leopards
+          air_date: "2025-07-11"
+```
+
+Run `--mapping-diagnose --library "TV Shows" --rating-key SHOW_KEY` to see the
+decision for each episode. A reviewed binding requires matching titles and dates
+on both sides. A changed identity returns to review. If Plex corrects its ID,
+the episode qualifies as a direct match.
+
+A Plex second part can also occupy a gap inside a TMDb season. When the preceding
+episode matches the combined broadcast by identity, date and title, and the second
+part has the same air date and a corroborating title, the diagnostic reports
+`split_preserved`. MetaFusion keeps that part's metadata and continues processing
+the show. A missing slot alone is insufficient evidence.
 
 ## Artwork selection
 

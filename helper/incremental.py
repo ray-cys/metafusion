@@ -28,22 +28,32 @@ class PlannedItem:
     item: object
     reasons: frozenset[str]
     selection_causes: frozenset[str] = field(default_factory=frozenset)
+    premiere_seasons: frozenset[int] = field(default_factory=frozenset)
 
 
 def utc_now():
     return datetime.now(timezone.utc)
 
 
+def normalize_plex_updated_at(value):
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        text = str(value)
+        try:
+            value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
 def item_updated_at(item):
-    value = getattr(item, "updatedAt", None)
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.isoformat()
-    return None if value is None else str(value)
+    return normalize_plex_updated_at(getattr(item, "updatedAt", None))
 
 
-def child_inventory_fingerprint(item):
+def child_inventory_fingerprint(item, config=None, identity=None):
     """Fingerprint Plex's show-level season and episode inventory counters."""
     if isinstance(item, dict):
         media_type = item.get("type") or item.get("library_type")
@@ -69,6 +79,30 @@ def child_inventory_fingerprint(item):
             counters[target] = int(value)
         except (TypeError, ValueError):
             counters[target] = str(value)
+    if not isinstance(item, dict):
+        from helper.plex import _external_ids, show_ordering
+        from helper.provider_mappings import (
+            resolve_episode_overrides,
+            resolve_split_series_mapping,
+            reviewed_episode_bindings,
+        )
+        config = config or {}
+        order = show_ordering(item) or config.get("plex", {}).get("_library_order")
+        tmdb = config.get("tmdb", {})
+        if tmdb.get("split_series_mappings") or tmdb.get("episode_overrides"):
+            ids = {f"{k}_id": v for k, v in _external_ids(item).items()}
+            ids = {key: value or (identity or {}).get(key) for key, value in ids.items()}
+            mapping = resolve_split_series_mapping(config, **ids)
+            overrides = resolve_episode_overrides(config, **ids)
+            if mapping:
+                counters["mapping"] = mapping
+            if overrides:
+                counters["overrides"] = sorted(overrides.items())
+                reviews = reviewed_episode_bindings(config, **ids)
+                if reviews:
+                    counters["episode_reviews"] = sorted(reviews.items())
+        if order:
+            counters["ordering"] = order
     if not counters:
         return None
     encoded = json.dumps(counters, sort_keys=True, separators=(",", ":"))
@@ -78,6 +112,7 @@ def child_inventory_fingerprint(item):
 def config_fingerprint(config):
     relevant = {
         "library_name": config.get("_library_name"),
+        "library_order": None,  # Effective ordering is tracked per show.
         "mode": config.get("settings", {}).get("mode"),
         "metadata": config.get("metadata", {}),
         "kometa": config.get("kometa", {}),
@@ -101,12 +136,8 @@ def config_fingerprint(config):
             "split_series_show_policy": config.get("tmdb", {}).get(
                 "split_series_show_policy"
             ),
-            "split_series_mappings": config.get("tmdb", {}).get(
-                "split_series_mappings", {}
-            ),
-            "episode_overrides": config.get("tmdb", {}).get(
-                "episode_overrides", {}
-            ),
+            "split_series_mappings": {},
+            "episode_overrides": {},
         },
         "poster_set": config.get("poster_set", {}),
         "season_set": config.get("season_set", {}),
@@ -171,10 +202,6 @@ def library_full_scan_decisions(
     scopes = list(scopes or [])
     if not scopes:
         return {}
-    if not config.get("incremental", {}).get("enabled", True):
-        return {_scope_key(scope): True for scope in scopes}
-    if targeted:
-        return {_scope_key(scope): False for scope in scopes}
     now = utc_now() if now is None else now
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -187,11 +214,18 @@ def library_full_scan_decisions(
     states = load_state(path=path, scopes=scopes).get("libraries", {})
     decisions = {}
     for scope in scopes:
-        key = (
-            str(scope.get("server_id") or "unknown"),
-            str(scope.get("library_uuid") or scope.get("library_name")),
-        )
+        key = _scope_key(scope)
         library_state = states.get(key)
+        scope["last_full"] = (library_state or {}).get("last_full_scan_completed")
+        if not config.get("incremental", {}).get("enabled", True):
+            scope["scan_reason"] = "incremental disabled"
+            decisions[key] = True
+            continue
+        if targeted:
+            scope["scan_reason"] = "targeted"
+            decisions[key] = False
+            continue
+        scope["scan_reason"] = "initial baseline"
         if library_state is None:
             decisions[key] = True
             continue
@@ -202,11 +236,13 @@ def library_full_scan_decisions(
             and stored_fingerprint
             and expected_fingerprint != stored_fingerprint
         ):
+            scope["scan_reason"] = "configuration changed"
             decisions[key] = True
             continue
         decisions[key] = _timestamp_is_due(
             library_state.get("last_full_scan_completed"), interval, now
         )
+        scope["scan_reason"] = "full scan due" if decisions[key] else "incremental interval"
     return decisions
 
 
@@ -362,19 +398,23 @@ def image_upgrade_reasons(cached, media_type, config, feature_flags=None, now=No
         feature_flags=feature_flags,
         now=now,
     )
+    return _work_for_due_causes(causes)
+
+
+def _work_for_due_causes(causes):
     reasons = set()
-    if causes & {"metadata_pending_recheck", "plex_metadata_recheck"}:
+    if causes & {"metadata_pending_recheck", "tmdb_periodic_verification", "plex_metadata_recheck"}:
         reasons.add("metadata")
     if "poster_refresh_due" in causes:
         reasons.add("poster")
     if "background_refresh_due" in causes:
         reasons.add("background")
-    if "season_refresh_due" in causes:
+    if causes & {"season_refresh_due", "season_premiere_due"}:
         reasons.add("season")
     return reasons
 
 
-def _canonical_confirmation_due(cached, asset_type, check_time):
+def canonical_confirmation_due(cached, asset_type, check_time):
     if asset_type == "season":
         seasons = cached.get("seasons") or {}
         records = seasons.values() if isinstance(seasons, dict) else ()
@@ -392,6 +432,19 @@ def _canonical_confirmation_due(cached, asset_type, check_time):
         ):
             return True
     return False
+
+
+def premiere_due_seasons(cached, now):
+    """A missing season poster gets one extra check when its UTC air date arrives."""
+    dates = cached.get("season_gap_air_dates") or {}
+    if not dates:
+        return set()
+    try:
+        checked = datetime.fromisoformat(cached.get("season_last_checked") or "").astimezone(timezone.utc).date()
+    except (TypeError, ValueError):
+        return set()
+    today = now.astimezone(timezone.utc).date()
+    return {number for number, air_date in dates.items() if isinstance(air_date, str) and checked.isoformat() < air_date <= today.isoformat()}
 
 
 def due_selection_causes(cached, media_type, config, feature_flags=None, now=None):
@@ -438,12 +491,18 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
                 )
             ),
         )
+        backoff = cached.get("metadata_pending_backoff", 1)
+        delay = min(max(168, recheck_hours), recheck_hours * backoff) if backoff in (1, 2, 4, 8) else recheck_hours
         if _timestamp_is_due(
             cached.get("metadata_pending_at"),
-            timedelta(hours=recheck_hours),
+            timedelta(hours=delay),
             check_time,
         ):
             causes.add("metadata_pending_recheck")
+    if metadata_enabled and config.get("_tmdb_selective_planning") and _timestamp_is_due(
+        cached.get("metadata_provider_checked_at") or cached.get("last_updated"), timedelta(days=30), check_time,
+    ):
+        causes.add("tmdb_periodic_verification")
     if flags.get("plex_metadata", False) and timestamp_due(
         cached.get("plex_metadata_last_checked"),
         config.get("plex_metadata", {}).get("recheck_days", 30),
@@ -451,7 +510,7 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
     ):
         causes.add("plex_metadata_recheck")
     if flags.get("poster", False) and (
-        (days > 0 and _canonical_confirmation_due(cached, "poster", check_time))
+        (days > 0 and canonical_confirmation_due(cached, "poster", check_time))
         or timestamp_due(
             cached.get("poster_last_checked") or cached.get("poster_last_upgraded"),
             adaptive_artwork_days(cached, "poster", days),
@@ -462,7 +521,7 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
     if flags.get("background", False) and (
         (
             days > 0
-            and _canonical_confirmation_due(cached, "background", check_time)
+            and canonical_confirmation_due(cached, "background", check_time)
         )
         or timestamp_due(
             cached.get("background_last_checked")
@@ -478,7 +537,7 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
         and (
             (
                 get_image_upgrade_days(config, "season") > 0
-                and _canonical_confirmation_due(cached, "season", check_time)
+                and canonical_confirmation_due(cached, "season", check_time)
             )
             or timestamp_due(
                 cached.get("season_last_checked"),
@@ -490,10 +549,12 @@ def due_selection_causes(cached, media_type, config, feature_flags=None, now=Non
         )
     ):
         causes.add("season_refresh_due")
+    if normalized_type == "tv" and flags.get("season") and premiere_due_seasons(cached, check_time):
+        causes.add("season_premiere_due")
     return causes
 
 
-def _scoped_cache_by_rating_key(
+def scoped_cache_by_rating_key(
     cache, items, *, server_id=None, library_uuid=None
 ):
     """Return the relevant durable records indexed by Plex rating key."""
@@ -524,12 +585,15 @@ def _media_type(value):
     return normalized
 
 
-def _season_destination_records(item, cached):
+def _season_destination_records(item, cached, live_numbers=None):
     """Return state records and whether Plex season inventory is unavailable."""
     cached = cached if isinstance(cached, dict) else {}
     seasons = cached.get("seasons") or {}
     if not isinstance(seasons, dict):
         seasons = {}
+    if live_numbers is not None:
+        fallback = cached if not seasons and cached.get("season_last_checked") else None
+        return [seasons.get(str(n), seasons.get(n, fallback)) for n in live_numbers], False
     inventory_counts = []
     for field_name in ("seasonCount", "childCount"):
         raw_value = getattr(item, field_name, None)
@@ -562,6 +626,8 @@ def artwork_schedule_summary(
     now=None,
     server_id=None,
     library_uuid=None,
+    live_seasons=None,
+    cache_by_rating_key=None,
 ):
     """Classify every enabled artwork destination into one schedule state.
 
@@ -579,19 +645,17 @@ def artwork_schedule_summary(
         for item in items
         if not target_keys or str(getattr(item, "ratingKey", "")) in target_keys
     ]
-    cache_by_rating_key = _scoped_cache_by_rating_key(
-        cache,
-        candidates,
-        server_id=server_id,
-        library_uuid=library_uuid,
-    )
+    if cache_by_rating_key is None:
+        cache_by_rating_key = scoped_cache_by_rating_key(
+            cache, candidates, server_id=server_id, library_uuid=library_uuid
+        )
     planned_by_rating_key = {
         str(getattr(planned.item, "ratingKey", "")): planned
         for planned in planned_items
     }
     summary = {
         lane: dict.fromkeys(
-            ("destinations", "due", "required", "forced", "not_due"), 0
+            ("destinations", "due", "required", "forced", "not_due", "planned", "planned_unverified"), 0
         )
         for lane in ("poster", "background", "season_poster")
     }
@@ -601,6 +665,8 @@ def artwork_schedule_summary(
     def classify(lane, timestamp, days, selected):
         values = summary[lane]
         values["destinations"] += 1
+        if selected:
+            values["planned"] += 1
         if not timestamp:
             values["required"] += 1
         elif timestamp_due(timestamp, days, now=check_time):
@@ -642,11 +708,19 @@ def artwork_schedule_summary(
             cached_record, "season", get_image_upgrade_days(config, "season")
         )
         season_records, inventory_unknown = _season_destination_records(
-            item, cached_record
+            item, cached_record, (live_seasons or {}).get(rating_key)
         )
-        if inventory_unknown:
+        if inventory_unknown or ("season" in reasons and rating_key not in (live_seasons or {})):
             summary["season_poster"]["inventory_unknown"] += 1
-        for season_record in season_records:
+        numbers = (live_seasons or {}).get(rating_key)
+        limited = planned.premiere_seasons if planned is not None and numbers is not None else ()
+        if "season" in reasons and numbers is None:
+            summary["season_poster"]["planned_unverified"] += len(season_records)
+        for index, season_record in enumerate(season_records):
+            if limited and numbers[index] not in limited:
+                summary["season_poster"]["destinations"] += 1
+                summary["season_poster"]["not_due"] += 1
+                continue
             timestamp = None
             if season_record is not None:
                 timestamp = (
@@ -675,6 +749,7 @@ def metadata_schedule_summary(
     now=None,
     server_id=None,
     library_uuid=None,
+    cache_by_rating_key=None,
 ):
     """Classify each enabled metadata destination into one schedule state."""
     flags = feature_flags or {}
@@ -695,18 +770,17 @@ def metadata_schedule_summary(
         for item in items
         if not target_keys or str(getattr(item, "ratingKey", "")) in target_keys
     ]
-    cache_by_rating_key = _scoped_cache_by_rating_key(
-        cache,
-        candidates,
-        server_id=server_id,
-        library_uuid=library_uuid,
-    )
+    if cache_by_rating_key is None:
+        cache_by_rating_key = scoped_cache_by_rating_key(
+            cache, candidates, server_id=server_id, library_uuid=library_uuid
+        )
     planned_by_rating_key = {
         str(getattr(planned.item, "ratingKey", "")): planned
         for planned in planned_items
     }
     metadata_due_causes = {
         "metadata_pending_recheck",
+        "tmdb_periodic_verification",
         "plex_metadata_recheck",
         "tmdb_change_detected",
         "deferred_retry_due",
@@ -746,19 +820,6 @@ def metadata_schedule_summary(
     return summary
 
 
-def image_upgrade_due(cached, media_type, config, feature_flags=None, now=None):
-    """Return whether enabled artwork makes an unchanged item eligible."""
-    return bool(
-        image_upgrade_reasons(
-            cached,
-            media_type,
-            config,
-            feature_flags=feature_flags,
-            now=now,
-        )
-    )
-
-
 def enabled_work_reasons(media_type, feature_flags=None):
     flags = feature_flags or {}
     normalized_type = str(media_type or "").lower()
@@ -796,6 +857,7 @@ def plan_items(
     library_uuid=None,
     retry_rating_keys=None,
     change_rating_keys=None,
+    cache_by_rating_key=None,
 ):
     """Plan selected items without losing which operations made them eligible."""
     target_keys = {str(value) for value in (rating_keys or []) if str(value).strip()}
@@ -805,6 +867,7 @@ def plan_items(
     changed_keys = {
         str(value) for value in (change_rating_keys or []) if str(value).strip()
     }
+    due_episode_gaps = (config or {}).get("_episode_gap_due", ())
     candidates = [
         item
         for item in items
@@ -825,18 +888,16 @@ def plan_items(
             for item in candidates
         ]
 
-    cache_by_rating_key = _scoped_cache_by_rating_key(
-        cache,
-        candidates,
-        server_id=server_id,
-        library_uuid=library_uuid,
-    )
+    if cache_by_rating_key is None:
+        cache_by_rating_key = scoped_cache_by_rating_key(
+            cache, candidates, server_id=server_id, library_uuid=library_uuid
+        )
     planned = []
     for item in candidates:
         rating_key = str(getattr(item, "ratingKey", ""))
         updated_at = item_updated_at(item)
-        child_fingerprint = child_inventory_fingerprint(item)
         cached = cache_by_rating_key.get(rating_key)
+        child_fingerprint = child_inventory_fingerprint(item, config, cached)
         selection_causes = set()
         if rating_key in changed_keys:
             selection_causes.add("tmdb_change_detected")
@@ -847,7 +908,8 @@ def plan_items(
         else:
             if updated_at is None:
                 selection_causes.add("missing_plex_update_marker")
-            elif cached.get("plex_updated_at") != updated_at:
+            elif (cached.get("plex_updated_at") != updated_at
+                    and normalize_plex_updated_at(cached.get("plex_updated_at")) != updated_at):
                 selection_causes.add("plex_updated_at_changed")
             if cached.get("config_fingerprint") != fingerprint:
                 selection_causes.add("configuration_changed")
@@ -860,24 +922,35 @@ def plan_items(
                     if not cached.get("plex_child_fingerprint")
                     else "tv_child_inventory_changed"
                 )
-        if selection_causes:
-            reasons = enabled_work_reasons(
-                getattr(item, "type", None), feature_flags=feature_flags
-            )
+        change_work = (config or {}).get("_tmdb_change_work", {}).get(rating_key)
+        refine_change = selection_causes == {"tmdb_change_detected"} and bool(change_work)
+        media_type = getattr(item, "type", None)
+        if selection_causes and not refine_change:
+            reasons = enabled_work_reasons(media_type, feature_flags)
         else:
-            selection_causes = due_selection_causes(
-                cached,
-                getattr(item, "type", None),
-                config,
-                feature_flags=feature_flags,
-                now=now,
-            )
-            reasons = image_upgrade_reasons(
-                cached,
-                getattr(item, "type", None),
-                config,
-                feature_flags=feature_flags,
-                now=now,
+            due = due_selection_causes(cached, media_type, config, feature_flags, now)
+            reasons = _work_for_due_causes(due)
+            selection_causes.update(due)
+            if refine_change:
+                reasons.update(set(change_work) & enabled_work_reasons(media_type, feature_flags))
+                selection_causes.add("tmdb_scoped_change")
+        if rating_key in due_episode_gaps and "metadata" in enabled_work_reasons(media_type, feature_flags):
+            reasons.add("metadata")
+            selection_causes.add("episode_gap_retry_due")
+        repair_outputs = (config or {}).get("_managed_repairs", {}).get(rating_key, {})
+        lanes = {output.split()[0] for output in repair_outputs} & enabled_work_reasons(media_type, feature_flags)
+        if lanes:
+            reasons.update("repair_only_" + lane for lane in lanes - reasons)
+            reasons.update(lanes)
+            selection_causes.add("managed_poster_missing")
+        premiere_seasons = frozenset()
+        season_causes = selection_causes - {"tmdb_change_detected", "tmdb_scoped_change"} if refine_change else selection_causes
+        if "season_premiere_due" in season_causes and season_causes <= {
+            "season_premiere_due", "poster_refresh_due", "background_refresh_due",
+            "metadata_pending_recheck", "tmdb_periodic_verification", "plex_metadata_recheck",
+        }:
+            premiere_seasons = frozenset(
+                int(n) for n in premiere_due_seasons(cached, now or utc_now()) if str(n).isdigit()
             )
         if reasons:
             planned.append(
@@ -885,39 +958,7 @@ def plan_items(
                     item,
                     frozenset(reasons),
                     frozenset(selection_causes),
+                    premiere_seasons,
                 )
             )
     return planned
-
-
-def select_items(
-    items,
-    cache,
-    fingerprint,
-    full_scan=False,
-    rating_keys=None,
-    config=None,
-    feature_flags=None,
-    now=None,
-    server_id=None,
-    library_uuid=None,
-    retry_rating_keys=None,
-    change_rating_keys=None,
-):
-    return [
-        planned.item
-        for planned in plan_items(
-            items,
-            cache,
-            fingerprint,
-            full_scan=full_scan,
-            rating_keys=rating_keys,
-            config=config,
-            feature_flags=feature_flags,
-            now=now,
-            server_id=server_id,
-            library_uuid=library_uuid,
-            retry_rating_keys=retry_rating_keys,
-            change_rating_keys=change_rating_keys,
-        )
-    ]

@@ -65,17 +65,6 @@ def atomic_replace_file(source, destination, new_file_mode=DEFAULT_FILE_MODE):
     _fsync_directory(destination.parent)
 
 
-def read_json_with_backup(path, default=None):
-    """Read JSON and transparently recover from its last known-good backup."""
-    path = Path(path)
-    for candidate in (path, backup_path_for(path)):
-        try:
-            return json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-            continue
-    return default
-
-
 def atomic_write_yaml(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

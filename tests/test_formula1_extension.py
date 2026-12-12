@@ -62,7 +62,6 @@ from extensions.formula1.inventory import (
     canonical_event,
     canonical_program,
     discover_formula1_inventory,
-    event_matches_schedule,
     match_event_to_schedule,
     parse_episode_filename,
 )
@@ -135,6 +134,9 @@ class Show:
 
 class Section:
     type = "show"
+    uuid = "f1-library"
+    class _server:
+        machineIdentifier = "f1-server"
 
     def __init__(self, title, shows):
         self.title = title
@@ -402,8 +404,8 @@ def test_event_schedule_match_and_unknown_program_warning(
     tmp_path, core, schedule_payload
 ):
     race = parse_schedule(schedule_payload, 2026)[0]
-    assert event_matches_schedule("Australia Grand Prix", race)
-    assert not event_matches_schedule("Bahrain Grand Prix", race)
+    assert match_event_to_schedule("Australia Grand Prix", race).accepted
+    assert not match_event_to_schedule("Bahrain Grand Prix", race).accepted
     media = tmp_path / "S01E01 - Australia Grand Prix - Studio.Special.mkv"
     section = Section("Formula 1", [Show("F1 2026", [Season(1, [Episode(1, media)])])])
     config = load_formula1_config(core, tmp_path / "config")
@@ -592,7 +594,7 @@ def test_inventory_ignores_non_race_season_and_all_ambiguous_duplicates(tmp_path
         [
             Show("F1 2026", [Season(0, [Episode(1, path)]), Season(1, [Episode(1, path)])]),
             Show("Formula 1 2026", [Season(1, [Episode(1, duplicate)])], key="show2"),
-            Show("No year", []),
+            Show("Championship", []),
         ],
     )
     result = asyncio.run(
@@ -627,7 +629,7 @@ def test_inventory_reports_invalid_paths_and_uses_plex_fallbacks(tmp_path):
         "Formula 1",
         [
             Show(
-                "Championship",
+                "F1 2026",
                 [
                     Season(-1, []),
                     Season(0, [Episode(1, tmp_path / "ignored.mkv")]),
@@ -1516,7 +1518,8 @@ def test_issue_report_and_empty_runner(tmp_path, core):
 
 def test_runner_end_to_end_isolated_outputs(tmp_path, core, schedule_payload):
     media = tmp_path / "S01E01 - Australia Grand Prix - Race.mkv"
-    section = Section("Formula 1", [Show("F1 2026", [Season(1, [Episode(1, media)])])])
+    section = Section("Sports", [Show("F1 2026", [Season(1, [Episode(1, media)])]),
+                                Show("MotoGP 2027", [Season(1, [Episode(1, media)])], key="other-sport")])
     session = Session(schedule_payload, '<svg><path d="M0 0 L100 0 L100 100 Z"/></svg>')
     logger = logging.getLogger("formula1-end-to-end")
     summary = asyncio.run(
@@ -1524,6 +1527,7 @@ def test_runner_end_to_end_isolated_outputs(tmp_path, core, schedule_payload):
             [section], core, session, logger, base_config_dir=tmp_path / "config"
         )
     )
+    assert not (tmp_path / "kometa/metadata/formula1_2027.yml").exists()
     assert summary["episodes"] == 1
     assert summary["artwork_created"] == 1
     metadata_path = tmp_path / "kometa/metadata/formula1_2026.yml"
@@ -1832,7 +1836,11 @@ def test_runner_adoption_dry_run_disabled_outputs_and_failure(tmp_path, core, sc
         )
 
 
-def test_runner_cleanup_removes_only_owned_unchanged_round(tmp_path, core, schedule_payload):
+@pytest.mark.parametrize("whole_year", [False, True])
+def test_runner_cleanup_removes_only_owned_unchanged_round(tmp_path, core, schedule_payload, monkeypatch, whole_year):
+    from datetime import datetime, timezone
+    monkeypatch.setattr("extensions.formula1.championship_cleanup.utc_now",
+                        lambda: datetime(2028, 1, 1, tzinfo=timezone.utc))
     media = tmp_path / "S01E01 - Australia Grand Prix - Race.mkv"
     populated = Section("Formula 1", [Show("F1 2026", [Season(1, [Episode(1, media)])])])
     empty = Section("Formula 1", [])
@@ -1865,12 +1873,36 @@ def test_runner_cleanup_removes_only_owned_unchanged_round(tmp_path, core, sched
         __import__("hashlib").sha256(episode_poster.read_bytes()).hexdigest(),
     )
     state.close()
+    # A Plex show with an empty episode list is still a present championship.
+    registered = Section("Formula 1", [Show("F1 2026", [])])
+    for section, settings in [(registered, core), (empty, {**core, "_execution": {"targeted": True}})]:
+        result = asyncio.run(run_formula1_extension(
+            [section], settings, session, logging.getLogger("protected"), base_config_dir=base
+        ))
+        assert result["cleanup_removed"] == 0 and episode_poster.exists()
+    if not whole_year:
+        # A new round remains available after the first was removed.
+        races = schedule_payload["MRData"]["RaceTable"]["Races"]
+        races.append({**races[0], "round": "2"})
+        state = Formula1State(private / "cache/formula1.sqlite3")
+        state.connection.execute("DELETE FROM provider_cache")
+        state.connection.commit()
+        state.close()
+        second = tmp_path / "S02E01 - Australia Grand Prix - Race.mkv"
+        empty = Section("Formula 1", [Show("F1 2026", [Season(2, [Episode(1, second)])])])
     cleaned = asyncio.run(
         run_formula1_extension(
             [empty], core, session, logging.getLogger("cleanup-empty"), base_config_dir=base
         )
     )
-    assert cleaned["cleanup_removed"] == 2
+    if whole_year:
+        assert cleaned["cleanup_removed"] == 0 and episode_poster.exists()
+        token = next(e[-1]["token"] for e in reversed(core["_native_observations"]) if e[2] == "championship_drop" and not e[3])
+        core["_execution"] = {"full_scan": True, "accept_inventory_drop": token}
+        cleaned = asyncio.run(run_formula1_extension(
+            [empty], core, session, logging.getLogger("accepted"), base_config_dir=base))
+    assert cleaned["cleanup_removed"] == (3 if whole_year else 2)
+    assert (tmp_path / "kometa/metadata/formula1_2026.yml").exists() == (not whole_year)
     assert not poster.exists()
     assert not episode_poster.exists()
 
@@ -1882,7 +1914,7 @@ def test_runner_rejects_duplicate_year_before_outputs(tmp_path, core, schedule_p
         "Formula 1",
         [
             Show("F1 2026", [Season(1, [Episode(1, first)])], key="show-a"),
-            Show("Formula 2026", [Season(1, [Episode(2, second)])], key="show-b"),
+            Show("Formula One 2026", [Season(1, [Episode(2, second)])], key="show-b"),
         ],
     )
     with pytest.raises(RuntimeError, match="One Plex show per Formula 1 championship year"):
@@ -2388,6 +2420,11 @@ def test_main_orchestrator_hands_formula_library_to_extension(tmp_path, monkeypa
         lambda *_args, **_kwargs: ([], [section]),
     )
 
+    async def unexpected_core_canary(*args, **kwargs):
+        pytest.fail("An extension-only selection must leave core build qualification untouched")
+
+    monkeypatch.setattr(metafusion, "run_upgrade_canary", unexpected_core_canary)
+
     async def extension(*_args, **_kwargs):
         if outcome == "failure":
             raise RuntimeError("extension failed")
@@ -2469,3 +2506,202 @@ def test_formula1_operator_guide_covers_the_private_runtime_contract():
             image.verify()
         with Image.open(path) as image:
             assert image.size == dimensions
+
+
+def test_whole_year_retirement_guards_and_restarts(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from extensions.formula1.championship_cleanup import (
+        reconcile_championships,
+        remember_championship,
+        section_identity,
+    )
+    from helper.io import sha256_file
+
+    path = tmp_path / "db"
+    state = Formula1State(path)
+    config = {"paths": {k: tmp_path / k for k in ("metadata", "assets", "show_assets")},
+              "dry_run": False, "cleanup": {"enabled": True, "confirmation_scans": 2, "grace_hours": 48}}
+    for root in config["paths"].values():
+        root.mkdir()
+    year = 2024
+    now = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    meta = config["paths"]["metadata"]
+    yaml_path = meta / "formula1_2024.yml"
+    yaml_path.write_text("original")
+    scope = '["server","library"]'
+    issues = []
+    def scan(days, *, years=(), keys=(), library=scope):
+        return reconcile_championships(state, config, library, years, keys, issues, now=now + timedelta(days=days))
+    assert section_identity([]) is None
+    remember_championship(state, year, scope, "10", meta, sha256_file(yaml_path))
+    remember_championship(state, 2027, scope, "11", meta, None)
+    assert scan(0, library="other") == 0
+    assert scan(0) == scan(1) == 0
+    assert scan(2, keys=["10"]) == 0
+    assert scan(3) == 0
+    state.close()
+    state = Formula1State(path)
+    yaml_path.write_text("edited")
+    assert scan(5) == 0 and "edited YAML" in issues[-1]
+    yaml_path.write_text("original")
+    folder = config["paths"]["show_assets"] / "2024" / "round-01"
+    folder.mkdir(parents=True)
+    poster, bg = folder / "poster.png", folder / "background.png"
+    poster.write_bytes(b"poster")
+    bg.write_bytes(b"background")
+    checks = {"poster": sha256_file(poster), "background": sha256_file(bg)}
+    state.save_show_rotation("show:2024", 2024, 1, "team", {"generated_checksums": checks},
+                             poster, checks["poster"], bg, checks["background"])
+    other = tmp_path / "media.mkv"
+    other.write_text("external")
+    state.save_artwork("2024:r02", other, "a", sha256_file(other))
+    state.save_artwork("2024:r01", config["paths"]["assets"] / "2024" / "missing.png", "b", "absent")
+    bg.write_text("user edit")
+    state.close()
+    state = Formula1State(":memory:")
+    state.load_preview(path)
+    config["dry_run"] = True
+    assert scan(6) == 2 and poster.exists() and yaml_path.exists()
+    state.close()
+    state = Formula1State(path)
+    config["dry_run"] = False
+    assert scan(6) == 2
+    assert scan(7) == 0
+    assert not poster.exists() and not yaml_path.exists()
+    assert bg.read_text() == "user edit" and other.exists()
+    assert state.connection.execute("SELECT count(*) FROM cleanup_history").fetchone()[0] == 1
+    state.close()
+
+
+def test_cleanup_configuration_requires_an_explicit_boolean(tmp_path, core):
+    private = tmp_path / "formula1"
+    private.mkdir()
+    active = private / "formula1.yml"
+    active.write_text('cleanup: {enabled: "false"}')
+    assert load_formula1_config(core, tmp_path, dry_run=True)["cleanup"]["enabled"] is False
+    active.write_text('cleanup: {enabled: maybe}')
+    with pytest.raises(Formula1ConfigError, match=r"cleanup\.enabled"):
+        load_formula1_config(core, tmp_path, dry_run=True)
+
+
+def test_championship_application_findings_use_plex_identity(monkeypatch, tmp_path, core):
+    async def verified(*args):
+        return [
+            {"season_year": 2025, "plex_rating_key": "9", "status": "pending", "artwork_remaining": 2},
+            {"season_year": 2026, "plex_rating_key": "10", "status": "partial"},
+        ], None
+    monkeypatch.setattr("extensions.formula1.runner.verify_due_applications", verified)
+    summary = asyncio.run(run_formula1_extension([Section("Formula 1",[])], core, Session({},""),
+                                                 logging.getLogger("findings"), base_config_dir=tmp_path))
+    assert summary["verification_partial"] == 1
+    assert summary["verification_artwork_pending"] == 2
+    [(subject, operation, status, recovered, evidence)] = [
+        observation for observation in core["_native_observations"]
+        if observation[1] == "application/championship"
+    ]
+    assert (operation,status,recovered,evidence["year"]) == ("application/championship","partial",False,2026)
+    assert subject["rating_key"]=="10"
+
+
+def test_landscape_episode_card_is_verified_from_plex_thumb(tmp_path, core, monkeypatch):
+    config = load_formula1_config(core, tmp_path / "config")
+    card = tmp_path / "episode.png"
+    Image.linear_gradient("L").resize((1920, 1080)).save(card)
+    plex_item = SimpleNamespace(episodes=lambda: [SimpleNamespace(index=1, thumb="/episode-thumb")], index=1)
+    show = SimpleNamespace(seasons=lambda: [plex_item])
+
+    async def download(_config, selected, _session):
+        assert selected == "/episode-thumb"
+        return card.read_bytes(), None
+
+    monkeypatch.setattr(formula1_verification_module, "_download_plex_image", download)
+    result = asyncio.run(_verify_artwork(show, {
+        "child_key": "episode:1:1", "asset_type": "poster", "destination": str(card),
+    }, core, config, None))
+    assert result["status"] == "selected" and result["exact_match"]
+
+
+def test_artwork_verification_resumes_and_checks_new_outputs_first(tmp_path, core, monkeypatch):
+    from extensions.formula1.inventory import Formula1Show
+
+    config = load_formula1_config(core, tmp_path / "config")
+    clock = datetime(2026, 12, 4, 10, tzinfo=timezone.utc)
+    plex_show = Show("F1 2026", [])
+    show = Formula1Show(2026, "F1 2026", plex_show.ratingKey, [], plex_item=plex_show)
+    monkeypatch.setattr(formula1_verification_module, "ARTWORK_CHECK_LIMIT", 1)
+    monkeypatch.setattr(formula1_verification_module, "utc_now", lambda: clock)
+    monkeypatch.setattr(formula1_state_module, "utc_now", lambda: clock)
+    checks = []
+
+    def expected(number):
+        return {"child_key": f"episode:1:{number}", "asset_type": "poster", "destination": str(number)}
+
+    async def verify(_show, item, *_args, **_kwargs):
+        checks.append(item["destination"])
+        if item["destination"] == "2":
+            raise RuntimeError("failed verification")
+        return {**item, "status": "selected"}
+
+    monkeypatch.setattr(formula1_verification_module, "_verify_artwork", verify)
+    monkeypatch.setattr(formula1_verification_module, "compare_kometa_entry", lambda *_: {"status": "applied"})
+    path = config["paths"]["database"]
+    state = Formula1State(path)
+
+    def run(run_id):
+        return asyncio.run(verify_due_applications(
+            state, [show], config, core, None, run_id, logging.getLogger("verification"),
+        ))[0][0]
+
+    try:
+        state.queue_application_verification(
+            show.year, show.plex_rating_key, {"metadata": {}, "artwork": [expected(1), expected(2), expected(3)]}, 0,
+        )
+        assert run("first")["artwork_remaining"] == 2
+        state.close()
+        state = Formula1State(path)
+        state.queue_application_verification(
+            show.year, show.plex_rating_key, {"metadata": {}, "artwork": [expected(4)]}, 1,
+        )
+        assert run("before-delay")["metadata"]["status"] == "pending"
+        clock += timedelta(hours=1)
+        assert run("new-first")["artwork_remaining"] == 1
+        final = run("last")
+        assert checks == ["1", "2", "4", "3"]
+        assert final["status"] == "partial" and final["artwork_unmatched"] == 1
+        assert state.due_application_verifications() == []
+    finally:
+        state.close()
+
+
+def test_artwork_timeout_retries_without_blocking_other_images(tmp_path, core, monkeypatch):
+    from extensions.formula1.inventory import Formula1Show
+
+    config = load_formula1_config(core, tmp_path / "config")
+    plex_show = Show("F1 2026", [])
+    show = Formula1Show(2026, "F1 2026", plex_show.ratingKey, [], plex_item=plex_show)
+    monkeypatch.setattr(formula1_verification_module, "ARTWORK_CHECK_SECONDS", 0.1)
+    monkeypatch.setattr(formula1_verification_module, "compare_kometa_entry", lambda *_: {"status": "applied"})
+
+    async def verify(_show, item, *_args, **_kwargs):
+        if item["asset_type"] == "poster":
+            raise TimeoutError
+        return {**item, "status": "selected"}
+
+    monkeypatch.setattr(formula1_verification_module, "_verify_artwork", verify)
+    state = Formula1State(config["paths"]["database"])
+    try:
+        state.queue_application_verification(
+            show.year, show.plex_rating_key, {"metadata": {}, "artwork": [
+                {"asset_type": "poster", "destination": "poster.png"},
+                {"asset_type": "background", "destination": "background.png"},
+            ]}, 0,
+        )
+        for index in range(2):
+            records, _ = asyncio.run(verify_due_applications(
+                state, [show], config, core, None, f"timeout-{index}", logging.getLogger("verification"),
+            ))
+            assert records[0]["status"] == ("pending" if not index else "partial")
+        assert [item["status"] for item in records[0]["artwork"]] == ["selected", "unverifiable"]
+    finally:
+        state.close()

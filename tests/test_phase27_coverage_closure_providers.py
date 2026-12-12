@@ -156,6 +156,7 @@ def test_tmdb_cache_miss_authorization_season_404_and_circuit(monkeypatch):
     monkeypatch.setattr(tmdb, "tmdb_response_cache", cache)
     monkeypatch.setattr(tmdb, "runtime_slot", slot)
     config = _tmdb_config()
+    config["_provider_shapes"] = {}
     assert asyncio.run(
         tmdb.tmdb_api_request(
             config,

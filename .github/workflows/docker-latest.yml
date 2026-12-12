@@ -241,8 +241,14 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      - name: Install runtime dependencies
-        run: python -m pip install --require-hashes -r requirements.txt
+      - name: Install regression test dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.txt
+
+      - name: Replay incremental work and readback request budgets
+        run: python -m pytest -q tests/test_incremental_work_budget.py
+
+      - name: Replay provider failures and interrupted metadata recovery
+        run: python -m pytest -q tests/test_provider_recovery_replay.py
 
       - name: Measure the representative large-library workload
         run: |
@@ -294,16 +300,33 @@ jobs:
             "metafusion-ci:${GITHUB_SHA}" \
             python -c 'import os; from pathlib import Path; assert (os.getuid(), os.getgid()) == (99, 100); reports = Path("/config/reports"); assert reports.is_dir(); assert (reports.stat().st_uid, reports.stat().st_gid) == (99, 100); target = Path("/config/.ci-write-test"); target.write_text("ok", encoding="utf-8"); status = target.stat(); assert (status.st_uid, status.st_gid) == (99, 100)'
 
-      - name: Verify cross-owner Kometa output locking
+      - name: Verify standalone Kometa startup and private job locking on Unraid
         run: |
           root="$(mktemp -d)"
           chmod 755 "$root"
-          sudo install -d -m 0775 -o 0 -g 100 "$root/.metafusion"
-          sudo install -m 0664 -o 0 -g 100 /dev/null "$root/.metafusion/output.lock"
-          docker run --rm --user 99:100 --entrypoint python \
-            --volume "${root}:/kometa" "metafusion-ci:${GITHUB_SHA}" \
-            -c 'from helper.kometa_coordination import acquire_kometa_output_lock; acquire_kometa_output_lock({"settings": {"mode": "kometa", "path": "/kometa"}}).release()'
-          test "$(stat -c '%u:%g:%a' "$root/.metafusion/output.lock")" = "0:100:664"
+          sudo install -d -m 0775 -o 99 -g 100 "$root/config" "$root/kometa/.metafusion"
+          sudo install -m 0664 -o 0 -g 100 /dev/null "$root/config/.metafusion-run.lock"
+          sudo install -m 0000 -o 0 -g 0 /dev/null "$root/kometa/.metafusion/output.lock"
+          docker run --rm -i --user 99:100 --entrypoint python \
+            --volume "${root}/config:/config" --volume "${root}/kometa:/kometa:ro" "metafusion-ci:${GITHUB_SHA}" - <<'PYTHON'
+          import logging
+          from unittest.mock import patch
+          import metafusion
+          from helper.runtime import JobRunLock
+          from pathlib import Path
+          probe = RuntimeError("private job lock acquired")
+          with patch.object(metafusion, "begin_cache_session", side_effect=probe):
+              try:
+                  metafusion.run_metafusion_job({"settings": {"mode": "kometa", "path": "/kometa"}}, logging.getLogger())
+              except RuntimeError as error:
+                  assert error is probe
+              else:
+                  raise AssertionError("Kometa-mode startup stopped before cache initialization")
+          with JobRunLock(Path("/config/.metafusion-run.lock")):
+              pass
+          PYTHON
+          test "$(stat -c '%u:%g:%a' "$root/config/.metafusion-run.lock")" = "0:100:664"
+          test "$(stat -c '%u:%g:%a' "$root/kometa/.metafusion/output.lock")" = "0:0:0"
 
       - name: Exercise environment-only read-only scheduler lifecycle
         run: |

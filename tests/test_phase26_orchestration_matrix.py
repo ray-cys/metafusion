@@ -322,7 +322,10 @@ def test_metafusion_incremental_cleanup_skip_and_missing_kometa_output(
     config = _config(tmp_path)
     config["settings"]["mode"] = "kometa"
     config["_library_discovery_auto"] = auto_discovery
+    config["_run_selection"] = {}
     asyncio.run(metafusion.metafusion_main(config, logging.getLogger("incremental")))
+    assert config["_run_selection_libraries"] == ["Movies"]
+    assert config["_run_selection_extensions"] == []
     reason = config["_cleanup_result"].skipped_reason
     if auto_discovery:
         assert reason.startswith("previously discovered")
@@ -408,7 +411,7 @@ def _patch_job_services(monkeypatch, tmp_path, *, fail_job=None):
             raise fail_job
 
     monkeypatch.setattr(metafusion, "metafusion_main", job)
-    monkeypatch.setattr(metafusion, "finish_plex_metadata_run", lambda _config: tmp_path / "plex.txt")
+    monkeypatch.setattr(metafusion, "finish_plex_metadata_run", lambda _config, **kwargs: tmp_path / "plex.txt")
     monkeypatch.setattr(
         metafusion, "write_dashboard_report", lambda **_kwargs: tmp_path / "dashboard.html"
     )
@@ -513,8 +516,12 @@ def test_run_job_handles_busy_lock_initialization_cancel_and_report_failures(
     assert metafusion.run_metafusion_job(config, logging.getLogger("report")) is False
 
 
-def test_run_job_degrades_optional_reports_and_maintenance(monkeypatch, tmp_path):
+def test_run_job_degrades_optional_reports_and_maintenance(monkeypatch, tmp_path, caplog):
     _patch_job_services(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        metafusion, "record_run_selection",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("selection report")),
+    )
     config = {
         "settings": {"mode": "plex", "dry_run": False},
         "plex": {},
@@ -543,12 +550,13 @@ def test_run_job_degrades_optional_reports_and_maintenance(monkeypatch, tmp_path
         lambda _records: (_ for _ in ()).throw(sqlite3.OperationalError("busy")),
     )
     assert metafusion.run_metafusion_job(config, logging.getLogger("degraded")) is True
+    assert "Unable to record run selection" in caplog.text
 
     _patch_job_services(monkeypatch, tmp_path)
     monkeypatch.setattr(
         metafusion,
         "finish_plex_metadata_run",
-        lambda _config: (_ for _ in ()).throw(OSError("plex report")),
+        lambda _config, **kwargs: (_ for _ in ()).throw(OSError("plex report")),
     )
     assert metafusion.run_metafusion_job(config, logging.getLogger("plex-report")) is False
 
@@ -684,16 +692,22 @@ def test_plex_artwork_verification_connector_boundary(monkeypatch):
     assert result == {"verified": 1}
 
 
+@pytest.mark.parametrize("sparse", [False, True])
 def test_metafusion_change_feed_canary_and_performance_success(
-    monkeypatch, tmp_path, caplog
+    monkeypatch, tmp_path, caplog, sparse
 ):
-    section = _Section(items=[_item()])
+    section = _Section(items=[_item(), _item("11")] if sparse else [_item()])
+    if sparse:
+        for item in section._items:
+            item.updatedAt = "marker"
+        section._server = SimpleNamespace(fetchItems=lambda keys, **_: [i for i in section._items if int(i.ratingKey) in keys])
+    records = [metafusion.plex_inventory_record(item) for item in section._items] if sparse else [_record()]
     _patch_runtime(
         monkeypatch,
         [section],
         ["Movies"],
         [{"title": "Movies", "type": "movie"}],
-        inventory={"Movies": [_record()]},
+        inventory={"Movies": records},
     )
     monkeypatch.setattr(
         metafusion,
@@ -731,6 +745,7 @@ def test_metafusion_change_feed_canary_and_performance_success(
             "changed_ids": {"movie": ["100"], "tv": []},
             "pages": {"movie": 1, "tv": 0},
             "selected_items": {"movie": 1, "tv": 0},
+            "probe_outcomes": {"incomplete": 1},
         }
 
     durations = []
@@ -748,6 +763,10 @@ def test_metafusion_change_feed_canary_and_performance_success(
     )
 
     async def process(**kwargs):
+        if sparse:
+            hydrated, fallback = await kwargs["hydrate_planned_items"](kwargs["all_items"][:1])
+            assert hydrated == section._items[:1] and fallback is None
+        assert kwargs["config"]["_tmdb_refresh_ids"] == {"movie": frozenset({"100"}), "tv": frozenset()}
         kwargs["metadata_summaries"]["Movies"] = {
             "total_items": 1,
             "library_summary": {"item_failures": 0},
@@ -760,26 +779,30 @@ def test_metafusion_change_feed_canary_and_performance_success(
         asyncio.run(metafusion.metafusion_main(config, logging.getLogger("change-success")))
     assert config["_tmdb_change_summary"]["rating_keys"] == {"Movies": ["10"]}
     assert "Selected Plex items: Movies: 1, TV Shows: 0" in caplog.text
+    assert "Incomplete: 1" in caplog.text
     assert config["_upgrade_canary_result"]["samples"]
     assert {name for name, _value in durations} >= {
-        "plex_inventory",
+        "plex_discovery_inventory",
+        "plex_processing_inventory",
+        "tmdb_change_feed",
         "library_processing",
     }
 
 
-def test_output_lock_released_after_cache_initialization_failure(monkeypatch, tmp_path):
-    from helper.kometa_coordination import acquire_kometa_output_lock
+def test_private_lock_released_after_cache_initialization_failure(monkeypatch, tmp_path):
+    from helper.runtime import JobRunLock
     _patch_job_services(monkeypatch, tmp_path)
     config = {"settings": {"mode": "kometa", "path": str(tmp_path / "output")}, "plex": {}, "tmdb": {}}
     monkeypatch.setattr(metafusion, "begin_tmdb_cache", lambda _config: (_ for _ in ()).throw(RuntimeError("cache init")))
     with pytest.raises(RuntimeError, match="cache init"):
         metafusion.run_metafusion_job(config, logging.getLogger("output-lock-init"))
-    # The output lock must be reusable even though no normal run finalized.
-    lock = acquire_kometa_output_lock(config)
-    lock.release()
+    assert not (tmp_path / "output" / ".metafusion" / "output.lock").exists()
+    with JobRunLock(tmp_path / ".metafusion-run.lock"):
+        pass
 
 
 def test_tv_library_audit_integrates_order_and_inventory_guard(monkeypatch, tmp_path):
+    monkeypatch.setattr("helper.state_db.STATE_DATABASE", tmp_path / "meta_db")
     show = _Section("Shows", "show", [_item("20", "show")])
     _patch_runtime(monkeypatch, [show], ["Shows"], [{"title": "Shows", "type": "show"}],
                    inventory={"Shows": [_record("20", "tv")]})
@@ -817,3 +840,63 @@ def test_large_inventory_loss_processes_visible_but_excludes_cleanup(monkeypatch
     assert processed == ["10"]
     assert config["_held_inventory_scopes"] == {"server|uuid-Movies"}
     assert "Deferred" in config["_cleanup_scopes"]["movie"]
+
+
+def test_hydrate_only_selected_and_fall_back_to_full_inventory(monkeypatch, caplog):
+    from helper.plex import plex_inventory_record, plex_planning_item
+
+    originals = [SimpleNamespace(ratingKey=str(n), title=f"Title {n}", type="movie", updatedAt="marker")
+                 for n in range(1, 5)]
+    records = {item.ratingKey: plex_inventory_record(item) for item in originals}
+    section = SimpleNamespace(title="Movies")
+    hydrated = []
+    full_reads = []
+
+    async def fetch_selected(_section, keys, _runtime):
+        hydrated.append(keys)
+        return [originals[int(key) - 1] for key in keys]
+
+    async def fetch_full(*_args, **_kwargs):
+        full_reads.append(True)
+        return originals
+
+    monkeypatch.setattr(metafusion, "load_selected_plex_items", fetch_selected)
+    monkeypatch.setattr(metafusion, "timed_plex_inventory", fetch_full)
+    monkeypatch.setattr(metafusion, "tracker_for", lambda _config: None)
+    planned = [plex_planning_item(records["2"])]
+    assert asyncio.run(metafusion.hydrate_incremental_inventory({}, section, {}, records, planned)) == ([originals[1]], None)
+    assert hydrated == [["2"]] and not full_reads
+    originals[1].updatedAt = "changed"
+    assert asyncio.run(metafusion.hydrate_incremental_inventory({}, section, {}, records, planned)) == ([], originals)
+    assert full_reads == [True]
+    assert asyncio.run(metafusion.hydrate_incremental_inventory({}, section, {}, records, originals)) == ([], originals)
+    assert len(hydrated) == 2 and len(full_reads) == 2
+
+    async def fail_fetch(*_args):
+        raise RuntimeError("short response")
+
+    monkeypatch.setattr(metafusion, "load_selected_plex_items", fail_fetch)
+    with caplog.at_level(logging.DEBUG):
+        assert asyncio.run(metafusion.hydrate_incremental_inventory({}, section, {}, records, planned)) == ([], originals)
+    assert "needs a full retry" in caplog.text
+
+
+def test_scheduled_inventory_failure_records_adaptive_observation(monkeypatch, tmp_path):
+    section = _Section(items=[_item()])
+    _patch_runtime(monkeypatch, [section], ["Movies"], [{"title": "Movies", "type": "movie"}])
+    cfg = _config(tmp_path)
+    cfg["_scheduled_slot"] = "03:35"
+
+    async def fail(*_args, **_kwargs):
+        raise RuntimeError("Plex discovery unavailable")
+
+    observations = []
+    def observe(scope, records):
+        assert not records
+        return SimpleNamespace(missing=[], finish=lambda **kwargs: observations.append(kwargs["success"]))
+
+    monkeypatch.setattr(metafusion, "load_plex_library_inventory", fail)
+    monkeypatch.setattr(metafusion, "LibraryObservation", observe)
+    with pytest.raises(RuntimeError, match="Plex discovery unavailable"):
+        asyncio.run(metafusion.metafusion_main(cfg, logging.getLogger("discovery-failure")))
+    assert observations == [False]

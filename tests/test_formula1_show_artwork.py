@@ -55,6 +55,7 @@ from extensions.formula1.show_artwork import (
     EPISODE_RENDERER_VERSION,
     SHOW_RENDERER_VERSION,
     _adaptive_showcase_crop,
+    _asset_integrity,
     _asset_reference,
     _background_candidate_order,
     _background_fallback_retry_due,
@@ -70,7 +71,6 @@ from extensions.formula1.show_artwork import (
     _episode_text_side,
     _episode_title_layout,
     _existing_episode_outputs,
-    _grade_photo,
     _managed_episode_action,
     _pair_integrity,
     _poster_photo_profile,
@@ -2092,16 +2092,9 @@ def test_episode_concept_a_renders_right_aligned_copy(
         assert image.info["MetaFusion design"] == "cinematic-broadcast-minimal-v4"
 
 
-def test_photo_grade_compresses_bright_background_and_episode_ownership(
+def test_episode_artwork_ownership(
     tmp_path, config, show, race
 ):
-    bright = Image.new("RGB", (1600, 900), (250, 245, 235))
-    draw = ImageDraw.Draw(bright)
-    draw.rectangle((700, 350, 1450, 720), fill=(220, 20, 45))
-    graded = _grade_photo(bright, (1280, 720), centering=(0.62, 0.5), strong=True)
-    assert sum(graded.getpixel((100, 100))) < sum(bright.getpixel((100, 100))) * 0.8
-    assert graded.getpixel((1000, 450))[0] > graded.getpixel((1000, 450))[1] * 2
-
     state = Formula1State(config["paths"]["database"])
     destination = tmp_path / "episode.png"
     fingerprint = _episode_fingerprint(
@@ -2136,10 +2129,9 @@ def test_photo_grade_compresses_bright_background_and_episode_ownership(
 def test_show_poster_grade_adapts_exposure_without_clipping_team_colours():
     dark = Image.new("RGB", (1600, 900), (36, 38, 42))
     ImageDraw.Draw(dark).rectangle((650, 300, 1450, 720), fill=(78, 12, 20))
-    legacy_dark = _grade_photo(dark, (1280, 720), contain=True)
     showcased_dark = _poster_showcase_grade(dark, (1280, 720))
     assert sum(showcased_dark.getpixel((900, 450))) > sum(
-        legacy_dark.getpixel((900, 450))
+        dark.getpixel((1125, 562))
     ) * 1.35
     assert showcased_dark.getpixel((900, 450))[0] > (
         showcased_dark.getpixel((900, 450))[1] * 3
@@ -2316,7 +2308,10 @@ def test_race_triggered_rotation_state_restore_manual_and_attribution(
         / "2026/round-01/episodes/episode-01.png"
     ).is_file()
     current = state.show_rotation("show:2026")
-    assert _pair_integrity(current) == "managed"
+    assert _pair_integrity(
+        _asset_integrity(current["poster_destination"], current["poster_checksum"]),
+        _asset_integrity(current["background_destination"], current["background_checksum"]),
+    ) == "managed"
     assert current["source"]["candidate"]["constructor_id"] == "alpine"
     assert "race car" in current["source"]["background_candidate"]["title"]
     assert first.background_vehicle and "race car" in first.background_vehicle
@@ -2349,11 +2344,18 @@ def test_race_triggered_rotation_state_restore_manual_and_attribution(
             raise RuntimeError("offline")
 
         patch.setattr(show_artwork_module, "acquire_candidate_image", unavailable)
-        unavailable_result = asyncio.run(
+        cached = asyncio.run(
             run_show_artwork_rotation(
-                session, state, config, show, race, None, logging.getLogger("unavailable")
+                session, state, config, show, race, "M0 0 L100 100", logging.getLogger("unchanged")
             )
         )
+        unavailable_result = asyncio.run(
+            run_show_artwork_rotation(
+                session, state, config, show, race, "M0 0 L20 20", logging.getLogger("unavailable")
+            )
+        )
+    assert cached.episode_source_skipped and cached.issue is None
+    assert cached.episode_actions == {1: "unchanged"}
     assert unavailable_result.action == "unchanged"
     assert "source unavailable" in unavailable_result.issue
 
@@ -2389,7 +2391,10 @@ def test_race_triggered_rotation_state_restore_manual_and_attribution(
     assert len(state.show_rotation_history()) == 2
     current = state.show_rotation("show:2026")
     Path(current["poster_destination"]).write_bytes(b"manual")
-    assert _pair_integrity(current) == "manual"
+    assert _pair_integrity(
+        _asset_integrity(current["poster_destination"], current["poster_checksum"]),
+        _asset_integrity(current["background_destination"], current["background_checksum"]),
+    ) == "manual"
     third_race = RaceData(**{**race.__dict__, "round_number": 3, "name": "Japanese Grand Prix"})
     preserved = asyncio.run(
         run_show_artwork_rotation(
@@ -2466,6 +2471,13 @@ def test_historical_episode_rounds_receive_persistent_distinct_sources(
     )
     assert repeat.constructor == "Ferrari"
     assert repeat.actions == {1: "unchanged"}
+    assert repeat.source_skipped
+    assert asyncio.run(
+        reconcile_episode_round_artwork(
+            session, state, config, show, second_race, "M0 0 L20 20", logging.getLogger("round-two-cached"),
+        )
+    ).source_skipped
+    assert state.episode_checksum_reuses == 1
 
     destination = (
         config["paths"]["assets"]
@@ -2484,7 +2496,17 @@ def test_historical_episode_rounds_receive_persistent_distinct_sources(
         )
     )
     assert manual.actions == {1: "preserve-manual"}
+    assert manual.source_skipped
     assert destination.read_bytes() == b"manual episode card"
+    destination.unlink()
+    recreated = asyncio.run(
+        reconcile_episode_round_artwork(
+            session, state, config, show, second_race, "M0 0 L30 30", logging.getLogger("round-two-missing"),
+        )
+    )
+    assert recreated.actions == {1: "create"}
+    assert not recreated.source_skipped
+    assert destination.is_file()
     state.close()
 
 
@@ -2924,3 +2946,114 @@ def test_show_artwork_configuration_is_strict(tmp_path, core, document, message)
     (private / "formula1.yml").write_text(document, encoding="utf-8")
     with pytest.raises(Formula1ConfigError, match=message):
         load_formula1_config(core, tmp_path / "config", dry_run=True)
+
+
+def test_new_race_rotates_verified_poster_and_preserves_edited_background(config, show, race):
+    state = Formula1State(config["paths"]["database"])
+    session = CommonsSession()
+
+    def rotate(event):
+        return asyncio.run(run_show_artwork_rotation(
+            session, state, config, show, event, "M0 0 L10 10", logging.getLogger("rotation")
+        ))
+
+    original = rotate(race)
+    current = state.show_rotation("show:2026")
+    manual = Path(current["background_destination"])
+    manual.write_bytes(b"edited background")
+    new_race = replace(race, round_number=race.round_number + 1)
+    next_result = rotate(new_race)
+    assert next_result.action == "rotated" and next_result.poster_reference != original.poster_reference
+    assert next_result.background_reference == original.background_reference
+    assert str(manual) in next_result.issue
+    assert manual.read_bytes() == b"edited background"
+    assert rotate(new_race).action == "preserve-manual"
+    newer = state.show_rotation("show:2026")
+
+    def set_current(entry):
+        state.save_show_rotation(
+            entry["logical_key"], show.year, entry["trigger_round"], entry["constructor_id"], entry["source"],
+            entry["poster_destination"], entry["poster_checksum"], entry["background_destination"], entry["background_checksum"],
+        )
+
+    # An existing target with no binding for the new round must also be preserved.
+    set_current(current)
+    assert rotate(new_race).action == "preserve-manual"
+    assert _checksum(Path(newer["poster_destination"])) == newer["poster_checksum"]
+    set_current(newer)
+
+    backup = manual.with_name("edited-background.png")
+    manual.rename(backup)
+    recovered = rotate(new_race)
+    assert recovered.action == "restored" and recovered.poster_reference == next_result.poster_reference
+    assert Path(state.show_rotation("show:2026")["background_destination"]).is_file()
+    assert backup.read_bytes() == b"edited background"
+    state.close()
+
+
+def test_episode_checksum_proof_reuses_only_stable_files_and_inputs(config, show, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
+    from extensions.formula1 import state as state_module
+
+    database = config["paths"]["database"]
+    episode = show.episodes[0]
+    destination = database.parent / "episode.png"
+    state = Formula1State(database)
+    destination.write_bytes(b"generated")
+    state.save_artwork(episode.logical_key, destination, "render", _checksum(destination))
+    digest = Mock(wraps=_checksum)
+    monkeypatch.setattr(show_artwork_module, "_checksum", digest)
+    clock = datetime(2026, 12, 3, tzinfo=timezone.utc)
+    monkeypatch.setattr(state_module, "utc_now", lambda: clock)
+
+    def action(fingerprint="render"):
+        return _managed_episode_action(state, episode, destination, fingerprint)
+
+    assert action() == action() == "unchanged"
+    assert digest.call_count == 1
+    state.close()
+    state = Formula1State(database)
+    assert action() == "unchanged"
+    assert digest.call_count == 1
+    assert action("new-render") == "update"
+    assert digest.call_count == 2
+    clock += timedelta(days=7, seconds=1)
+    assert action() == "unchanged"
+    assert digest.call_count == 3
+    destination.write_bytes(b"manually edited")
+    assert action() == "preserve-manual"
+    destination.unlink()
+    assert action() == "create"
+    destination.symlink_to(database.parent / "unavailable.png")
+    assert action() == "preserve-manual"
+    state.remove_artwork(episode.logical_key)
+    assert state.episode_checksum_proof(episode.logical_key) is None
+    state.close()
+
+
+def test_episode_proof_failure_falls_back_to_byte_validation(config, show, monkeypatch, caplog):
+    from extensions.formula1.state import EPISODE_CHECK_PROVIDER
+
+    state = Formula1State(config["paths"]["database"])
+    episode = show.episodes[0]
+    destination = state.path.parent / "episode.png"
+    destination.write_bytes(b"managed")
+    state.save_artwork(episode.logical_key, destination, "render", _checksum(destination))
+    state.cache_put(EPISODE_CHECK_PROVIDER, episode.logical_key, {}, 48)
+    with state.connection:
+        state.connection.execute("UPDATE provider_cache SET payload='malformed' WHERE provider=?", (EPISODE_CHECK_PROVIDER,))
+
+    assert show_artwork_module._episode_file_signature(destination.with_name("removed.png")) is None
+    assert _managed_episode_action(state, episode, destination, "render") == "unchanged"
+    with monkeypatch.context() as patch:
+        def failed_read(path):
+            raise OSError("file disappeared while being read")
+
+        patch.setattr(show_artwork_module, "_checksum", failed_read)
+        assert _managed_episode_action(state, episode, destination, "changed-inputs") == "preserve-manual"
+
+    state.connection.execute("PRAGMA query_only=ON")
+    state.close()
+    assert "Episode artwork checksum cache could not be saved" in caplog.text

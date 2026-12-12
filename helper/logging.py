@@ -4,10 +4,14 @@ import os
 import platform
 import re
 import shutil
+import stat
 import sys
+import textwrap
 import time
+import unicodedata
 from collections import Counter
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +28,96 @@ RUN_LOG_SUFFIX = ".log"
 MIN_PYTHON = (3, 10)
 MIN_CPU_CORES = 4
 MIN_RAM_GB = 4
+
+
+_run_notices: ContextVar[dict | None] = ContextVar("run_notices", default=None)
+_item_notices: ContextVar[dict | None] = ContextVar("item_notices", default=None)
+
+
+def begin_run_notices():
+    return _run_notices.set({"items": {}, "providers": Counter(), "reported": False})
+
+
+def finish_run_notices(token, logger):
+    try:
+        if (run := _run_notices.get()) is not None and not run["reported"]:
+            report_run_notices(logger)
+    finally:
+        _run_notices.reset(token)
+
+
+@contextmanager
+def capture_item_notices(notices=None):
+    if notices is None:
+        notices = {}
+    token = _item_notices.set(notices)
+    try:
+        yield notices
+    finally:
+        _item_notices.reset(token)
+
+
+def add_item_notice(level, cause, *lines):
+    notices = _item_notices.get()
+    if notices is None:
+        return False
+    key = (level, cause, lines)
+    notices[key] = notices.get(key, 0) + 1
+    return True
+
+
+def record_item_notices(identity, categories):
+    run = _run_notices.get()
+    if run is None:
+        return
+    for key in categories:
+        group = run["items"].setdefault(key, {"count": 0, "examples": []})
+        group["count"] += 1
+        if len(group["examples"]) < 3 and identity not in group["examples"]:
+            group["examples"].append(identity)
+
+
+def item_notice_lines(notices, level):
+    for (severity, _cause, lines), count in notices.items():
+        if severity == level:
+            suffix = f" ({count} occurrences)" if count > 1 else ""
+            yield f"  {lines[0]}{suffix}"
+            yield from (f"    {line}" for line in lines[1:])
+
+
+def report_run_notices(logger):
+    run = _run_notices.get()
+    if run is None:
+        return False
+    for level, heading in (("error", "Errors"), ("warning", "Warnings")):
+        rows = []
+        matching = ((cause, data) for (severity, cause), data in run["items"].items() if severity == level)
+        for cause, data in sorted(matching):
+            rows.append(f"{cause}: {data['count']} item(s)")
+            rows.extend(f"  {name}" for name in data["examples"])
+        if rows:
+            log_block(logger, "Summary", f"── {heading} by cause ──", rows)
+    if run["providers"]:
+        log_block(logger, "Summary", "── Provider notices ──", (
+            f"{provider} · {cause}: {count} occurrence(s)"
+            for (provider, cause), count in sorted(run["providers"].items())
+        ))
+    run["reported"] = True
+    return bool(run["items"] or run["providers"])
+
+
+def _provider_notice(logger, provider, event, level, message, status=None):
+    run = _run_notices.get()
+    if run is None or level not in {"warning", "error"}:
+        getattr(logger, level)(message)
+        return
+    event_name = event.split("_", 1)[-1]
+    cause = "HTTP " + str(status) if status is not None else log_code_label(event_name)
+    key = (provider, cause)
+    run["providers"][key] += 1
+    if run["providers"][key] == 1:
+        log_block(logger, "Provider notices", provider, (cause, "Repeats are counted in the run summary"), level=level)
+    logger.debug(message)
 
 
 class SizeRotatingFileHandler(logging.FileHandler):
@@ -143,6 +237,44 @@ def format_fields(*fields):
     return " | ".join(rendered)
 
 
+_LOG_CODE_LABELS = {
+    "tmdb": "TMDb",
+    "plex": "Plex",
+    "fanart": "Fanart.tv",
+    "item": "Library item",
+    "nested": "Child operations",
+    "healthy_window": "Recent requests were healthy",
+    "never_checked": "Never checked",
+    "previously_verified": "Verified on an earlier run",
+    "policy_protected": "Protected by policy",
+    "source_missing": "Missing at source",
+    "not_applicable": "Not applicable",
+    "ok": "Completed",
+    "new_rating_key": "New Plex item",
+    "missing_plex_update_marker": "Plex update time unavailable",
+    "plex_updated_at_changed": "Plex item changed",
+    "tmdb_change_detected": "TMDb change detected",
+    "tmdb_periodic_verification": "Periodic TMDb metadata verification",
+    "episode_gap_retry_due": "Verified episode gap due for retry",
+    "tmdb_scoped_change": "TMDb change type confirmed",
+    "tv_child_inventory_baseline": "First season and episode inventory",
+    "tv_child_inventory_changed": "Season or episode inventory changed",
+    "managed_poster_missing": "Managed poster missing",
+    "season": "Season poster",
+    "repair_only_season": "Repair missing season posters only",
+}
+
+
+def log_code_label(code):
+    """Render a controlled status or reason for people reading plain-text logs."""
+    value = str(code)
+    return _LOG_CODE_LABELS.get(value, value[:1].upper() + value[1:].replace("_", " "))
+
+
+def format_log_counts(counts):
+    return ", ".join(f"{log_code_label(code)}: {count:,}" for code, count in sorted(counts.items())) or "None"
+
+
 def log_section(logger, component, title):
     """Emit a lightweight divider that remains readable in plain Docker logs."""
     line = f"[{component}] ── {title} ──"
@@ -164,8 +296,71 @@ class SecretRedactionFilter(logging.Filter):
         return True
 
 
+def _display_width(text):
+    return sum(0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+               for char in text)
+
+
+def _wrap_log_text(text, width):
+    for line in textwrap.wrap(text, width=width):
+        offset = used = 0
+        for index, char in enumerate(line):
+            size = _display_width(char)
+            if used + size > width:
+                yield line[offset:index]
+                offset, used = index, 0
+            used += size
+        yield line[offset:]
+
+
+
+class BoxedLogFormatter(logging.Formatter):
+    """Display one atomic log record with a consistent width in both handlers."""
+
+    width = 100
+
+    def format(self, record):
+        rendered = super().format(record)
+        message = record.getMessage()
+        heading, separator, body = message.partition("\n")
+        framed = separator or "── " in heading or record.levelno >= logging.WARNING or len(heading) > self.width
+        if not framed:
+            return rendered
+
+        prefix, _, title = heading.partition("] ")
+        if not title:
+            title, prefix = heading, ""
+        else:
+            prefix += "]"
+        title = title.removeprefix("── ").removesuffix(" ──")
+        if not separator:
+            title, *details = title.split(" | ")
+            body = "\n".join(details)
+        interior = self.width - 2
+        border = "|" + "=" * interior + "|"
+        prefix_line = f"{self.formatTime(record)} - {record.levelname} - {prefix}".rstrip()
+        rows = [prefix_line, border]
+        for line in list(_wrap_log_text(title, interior - 2)) or [""]:
+            gap = interior - _display_width(line)
+            rows.append("|" + " " * (gap // 2) + line + " " * (gap - gap // 2) + "|")
+        rows.append(border)
+        for line in body.splitlines():
+            if not line.strip():
+                rows.append("|" + " " * interior + "|")
+                continue
+            indentation = min(len(line) - len(line.lstrip()), 12)
+            for part in _wrap_log_text(line.strip(), interior - 2 - indentation):
+                padding = interior - 2 - indentation - _display_width(part)
+                rows.append("| " + " " * indentation + part + " " * padding + " |")
+        if body:
+            rows.append(border)
+        if record.exc_text or record.stack_info:
+            rows.extend(rendered[len(rendered.split(message, 1)[0]) + len(message):].splitlines())
+        return "\n".join(rows)
+
+
 def _log_formatter():
-    return logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    return BoxedLogFormatter("%(asctime)s - %(levelname)s - %(message)s")
 
 
 def _secret_filter(config):
@@ -439,6 +634,7 @@ def log_cache_event(event, logger=None, **kwargs):
         "cache_empty": "[Cache] No cache file found at {cache_file}, starting with empty cache.",
         "cache_load_failed": "[Cache] Failed to load {cache_file}: {error}. Starting with an empty cache.",
         "cache_saved": "[Cache] Saved {count} entries to {cache_file}",
+        "cache_flush_metrics": "[Performance] Media state flush | Duration: {elapsed:.3f}s | SQLite rows changed: {rows} | Ownership paths resolved: {paths}",
         "cache_updated": "[Cache] Updated cache for key '{cache_key}' ({media_type}): {title} ({year})",
     }
     levels = {
@@ -446,12 +642,25 @@ def log_cache_event(event, logger=None, **kwargs):
         "cache_empty": "debug",
         "cache_load_failed": "error",
         "cache_saved": "debug",
+        "cache_flush_metrics": "info",
         "cache_updated": "debug",
     }
     msg = messages.get(event, "[Cache] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "Cache")
     level = levels.get(event, "info")
     getattr(logger, level)(msg)
+
+_PLEX_ITEM_CAUSES = {
+    "plex_failed_extract_item_id": "Plex item ID unavailable",
+    "plex_failed_extract_library_type": "Plex library type unavailable",
+    "plex_failed_extract_ids": "Plex external IDs unavailable",
+    "plex_failed_extract_movie_path": "Plex movie path unavailable",
+    "plex_failed_extract_show_path": "Plex show path unavailable",
+    "plex_failed_extract_seasons": "Plex season inventory incomplete",
+    "plex_failed_extract_seasons_episodes": "Plex episode inventory incomplete",
+    "plex_critical_metadata_missing": "Plex metadata fields missing",
+}
+
 
 def log_plex_event(event, logger=None, **kwargs):
     logger = kwargs.get("logger") or logging.getLogger()
@@ -500,7 +709,24 @@ def log_plex_event(event, logger=None, **kwargs):
     msg = messages.get(event, "[Plex] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "Plex")
     level = levels.get(event, "info")
-    getattr(logger, level)(msg)
+    if event in {"plex_operation_failed", "plex_circuit_open", "plex_connect_failed", "plex_libraries_retrieved_failed"}:
+        _provider_notice(logger, "Plex", event, level, msg)
+    elif _run_notices.get() is not None and (cause := _PLEX_ITEM_CAUSES.get(event)):
+        detail = kwargs.get("missing_critical") or kwargs.get("error")
+        rows = (cause, f"Detail: {detail}")
+        if not add_item_notice(level, cause, *rows):
+            item = kwargs.get("result") or {}
+            title = kwargs.get("title") or item.get("title") or kwargs.get("library_name")
+            if title:
+                identity = str(title)
+            else:
+                identity = f"Plex rating key: {kwargs.get('item_key', 'unknown')}"
+            record_item_notices(identity, {(level, cause)})
+            grouped = ("Warnings", f"  {cause}", f"    Detail: {detail}")
+            log_block(logger, "Plex inventory", identity, grouped, level=level)
+        logger.debug(msg)
+    else:
+        getattr(logger, level)(msg)
 
 def log_tmdb_event(event, logger=None, **kwargs):
     logger = kwargs.get("logger") or logging.getLogger()
@@ -519,7 +745,8 @@ def log_tmdb_event(event, logger=None, **kwargs):
         "tmdb_request_failed": "[TMDb] Attempt {attempt}: Request failed for URL {url} with params {query}: {error}",
         "tmdb_retrying": "[TMDb] Retrying in {sleep_time}s... (Attempt {next_attempt}/{retries})",
         "tmdb_failed": "[TMDb] Failed after {retries} attempts for {url} with params {query}",
-        "tmdb_cache_stats": "[Cache] Provider: TMDb | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries}",
+        "tmdb_cache_removals": "[Cache] Provider: TMDb | Expired entries removed: {expired} | Evictions: {evictions}",
+        "tmdb_cache_stats": "[Cache] Provider: TMDb | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries} | Access timestamp rows written: {touch_rows_written}",
         "tmdb_cache_degraded": "[Cache] Provider: TMDb | Status: Degraded | Fallback: Memory | Error: {error}",
     }
     levels = {
@@ -543,7 +770,7 @@ def log_tmdb_event(event, logger=None, **kwargs):
     msg = messages.get(event, "[TMDb] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "TMDb")
     level = levels.get(event, "info")
-    getattr(logger, level)(msg)
+    _provider_notice(logger, "TMDb", event, level, msg, kwargs.get("status") if event == "tmdb_non_200" else None)
 
 
 def log_fanart_event(event, logger=None, **kwargs):
@@ -565,7 +792,7 @@ def log_fanart_event(event, logger=None, **kwargs):
         "fanart_request_failed": "[Fanart.tv] Request failed for {resource_type}:{resource_id} on attempt {attempt}/{retries}: {error}",
         "fanart_retrying": "[Fanart.tv] Retrying in {sleep_time}s (attempt {next_attempt}/{retries}).",
         "fanart_failed": "[Fanart.tv] Provider unavailable after {retries} attempts for {resource_type}:{resource_id}; continuing fallback.",
-        "fanart_cache_stats": "[Cache] Provider: Fanart.tv | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries}",
+        "fanart_cache_stats": "[Cache] Provider: Fanart.tv | Entries: {entries} | Compressed: {stored_mib:.1f} MiB | Disk: {disk_mib:.1f} MiB | Hits: {hits} | Misses: {misses} | Evictions: {evictions} | Recoveries: {recoveries} | Access timestamp rows written: {touch_rows_written}",
         "fanart_cache_degraded": "[Cache] Provider: Fanart.tv | Status: Degraded | Fallback: Memory | Error: {error}",
     }
     levels = {
@@ -593,34 +820,32 @@ def log_fanart_event(event, logger=None, **kwargs):
         logger,
         "Fanart.tv",
     )
-    getattr(logger, levels.get(event, "info"))(msg)
+    _provider_notice(logger, "Fanart.tv", event, levels.get(event, "info"), msg)
         
 def log_processing_event(event, logger=None, **kwargs):
     logger = kwargs.get("logger") or logging.getLogger()
     messages = {
         "processing_no_item": "[Processing] No item found. Skipping...",
         "processing_unsupported_type": "[Processing] Unsupported library type for {full_title}. Skipping...",
-        "processing_failed_item": "[Processing] Item | {full_title} | Failed | Error: {error}",
+        "processing_library_finished": "[Processing] {library_name} | Finished item processing | Checked: {checked} | Metadata created: {created} | Updated: {updated} | Partial: {partial} | Metadata failures: {failed}",
         "processing_library_items": "[Inventory] {library_name} | Available: {library_items} | Selected: {total_items} | Scan: {scan_mode}",
-        "processing_failed_metadata": "[Metadata] {media_type} | {title} ({year}) | Failed to read Plex metadata | Error: {error}",
         "processing_failed_parse_yaml": "[Metadata] Kometa YAML | Failed to parse | Destination: {output_path} | Error: {error}",
         "processing_metadata_saved": "[Metadata] {library_name} | Saved Kometa YAML | Destination: {output_path} | Changed items: {changed_items} | Normalized entries: {normalized_entries}",
         "processing_cache_saved": "[Processing] Cache files saved.",
         "processing_failed_write_metadata": "[Metadata] {library_name} | Failed to write Kometa YAML | Destination: {output_path} | Error: {error}",
         "processing_metadata_dry_run": "[Dry Run] [Metadata] {library_name} | Evaluated Kometa YAML | No file written",
+        "processing_episode_policy_hold": "[Recovery] {library_name} | {full_title} | {episode} | Plex metadata held by policy | Reasons: {reasons}",
         "processing_failed_library": "[Processing] Failed to process library '{library_name}': {error}",
         "processing_selection_reason": "[Processing] Selected {title} (rating key {rating_key}) from {library_name} | Cause: {causes} | Work: {work}",
         "processing_selection_summary": "[Processing] Selection summary for {library_name} | Selected: {selected} | Unchanged/not due: {skipped} | Causes: {causes}",
         "processing_ambiguous_editions": "[Processing] Unsafe duplicate editions in '{library_name}': {description}",
         "processing_ambiguous_editions_allowed": "[Processing] Ambiguous editions allowed in '{library_name}': {description}",
-        "processing_artwork_reconciliation": "[Artwork] {library_name} | {full_title} | Destination reconciliation | Expected: {expected} | Present: {present} | Absent: {absent}",
     }
     levels = {
         "processing_no_item": "warning",
         "processing_unsupported_type": "warning",
-        "processing_failed_item": "error",
+        "processing_library_finished": "info",
         "processing_library_items": "info",
-        "processing_failed_metadata": "error",
         "processing_failed_parse_yaml": "error",
         "processing_metadata_saved": "info",
         "processing_cache_saved": "debug",
@@ -631,7 +856,6 @@ def log_processing_event(event, logger=None, **kwargs):
         "processing_selection_summary": "info",
         "processing_ambiguous_editions": "error",
         "processing_ambiguous_editions_allowed": "warning",
-        "processing_artwork_reconciliation": "warning",
     }
     msg = messages.get(event, "[Processing] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "Processing")
@@ -657,6 +881,7 @@ def log_builder_event(event, logger=None, **kwargs):
         "builder_split_series_show_preserved": "[Mapping] {media_type} | {full_title} | Preserved top-level metadata and artwork | Season and episode updates remain enabled",
         "builder_episode_overrides": "[Mapping] {media_type} | {full_title} | Applied episode-number overrides | Count: {count}",
         "builder_episode_metadata_pending": "[Metadata] {media_type} | {full_title} | Episode metadata pending from TMDb | Count: {count} | Episodes: {episodes} | Existing values preserved",
+        "builder_episode_rows_conflicting": "[Mapping] {media_type} | {full_title} | Conflicting TMDb episode records | Count: {count} | Episodes: {episodes} | Existing values preserved",
         "builder_episode_order_unresolved": "[Mapping] {media_type} | {full_title} | Episode mapping unresolved | Count: {count} | Episodes: {episodes} | Existing values preserved",
         "builder_metadata_diagnostics": "[Metadata] {media_type} | {full_title} | Diagnostics: {diagnostics}",
         "builder_no_metadata_changes": "[Metadata] Kometa | {media_type} | {full_title} | Unchanged | Field coverage: {percent}% | Missing fields: {incomplete_percent}%",
@@ -670,6 +895,7 @@ def log_builder_event(event, logger=None, **kwargs):
         "builder_artwork_language_fallback": "[Artwork] {media_type} | {full_title} | Selected unrestricted-language {asset_type} | Source: {provider} | Language: {language}",
         "builder_reusing_shared_asset": "[Artwork] {media_type} | {full_title} | Reused shared {asset_type} | Source: {provider} | Destination: {destination}",
         "builder_asset_ownership_adopted": "[Artwork] {media_type} | {full_title} | Adopted existing {asset_type} | Source: {provider} | Exact source matched without rewriting",
+        "builder_artwork_source_cooldown": "[Artwork] {media_type} | {full_title} | Kept local {asset_type} while its replacement source is on cooldown",
         "builder_preserving_existing_asset": "[Artwork] {media_type} | {full_title} | Preserved {asset_type} | Destination: {destination} | Reason: {reason}",
         "builder_asset_destination_collision": "[Artwork] {media_type} | {full_title} | Refused {asset_type} destination collision | Destination: {destination} | Owner: {owner}",
         "builder_no_asset_path": "[Artwork] {media_type} | {full_title} | Missing {asset_type} destination | Detail: {extra}",
@@ -717,7 +943,8 @@ def log_builder_event(event, logger=None, **kwargs):
         "builder_split_series_show_preserved": "debug",
         "builder_episode_overrides": "debug",
         "builder_episode_metadata_pending": "debug",
-        "builder_episode_order_unresolved": "warning",
+        "builder_episode_rows_conflicting": "debug",
+        "builder_episode_order_unresolved": "debug",
         "builder_metadata_diagnostics": "debug",
         "builder_no_metadata_changes": "debug",
         "builder_no_existing_metadata": "debug",
@@ -809,15 +1036,23 @@ def log_builder_event(event, logger=None, **kwargs):
         
     msg = messages.get(event, "[Builder] Unknown event")
     msg = _format_event_message(msg, kwargs, logger, "Builder")
-    level = levels.get(event, "info")
-    if level == "info":
-        logger.info(msg)
-    elif level == "warning":
-        logger.warning(msg)
-    elif level == "error":
-        logger.error(msg)
+    level = "debug" if kwargs.get("cached_quality_rejection") else levels.get(event, "info")
+    notices = _item_notices.get()
+    if notices is not None and level in {"warning", "error"}:
+        prefix, _, remainder = msg.partition("] ")
+        parts = remainder.split(" | ", 2)
+        details = tuple(parts[-1].split(" | "))
+        cause = {
+            "builder_tmdb_identity_mismatch": "TMDb identity rejected",
+            "builder_tmdb_identity_warning": "TMDb identity requires review",
+            "builder_tmdb_id_recovered": "Stale TMDb identity recovered",
+            "builder_no_tmdb_season_data": "TMDb season unavailable",
+            "builder_asset_destination_collision": "Artwork destination collision",
+        }.get(event, log_code_label(event.removeprefix("builder_")))
+        add_item_notice(level, cause, f"{prefix[1:]} · {details[0]}", *details[1:])
     else:
-        logger.debug(msg)
+        getattr(logger, level)(msg)
+
 
 def log_asset_status(
     status_code, *, media_type, asset_type, full_title, filesize=None, 
@@ -827,6 +1062,7 @@ def log_asset_status(
         "FORCE_UPGRADE_STALE": "builder_force_upgrade_stale",
         "ALREADY_UP_TO_DATE": "builder_already_up_to_date",
         "NO_UPGRADE_NEEDED": "builder_no_upgrade_needed",
+        "ARTWORK_SOURCE_COOLDOWN": "builder_artwork_source_cooldown",
         "QUALITY_GUARD_REJECTED": "builder_quality_guard_rejected",
         "TMDB_CANONICAL_CHANGE_PENDING": "builder_tmdb_canonical_pending",
         "STALE_CANDIDATE_DOWNGRADE": "builder_stale_candidate_downgrade",
@@ -868,6 +1104,8 @@ def log_asset_status(
         )
     if season_number is not None:
         kwargs["season_number"] = season_number
+    if (context or {}).get("cached_quality_rejection"):
+        kwargs["cached_quality_rejection"] = True
     log_builder_event(event, **kwargs)
 
 
@@ -900,6 +1138,13 @@ def _metadata_change_details(changes, *, limit=5):
     )
 
 
+def log_block(logger, component, title, lines, *, level="info"):
+    """Emit an indivisible section with indented, searchable continuation lines."""
+    message = f"[{component}] {title}"
+    message += "".join(f"\n    {line}" for row in lines for line in row.split("\n"))
+    getattr(logger, level)(message)
+
+
 def log_item_outcomes(
     library_name,
     full_title,
@@ -907,11 +1152,39 @@ def log_item_outcomes(
     feature_flags,
     *,
     logger=None,
+    rating_key=None,
+    work=None,
+    notices=None,
 ):
-    """Emit consistent metadata/artwork outcomes from the finalized item result."""
+    """Render one completion block, with action-specific visibility."""
     logger = logger or logging.getLogger()
     feature_flags = feature_flags or {}
     stats = stats or {}
+    threshold = getattr(logger, "getEffectiveLevel", lambda: logging.DEBUG)()
+    debug = threshold <= logging.DEBUG
+    levels = {"debug": logging.DEBUG, "info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
+    rows: dict[str, list[str]] = {level: [] for level in levels}
+    categories = set()
+
+    def add(level, label, details):
+        if levels[level] >= threshold:
+            rows[level].append(f"{label}  {details}")
+
+    attempt_status_labels = {
+        "no_candidates": "no candidates",
+        "no_candidate": "no explicit season thumb",
+        "reserve": "below requirements",
+        "selected": "selected",
+        "selected_best_available": "selected as best available",
+        "selected_missing_only_relaxed": "selected by missing-only relaxation",
+    }
+
+    def describe_attempts(attempts):
+        return ", ".join(
+            f"{attempt.get('provider', 'Unknown')}: "
+            f"{attempt_status_labels.get(attempt.get('status'), log_code_label(attempt.get('status') or 'unknown'))}"
+            for attempt in attempts
+        )
 
     def emit(
         component,
@@ -922,9 +1195,13 @@ def log_item_outcomes(
         detail=None,
         level=None,
     ):
-        if action in {None, "not_due"}:
+        if action is None:
             return
-        labels = {
+        label = subject.capitalize() if subject else component
+        if action == "not_due":
+            add("debug", label, "Not scheduled")
+            return
+        outcome = {
             "downloaded": "Created" if component == "Metadata" else "Downloaded",
             "upgraded": "Updated" if component == "Metadata" else "Upgraded",
             "adopted": "Adopted",
@@ -935,33 +1212,31 @@ def log_item_outcomes(
             "missing": "Missing",
             "failed": "Failed",
             "deferred": "Deferred",
-        }
-        outcome = labels.get(action, str(action).replace("_", " ").title())
-        if subject:
-            outcome = f"{str(subject).title()} {outcome.lower()}"
-        message = (
-            f"[{component}] {library_name} | {full_title} | "
-            f"{outcome} | Source: {source} | Target: {target}"
-        )
-        if detail:
-            message += f" | {detail}"
-        if level == "error" or (level is None and action == "failed"):
-            logger.error(message)
-        elif level == "warning" or (
-            level is None and action in {"missing", "policy_missing", "deferred"}
-        ):
-            logger.warning(message)
-        elif level == "info":
-            logger.info(message)
-        elif level == "debug" or (
-            level is None and action in {"skipped", "preserved", "policy_preserved"}
-        ):
-            logger.debug(message)
-        else:
-            logger.info(message)
+            "partial": "Partial update",
+        }.get(action, log_code_label(action))
+        level = level or {
+            "failed": "error", "missing": "warning", "policy_missing": "warning",
+            "deferred": "warning", "partial": "warning", "skipped": "debug",
+            "preserved": "debug", "policy_preserved": "debug",
+        }.get(action, "info")
+        provider = f" · {source} → {target}" if source != "None" else f" · Destination: {target}"
+        if level in {"warning", "error"}:
+            reason = (stats.get("metadata_failure_reason") or "").split(": ", 1)[0]
+            if not subject and reason in {
+                "Episode mapping unresolved", "Conflicting TMDb episode records",
+                "Plex metadata API failures", "TMDb details unavailable",
+            }:
+                categories.add((level, reason))
+            else:
+                categories.add((level, f"{label} · {outcome}"))
+        add(level, label, outcome + provider)
+        for line in detail or ():
+            add(level, "  ", line)
 
     metadata_action = stats.get("metadata_action")
-    if metadata_action != "not_due":
+    if metadata_action == "not_due":
+        add("debug", "Metadata", "Not scheduled")
+    else:
         mode = "Plex" if feature_flags.get("plex_metadata", False) else "Kometa YAML"
         coverage_value = None
         try:
@@ -975,20 +1250,27 @@ def log_item_outcomes(
         except (TypeError, ValueError):
             missing = "unknown"
         details.append(f"Missing fields: {missing}")
+        if stats.get("metadata_episodes_held"):
+            details.append(f"Episodes held: {stats['metadata_episodes_held']}")
+            details.append(f"Episodes updated: {stats.get('metadata_episodes_updated', 0)}")
+        if stats.get("metadata_recovery_only"):
+            details = [value for value in details if not value.endswith(": unknown")]
+            details.append("Scope: Queued episode recovery")
+        if stats.get("metadata_failure_reason"):
+            details[0:0] = [
+                f"Reason: {reason}" for reason in stats["metadata_failure_reason"].split(" | ")
+            ]
         if (
             metadata_action == "upgraded"
             and not feature_flags.get("plex_metadata", False)
         ):
-            details.insert(
-                0,
-                _metadata_change_details(stats.get("metadata_changes")),
-            )
+            details[0:0] = _metadata_change_details(stats.get("metadata_changes")).split(" | ")
         if feature_flags.get("plex_metadata", False):
             details.append(f"API batches: {int(stats.get('plex_metadata_writes', 0))}")
         coverage_transition = stats.get("metadata_coverage_transition")
         previous_coverage = stats.get("metadata_previous_percent")
         if (
-            coverage_transition in {"improved", "regressed"}
+            coverage_transition in {"improved", "regressed", "new_episodes", "lower_source_coverage"}
             and previous_coverage is not None
             and coverage_value is not None
         ):
@@ -1006,6 +1288,14 @@ def log_item_outcomes(
             if coverage_transition == "regressed":
                 metadata_level = "warning"
                 details.append("Status: Field coverage regressed")
+                lost_fields = (stats.get("kometa_coverage_delta") or {}).get("lost_fields", 0)
+                if lost_fields:
+                    details.append(f"Previously populated fields removed: {lost_fields}")
+            elif coverage_transition == "new_episodes":
+                count = stats["kometa_coverage_delta"]["new_episodes"]
+                details.append(f"Status: New episodes added with incomplete coverage ({count})")
+            elif coverage_transition == "lower_source_coverage":
+                details.append("Status: Lower source coverage, existing output retained")
             elif metadata_action == "skipped" and coverage_transition in {
                 "improved",
                 "first_incomplete",
@@ -1017,7 +1307,7 @@ def log_item_outcomes(
             metadata_action,
             "TMDb",
             mode,
-            " | ".join(details),
+            details,
             level=metadata_level,
         )
 
@@ -1046,8 +1336,6 @@ def log_item_outcomes(
         ("background", "background_action"),
     ):
         action = stats.get(action_key)
-        if action == "not_due":
-            continue
         provider = provider_label(providers.get(asset), action)
         stage = str(
             (stats.get("artwork_selection_stages") or {}).get(asset) or ""
@@ -1058,13 +1346,18 @@ def log_item_outcomes(
                 "Selection: Missing-only download failover"
             ),
         }.get(stage)
-        emit("Artwork", asset, action, provider, artwork_target, detail)
+        attempts = (stats.get("artwork_provider_attempts") or {}).get(asset)
+        extra = [detail] if detail else []
+        if attempts and (debug or action in {"missing", "deferred", "failed"} or provider in {"Fanart.tv", "Plex"}):
+            extra.append("Provider attempts: " + describe_attempts(attempts))
+        emit("Artwork", asset, action, provider, artwork_target, extra)
 
     season_actions = stats.get("season_poster_actions") or {}
     if season_actions:
         action_counts: dict[str, int] = {}
         action_seasons: dict[str, list[object]] = {}
         provider_counts: dict[str, int] = {}
+        changed_by_provider: dict[str, list[object]] = {}
         season_providers = stats.get("season_artwork_providers") or {}
         for season_number, action in season_actions.items():
             action_counts[action] = action_counts.get(action, 0) + 1
@@ -1076,10 +1369,9 @@ def log_item_outcomes(
                 provider_value = season_providers.get(str(season_number))
             label = provider_label(provider_value, action)
             provider_counts[label] = provider_counts.get(label, 0) + 1
-        # An all-not-due show remains summary-only. When another season has an
-        # outcome worth logging, include the not-due count in that same compact
-        # show-level line so every season destination still reconciles.
-        if action_counts and set(action_counts) != {"not_due"}:
+            if action in {"downloaded", "upgraded", "adopted"} and label != "None":
+                changed_by_provider.setdefault(label, []).append(season_number)
+        if debug or set(action_counts) != {"not_due"}:
             action_labels = {
                 "downloaded": "Downloaded",
                 "upgraded": "Upgraded",
@@ -1110,8 +1402,8 @@ def log_item_outcomes(
                 except (TypeError, ValueError):
                     return (1, str(value))
 
-            def season_references(action, *, limit=8):
-                values = sorted(action_seasons.get(action, []), key=season_sort_key)
+            def season_references(seasons, *, limit=8):
+                values = sorted(seasons, key=season_sort_key)
                 labels = [format_season_label(value) for value in values[:limit]]
                 if len(values) > limit:
                     labels.append(f"+{len(values) - limit} more")
@@ -1140,29 +1432,11 @@ def log_item_outcomes(
                 "deferred",
                 "failed",
             )
-            action_detail = format_fields(
-                *(
-                    (
-                        action_labels.get(name, name.title()),
-                        (
-                            f"{action_counts[name]} [{season_references(name)}]"
-                            if name in traced_actions
-                            else action_counts[name]
-                        ),
-                    )
-                    for name in action_order
-                    if name in action_counts
-                )
-            )
-            provider_detail = format_fields(*sorted(provider_counts.items()))
-            attempt_status_labels = {
-                "no_candidates": "no candidates",
-                "no_candidate": "no explicit season thumb",
-                "reserve": "below requirements",
-                "selected": "selected",
-                "selected_best_available": "selected as best available",
-                "selected_missing_only_relaxed": "selected by missing-only relaxation",
-            }
+            action_detail = [
+                f"{action_labels.get(name, name.title())}: "
+                + (f"{action_counts[name]} [{season_references(action_seasons[name])}]" if name in traced_actions else str(action_counts[name]))
+                for name in action_order if name in action_counts
+            ]
             missing_details = []
             season_attempts = stats.get("season_artwork_attempts") or {}
             for season_number, action in sorted(
@@ -1174,11 +1448,7 @@ def log_item_outcomes(
                 attempts = season_attempts.get(season_number)
                 if attempts is None:
                     attempts = season_attempts.get(str(season_number), [])
-                attempt_text = ", ".join(
-                    f"{attempt.get('provider', 'Unknown')}:"
-                    f"{attempt_status_labels.get(attempt.get('status'), attempt.get('status', 'unknown'))}"
-                    for attempt in attempts
-                )
+                attempt_text = describe_attempts(attempts)
                 missing_details.append(
                     f"{format_season_label(season_number)} "
                     f"({attempt_text or 'provider attempts unavailable'})"
@@ -1197,7 +1467,7 @@ def log_item_outcomes(
                 for number in season_actions
             )
             if relaxed_count:
-                action_detail += f" | Automatic relaxation: {relaxed_count}"
+                action_detail.append(f"Automatic relaxation: {relaxed_count}")
             failover_count = sum(
                 (
                     season_stages.get(number)
@@ -1208,34 +1478,61 @@ def log_item_outcomes(
                 for number in season_actions
             )
             if failover_count:
-                action_detail += f" | Download failover: {failover_count}"
+                action_detail.append(f"Download failover: {failover_count}")
             level = (
-                logger.error
-                if action_counts.get("failed")
-                else logger.warning
-                if (
-                    action_counts.get("missing")
-                    or action_counts.get("policy_missing")
-                    or action_counts.get("deferred")
-                )
-                else logger.debug
-                if quiet_actions
-                else logger.info
+                "error" if action_counts.get("failed")
+                else "warning" if {"missing", "policy_missing", "deferred"} & action_counts.keys()
+                else "debug" if quiet_actions else "info"
             )
-            level(
-                "[Artwork] %s | %s | Season posters | %s | Sources: %s | "
-                "Target: %s%s",
-                library_name,
-                full_title,
-                action_detail,
-                provider_detail,
-                artwork_target,
-                (
-                    f" | Missing seasons: {'; '.join(missing_details)}"
-                    if missing_details
-                    else ""
-                ),
-            )
+            for action in {"missing", "policy_missing", "deferred", "failed"} & action_counts.keys():
+                categories.add(("error" if action == "failed" else "warning", f"Season posters · {action_labels[action]}"))
+            add(level, "Season posters", f"Destination: {artwork_target}")
+            for detail in action_detail:
+                add(level, "  ", detail)
+            if provider_counts:
+                add(level, "  ", "Sources: " + ", ".join(f"{label} ({count})" for label, count in sorted(provider_counts.items())))
+            for source, seasons in sorted(changed_by_provider.items()):
+                add(level, "  ", f"{source} supplied: {season_references(seasons)}")
+            for detail in missing_details:
+                add(level, "  ", f"Missing seasons: {detail}")
+            if debug:
+                for season_number in sorted(season_actions, key=season_sort_key):
+                    attempts = season_attempts.get(season_number) or season_attempts.get(str(season_number))
+                    if attempts and season_actions[season_number] != "missing":
+                        add("debug", "  ", f"{format_season_label(season_number)} provider attempts: {describe_attempts(attempts)}")
+
+    file_counts = stats.get("artwork_file_counts") or {}
+    if file_counts.get("absent") or file_counts.get("unreadable"):
+        categories.add(("warning", "Artwork destinations could not be verified"))
+        add("warning", "Artwork destinations", "Some expected files could not be verified")
+        for key in ("expected", "present", "absent", "unreadable"):
+            add("warning", "  ", f"{key.capitalize()}: {file_counts.get(key, 0)}")
+    if debug:
+        if work:
+            add("debug", "Work reason", work)
+        for asset in stats.get("storage_files", ()):
+            add("debug", "Local file", f"{asset['path']} ({human_readable_size(asset['bytes'])})")
+    notices = notices or {}
+    categories.update((level, cause) for level, cause, _ in notices)
+    identity = f"{library_name} · {full_title}"
+    if rating_key is not None:
+        identity += f" · Plex rating key: {rating_key}"
+    record_item_notices(identity, categories)
+    ordered = []
+    severity = "debug"
+    for level in ("debug", "info", "warning", "error"):
+        if levels[level] < threshold:
+            continue
+        extra = list(item_notice_lines(notices, level))
+        if rows[level] or extra:
+            severity = level
+            if level in {"warning", "error"}:
+                ordered.append("Warnings" if level == "warning" else "Errors")
+                ordered.extend("  " + row for row in (*rows[level], *extra))
+            else:
+                ordered.extend(rows[level])
+    if ordered:
+        log_block(logger, "Item", identity, ordered, level=severity)
 
 
 def log_artwork_gap_snapshot(logger, snapshot, report_path):
@@ -1505,7 +1802,7 @@ def plex_progress_item_interval(total_items):
 
 
 class PlexMetadataProgress:
-    """Rate-limited INFO progress for direct Plex metadata processing."""
+    """Rate-limited INFO progress for a library's selected items."""
 
     def __init__(
         self,
@@ -1516,7 +1813,9 @@ class PlexMetadataProgress:
         clock=None,
         minimum_seconds=30,
         heartbeat_seconds=60,
+        direct_plex=True,
     ):
+        self.direct_plex = direct_plex
         self.library_name = str(library_name)
         self.total_items = max(0, int(total_items))
         self.logger = logger or logging.getLogger()
@@ -1535,25 +1834,28 @@ class PlexMetadataProgress:
             if self.total_items
             else 100.0
         )
-        self.logger.info(
-            "[Metadata] Plex progress | %s | Checked: %d/%d (%.1f%%) | "
-            "Changed: %d | API batches: %d | Unchanged: %d | Failed: %d",
-            self.library_name,
-            completed,
-            self.total_items,
-            percent,
-            changed,
-            api_batches,
-            unchanged,
-            failed,
-        )
+        if self.direct_plex:
+            self.logger.info(
+                "[Metadata] Plex progress | %s | Checked: %d/%d (%.1f%%) | "
+                "Changed: %d | API batches: %d | Unchanged: %d | Failed: %d",
+                self.library_name, completed, self.total_items, percent,
+                changed, api_batches, unchanged, failed,
+            )
+        else:
+            self.logger.info(
+                "[Processing] %s | Progress | Checked: %d/%d (%.1f%%)",
+                self.library_name, completed, self.total_items, percent,
+            )
         self.last_logged_at = now
         self.last_logged_completed = completed
 
     def start(self):
         if not self.total_items or self.last_logged_at is not None:
             return False
-        self._emit(0, 0, 0, 0, 0, self.clock())
+        if self.direct_plex:
+            self._emit(0, 0, 0, 0, 0, self.clock())
+        else:
+            self.last_logged_at = self.clock()
         return True
 
     def update(
@@ -1597,8 +1899,9 @@ def _file_group_bytes(paths):
     total = 0
     for path in paths:
         try:
-            if path.is_file():
-                total += path.stat().st_size
+            info = path.stat()
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
         except OSError:
             continue
     return total
@@ -1616,12 +1919,33 @@ def _runtime_storage_bytes():
         result[label] = _file_group_bytes(
             [path, Path(f"{path}-wal"), Path(f"{path}-shm")]
         )
-    result["Logs"] = _file_group_bytes(LOGS_DIR.glob("*"))
-    result["Reports"] = _file_group_bytes((BASE_CONFIG_DIR / "reports").glob("*"))
-    result["Quarantine"] = _file_group_bytes(
-        (BASE_CONFIG_DIR / "quarantine").rglob("*")
-    )
     return result
+
+
+_directory_sample = None
+
+
+def _diagnostic_storage_sample():
+    global _directory_sample
+    now = datetime.datetime.now().astimezone()
+    quarantine = BASE_CONFIG_DIR / "quarantine"
+    quarantine_stamp: tuple[int, int, int, int] | str | None
+    try:
+        info = (quarantine / "cleanup").stat()
+        quarantine_stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+    except FileNotFoundError:
+        quarantine_stamp = None
+    except OSError:
+        quarantine_stamp = "unreadable"
+    key = (BASE_CONFIG_DIR, LOGS_DIR, now.date(), quarantine_stamp)
+    if _directory_sample is None or _directory_sample[0] != key:
+        sizes = {
+            "Logs": _file_group_bytes(LOGS_DIR.glob("*")),
+            "Reports": _file_group_bytes((BASE_CONFIG_DIR / "reports").glob("*")),
+            "Quarantine": _file_group_bytes(quarantine.rglob("*")),
+        }
+        _directory_sample = (key, now, sizes)
+    return _directory_sample[1], _directory_sample[2]
 
 
 def _nearest_existing_path(path):
@@ -1657,6 +1981,21 @@ def _storage_mounts(config):
     return list(mounts.values())
 
 
+def _summary_table(headers, rows):
+    widths = [max(len(value) for value in column) for column in zip(headers, *rows, strict=True)]
+    for row in [headers, *rows]:
+        yield "  ".join([row[0].ljust(widths[0]), *(
+            cell.rjust(width) for cell, width in zip(row[1:], widths[1:], strict=True)
+        )])
+
+
+def _local_slot(value):
+    try:
+        return datetime.datetime.fromisoformat(str(value)).astimezone().strftime("%d %b %H:%M %Z")
+    except ValueError:
+        return str(value)
+
+
 def log_final_summary(
     logger, elapsed_time, metadata_summaries, library_filesize, cleanup_result, cleanup_title_orphans,
     selected_libraries, libraries, config, feature_flags=None
@@ -1666,6 +2005,11 @@ def log_final_summary(
 
     box_width = None
     lines = []
+    attention = []
+    metadata_rows: list[tuple] = []
+    artwork_rows: list[tuple] = []
+    library_artwork: dict[str, Counter] = {}
+    storage_rows = []
     storage_warnings = []
     reconciliation_warnings: list[str] = []
     log_section(logger, "Summary", "Final run summary")
@@ -1677,6 +2021,11 @@ def log_final_summary(
             f"Mode: {str(config.get('settings', {}).get('mode', 'kometa')).title()}"
         )
     )
+    if config.get("_readback_summary"):
+        lines.extend(box_line(config["_readback_summary"]))
+    for name, reason, last, due, scheduled, cleanup in config.get("_scan_summary", []):
+        lines.extend(box_line(f"Scan | {name} | Reason: {reason} | Last full: {last} | "
+                              f"Routine full due: {due} | Next eligible slot: {scheduled} | Cleanup: {cleanup}"))
     processed_libraries = [
         lib["title"] for lib in libraries if lib["title"] in selected_libraries
     ]
@@ -1838,7 +2187,7 @@ def log_final_summary(
             f"Artwork files | Scope: {reconciliation_scope} | Evaluated destinations: "
             f"{overall['artwork_file_expected']} | Present: "
             f"{overall['artwork_file_present']} | Absent: "
-            f"{overall['artwork_file_absent']}",
+            f"{overall['artwork_file_absent']} | Unreadable: {overall['artwork_file_unreadable']}",
             box_width,
         ))
     if artwork_enabled and current_providers:
@@ -1874,6 +2223,57 @@ def log_final_summary(
             else:
                 library_type = "unknown"
                 
+        if metadata_enabled:
+            count = Counter(libsum)
+            incomplete = count["metadata_incomplete"]
+            assessed = count["metadata_complete"] + incomplete
+            selected = summary["total_items"]
+            outcomes = tuple(count[key] for key in (
+                "meta_downloaded", "meta_upgraded", "meta_skipped", "meta_partial",
+                "meta_failed", "meta_deferred", "meta_not_scheduled",
+            ))
+            difference = selected - sum(outcomes)
+            metadata_rows.append((lib, selected, *outcomes, max(0, difference), incomplete, assessed))
+            if difference:
+                attention.append(f"{lib} | Metadata outcome difference: {difference:+d}")
+            if count["metadata_episodes_held"]:
+                attention.append(
+                    f"{lib} | Episode conflicts | Titles partially processed: {count['meta_partial']} | "
+                    f"Episodes held: {count['metadata_episodes_held']} | "
+                    f"Episodes updated: {count['metadata_episodes_updated']}"
+                )
+                attention.extend(f"  {title} | {reason}" for title, reason in libsum.get("metadata_partial_examples", []))
+            if count["meta_failed"]:
+                attention.append(f"{lib} | Metadata failed: {count['meta_failed']}")
+                attention.extend(f"  {title} | {reason}" for title, reason in libsum.get("metadata_failure_examples", []))
+        for flag, prefix, label in (("poster", "poster", "posters"), ("background", "background", "backgrounds"),
+                                    ("season", "season_poster", "season posters")):
+            if not (feature_flags or {}).get(flag) or (flag == "season" and library_type not in ("tv", "show")):
+                continue
+            scheduled_count = libsum.get(prefix + "_schedule_destinations", 0)
+            evaluated = sum(libsum.get(prefix + "_" + key, 0) for key in (
+                "downloaded", "upgraded", "adopted", "skipped", "preserved", "missing",
+                "deferred", "failed", "policy_preserved", "policy_missing"))
+            file_counts = libsum.get("file_counts_by_type", {})
+            checked = file_counts.get(flag + "_checked", 0)
+            present = file_counts.get(flag + "_present", 0)
+            lane = f"{lib} / {label}"
+            unreadable = file_counts.get(flag + "_unreadable", 0)
+            absent = checked - present - unreadable
+            planned = libsum.get(prefix + "_schedule_planned", 0)
+            estimated = libsum.get(prefix + "_schedule_planned_unverified", 0)
+            deferred = libsum.get(prefix + "_deferred", 0)
+            unknown = libsum.get(prefix + "_schedule_inventory_unknown", 0)
+            artwork_rows.append((lane, scheduled_count, planned, max(0, scheduled_count - planned), evaluated, deferred, checked, present, absent, unreadable, unknown))
+            library_artwork.setdefault(lib, Counter()).update({
+                "written": libsum.get(prefix + "_downloaded", 0) + libsum.get(prefix + "_upgraded", 0),
+                "checked": checked, "present": present, "absent": absent, "failed": libsum.get(prefix + "_failed", 0),
+            })
+            if checked > present or libsum.get(prefix + "_failed"):
+                attention.append(f"{lane} | Absent: {absent:,} | Unreadable: {unreadable:,} | Failed: {libsum.get(prefix + '_failed', 0):,}")
+            if planned - estimated > evaluated:
+                missing_outcomes = planned - estimated - evaluated
+                attention.append(f"{lane} | Planned outcomes missing: {missing_outcomes:,} | Planned: {planned:,} | Evaluated: {evaluated:,}")
         season_count = summary.get("season_count")
         episode_count = summary.get("episode_count")
         summary_line = (
@@ -1984,7 +2384,7 @@ def log_final_summary(
                 f"{libsum.get('storage_scope', 'processed items')} | "
                 f"Evaluated destinations: {libsum.get('artwork_file_expected', 0)} | "
                 f"Present: {libsum.get('artwork_file_present', 0)} | "
-                f"Absent: {libsum.get('artwork_file_absent', 0)}",
+                f"Absent: {libsum.get('artwork_file_absent', 0)} | Unreadable: {libsum.get('artwork_file_unreadable', 0)}",
                 box_width,
             ))
         library_current_providers = libsum.get("artwork_current_providers") or {}
@@ -2017,6 +2417,7 @@ def log_final_summary(
         else:
             metadata_storage = "Plex metadata: Server-managed (not measurable)"
             accounted = asset_size
+        storage_rows.append(f"{lib} | Artwork: {human_readable_size(asset_size)} | {metadata_storage} | {storage_scope}")
         lines.extend(
             box_line(
                 f"Library: {lib} | Storage | Scope: {storage_scope} | "
@@ -2028,7 +2429,9 @@ def log_final_summary(
             )
         )
 
-    runtime_storage = _runtime_storage_bytes()
+    measured_at, directory_sizes = _diagnostic_storage_sample()
+    sample_label = f"Logs/reports/quarantine measured: {measured_at:%Y-%m-%d %H:%M %z}"
+    runtime_storage = {**_runtime_storage_bytes(), **directory_sizes}
     lines.extend(
         box_line(
             "Runtime storage | "
@@ -2036,7 +2439,7 @@ def log_final_summary(
                 f"{label}: {human_readable_size(size)}"
                 for label, size in runtime_storage.items()
             )
-            + f" | Total: {human_readable_size(sum(runtime_storage.values()))}"
+            + f" | Total: {human_readable_size(sum(runtime_storage.values()))} | {sample_label}"
         )
     )
     for mount in _storage_mounts(config):
@@ -2054,6 +2457,7 @@ def log_final_summary(
                 f"Free percentage: {free_percent:.1f}%"
             )
         )
+        storage_rows.append(f"{'+'.join(mount['labels'])} | Free: {human_readable_size(usage.free)} ({free_percent:.1f}%)")
         if usage.free < effective_threshold:
             storage_warnings.append(
                 (
@@ -2084,7 +2488,8 @@ def log_final_summary(
                 f"Titles: {cleanup_result.titles} | "
                 f"Seasons: {cleanup_result.seasons} | "
                 f"Episodes: {cleanup_result.episodes} | "
-                f"Pending confirmation: {getattr(cleanup_result, 'candidates_pending', 0)}",
+                f"Pending confirmation: {getattr(cleanup_result, 'candidates_pending', 0)} | "
+                    f"Live candidates cancelled: {cleanup_result.live_candidates_cancelled}",
                 box_width,
             )
         )
@@ -2146,7 +2551,10 @@ def log_final_summary(
                     f"Cleanup stale inventory | Titles: {cleanup_result.titles} | "
                     f"Seasons: {cleanup_result.seasons} | "
                     f"Episodes: {cleanup_result.episodes} | "
-                    f"Pending confirmation: {getattr(cleanup_result, 'candidates_pending', 0)}",
+                    f"Pending: {getattr(cleanup_result, 'candidates_pending', 0)} | "
+                    f"Awaiting another scan: {getattr(cleanup_result, 'pending_confirmations', 0)} | "
+                    f"Within grace period: {getattr(cleanup_result, 'pending_grace', 0)} | "
+                    f"Live candidates cancelled: {getattr(cleanup_result, 'live_candidates_cancelled', 0)}",
                     box_width,
                 )
             )
@@ -2178,8 +2586,88 @@ def log_final_summary(
             )
     if config["settings"].get("dry_run", False):
         lines.extend(box_line("Dry run | Completed | Files written: 0", box_width))
+    if readback_attention := config.get("_readback_attention"):
+        attention.append(readback_attention)
+    cleanup_failed = bool(getattr(cleanup_result, "failures", 0))
+    run_notices = _run_notices.get()
+    has_notices = bool(run_notices and (run_notices["items"] or run_notices["providers"]))
+    needs_review = bool(attention or storage_warnings or reconciliation_warnings) or cleanup_failed or has_notices
+    outcome = "Completed with items to review" if needs_review else "Completed"
+    if config.get("_summary_run_failed"):
+        outcome = "Failed"
+    brief = [
+        f"Run | {outcome} | Duration: {minutes}m {seconds}s | Mode: {str(config.get('settings', {}).get('mode', 'kometa')).title()}",
+        f"{scope} | Libraries: {', '.join(processed_libraries) or 'None'}",
+    ]
+    for line in brief:
+        logger.info(f"[Summary] {line}")
+    if attention:
+        log_block(logger, "Summary", "── Needs attention ──", attention)
+    report_run_notices(logger)
+    for library, timings in config.get("_library_timings", {}).items():
+        timing_rows = _summary_table(("Activity", "Run time"), [
+            (stage, f"{seconds:.2f}s") for stage, seconds in timings.items()
+        ])
+        log_block(logger, "Summary", f"── {library} Summary ──", timing_rows)
+    if metadata_rows:
+        if len(metadata_rows) > 1:
+            metadata_rows.append(("Total", *map(sum, zip(*(row[1:] for row in metadata_rows), strict=True))))
+        rows = [(name, *(f"{n:,}" for n in numbers), f"{below:,} ({100 * below / max(1, assessed):.1f}%)")
+                for name, *numbers, below, assessed in metadata_rows]
+        target = "Plex" if feature_flags.get("plex_metadata") else "Kometa YAML"
+        log_block(logger, "Summary", f"── Metadata · {target} ──", [
+            *_summary_table(("Library", "Selected", "Created", "Updated", "Unchanged", "Partial", "Failed"),
+                            [row[:7] for row in rows]),
+            "",
+            *_summary_table(("Library", "Deferred", "Not scheduled", "No outcome", "Below threshold"),
+                            [(row[0], *row[7:]) for row in rows]),
+        ])
+    if artwork_rows:
+        if len(artwork_rows) > 1:
+            artwork_rows.append(("Total", *map(sum, zip(*(row[1:] for row in artwork_rows), strict=True))))
+        lines.extend(box_line("Artwork planning"))
+        lines.extend(
+            f"[Summary] {row}" for row in _summary_table(
+                ("Library / artwork", "In inventory", "Planned", "Not planned", "Evaluated", "Deferred", "Checked", "Present", "Absent", "Unreadable", "Unknown shows"),
+                [(name, *(f"{n:,}" for n in numbers)) for name, *numbers in artwork_rows],
+            )
+        )
+        written_label = "Would write" if config["settings"].get("dry_run", False) else "Written"
+        artwork_labels = (written_label, "Checked", "Present", "Absent", "Failed")
+        table = _summary_table(("Library", *artwork_labels), [
+            (name, *(f"{counts[key]:,}" for key in ("written", "checked", "present", "absent", "failed")))
+            for name, counts in library_artwork.items()
+        ])
+        changes = [f"{written_label}: {artwork_written:,}", f"Unchanged: {artwork_unchanged:,}", f"Failed: {artwork_failed:,}"]
+        changes.extend(f"{label}: {value:,}" for label, value in (
+            ("Adopted", artwork_adopted), ("Preserved", artwork_preserved), ("Policy preserved", artwork_policy_preserved),
+            ("Missing", artwork_missing), ("Policy missing", artwork_policy_missing), ("Deferred", artwork_deferred),
+            ("Automatic relaxation", overall["artwork_automatic_relaxed"]), ("Download failover", overall["artwork_download_failover"])) if value)
+        log_block(logger, "Summary", "── Artwork · This run ──", [
+            *table, "Outcomes", *(f"  {change}" for change in changes),
+            *(line.removeprefix("[Summary] ") for line in lines if line.startswith((
+                "[Summary] Artwork current sources", "[Summary] Artwork write sources",
+            ))),
+        ])
+    cleanup_lines = [
+        line.removeprefix("[Summary] ") for line in lines if line.startswith(("[Summary] Cleanup", "[Summary] Dry run"))
+    ]
+    if cleanup_lines:
+        log_block(logger, "Summary", "── Cleanup ──", (
+            f"{heading}\n    " + "\n    ".join(details) if details else heading
+            for heading, *details in (line.split(" | ") for line in cleanup_lines)
+        ))
+    if config.get("_scan_summary"):
+        log_section(logger, "Summary", "Scan schedule")
+    for name, reason, _last, _due, scheduled, _cleanup in config.get("_scan_summary", []):
+        logger.info(f"[Summary] Scan | {name} | Reason: {reason} | Next eligible slot: {_local_slot(scheduled)}")
+    if readback := config.get("_readback_summary"):
+        log_block(logger, "Summary", "── Plex verification ──", readback.removeprefix("Plex readback | ").split(" | "))
+    log_block(logger, "Summary", "── Storage ──", [
+        *storage_rows, f"Runtime: {human_readable_size(sum(runtime_storage.values()))} | {sample_label}",
+    ])
     for line in lines:
-        logger.info(line)
+        logger.debug(line)
     for filesystem, free, required in storage_warnings:
         logger.warning(
             "[Storage] Low free space | Filesystem: %s | Free: %s | Required: %s",

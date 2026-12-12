@@ -1,8 +1,12 @@
 import asyncio
 import copy
+import hashlib
+import logging
 import math
+import stat
 import time
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import yaml
@@ -25,19 +29,28 @@ from helper.incremental import (
     artwork_schedule_summary,
     child_inventory_fingerprint,
     metadata_schedule_summary,
+    normalize_plex_updated_at,
     plan_items,
+    scoped_cache_by_rating_key,
     utc_now,
 )
-from helper.io import sha256_file
 from helper.logging import (
     PlexMetadataProgress,
-    format_fields,
+    capture_item_notices,
+    format_log_counts,
+    item_notice_lines,
+    log_block,
+    log_code_label,
     log_item_outcomes,
     log_processing_event,
+    log_section,
+    record_item_notices,
 )
+from helper.managed_poster_repair import repair_paths
 from helper.performance import tracker_for
-from helper.plex import get_plex_metadata, plex_operation
+from helper.plex import get_plex_metadata, plex_listed_edition, plex_operation
 from helper.plex_metadata import apply_plex_metadata
+from helper.provider_retry import plex_recovery_policy
 from helper.report_identity import item_report_record
 from helper.state_db import (
     clear_item_retries,
@@ -54,6 +67,7 @@ from modules.kometa import (
     normalize_metadata_order,
     remove_deprecated_metadata_fields,
     validate_metadata_document,
+    verify_kometa_snapshot,
     write_kometa_metadata,
 )
 from modules.utils import get_asset_path
@@ -93,6 +107,7 @@ def annotate_metadata_coverage(
     if not isinstance(stats, dict) or stats.get("metadata_action") in {
         "failed",
         "not_due",
+        "partial",
     }:
         return None
     current = _metadata_coverage_value(stats.get("percent"))
@@ -117,22 +132,25 @@ def annotate_metadata_coverage(
     previous = _metadata_coverage_value(
         cached_entry.get("metadata_coverage_percent")
     )
-    if previous is None:
+    output_delta = stats.get("kometa_coverage_delta")
+    if output_delta and output_delta["lost_fields"]:
+        transition = "regressed"
+    elif previous is None:
         transition = "first_incomplete" if current < 100.0 else "baseline"
     elif current > previous:
         transition = "improved"
     elif current < previous:
-        transition = "regressed"
+        if output_delta is None:
+            transition = "regressed"
+        elif output_delta["new_episodes"]:
+            transition = "new_episodes"
+        else:
+            transition = "lower_source_coverage"
     else:
         transition = "unchanged"
     stats["metadata_previous_percent"] = previous
     stats["metadata_coverage_transition"] = transition
     return current
-
-
-def _output_snapshot(path):
-    exists = path.exists()
-    return exists, sha256_file(path) if exists else None
 
 
 def _normalized_artwork_provider(value):
@@ -221,6 +239,7 @@ def _record_artwork_evaluation(
     path,
     *,
     season_number=None,
+    provider=None,
 ):
     """Record an exact, successful destination check for ledger reconciliation."""
     records = config.get("_artwork_evaluations")
@@ -241,8 +260,9 @@ def _record_artwork_evaluation(
                 "title": metadata_key_for_meta(meta),
                 "asset_type": report_asset,
                 "action": action,
+                "provider": provider,
                 "destination_state": "present",
-                "destination": str(path.resolve()),
+                "destination": str(path),
             },
             meta,
             season_number=season_number,
@@ -251,11 +271,14 @@ def _record_artwork_evaluation(
 
 
 def _read_existing_metadata(path, validate_schema):
-    with path.open("r", encoding="utf-8") as stream:
-        document = yaml.safe_load(stream) or {}
+    try:
+        source = path.read_bytes()
+    except FileNotFoundError:
+        return {}, (False, None)
+    document = yaml.safe_load(source.decode("utf-8")) or {}
     if validate_schema:
         validate_metadata_document(document)
-    return document
+    return document, (True, hashlib.sha256(source).hexdigest())
 
 
 def apply_cached_tmdb_recovery(meta, cache):
@@ -385,31 +408,6 @@ def format_item_failures(item_errors):
     return "; ".join(details)
 
 
-def find_ambiguous_editions(metadata):
-    groups = {}
-    for meta in metadata:
-        if (meta.get("library_type") or "").lower() != "movie":
-            continue
-        key = (meta.get("title"), meta.get("year"))
-        groups.setdefault(key, []).append(meta)
-
-    ambiguous = []
-    for (title, year), entries in groups.items():
-        if len(entries) < 2:
-            continue
-        edition_counts = Counter(entry.get("edition_title") for entry in entries)
-        duplicate_editions = [
-            "blank" if edition is None else str(edition)
-            for edition, count in edition_counts.items()
-            if count > 1
-        ]
-        if duplicate_editions:
-            ambiguous.append(
-                f"{title} ({year}): duplicate editions {', '.join(duplicate_editions)}"
-            )
-    return ambiguous
-
-
 def cleanup_inventory_errors(metadata, feature_flags):
     errors = []
     asset_cleanup_enabled = any(
@@ -441,10 +439,22 @@ def cleanup_inventory_errors(metadata, feature_flags):
             )
     return errors
 
+def _confirmed_yaml_recoveries(document, recoveries):
+    for title, claims in recoveries:
+        seasons = document.get("metadata", {}).get(title, {}).get("seasons", {})
+        for (season, episode), (receipt, proof) in claims.items():
+            season_data = seasons.get(season, seasons.get(str(season), {}))
+            episodes = season_data.get("episodes", {})
+            entry = episodes.get(episode, episodes.get(str(episode), {}))
+            if all(entry.get(field) == value for field, value in proof.items()):
+                yield receipt
+
+
 async def process_item(
     plex_item, consolidated_metadata, config, feature_flags=None, existing_yaml_data=None,  library_name="Unknown",
     existing_assets=None, session=None, ignored_fields=None, incremental_fingerprint=None,
     work_reasons=None,
+    premiere_seasons=(), episode_gap_only=False,
 ):
     if ignored_fields is None:
         ignored_fields = set()
@@ -474,14 +484,16 @@ async def process_item(
     for output in ("poster", "background", "season"):
         if output in exception_scopes:
             effective_flags[output] = False
-    item_config = config
+    item_config = {**config, "_episode_gap_only": True} if episode_gap_only else config
     if exception_scopes or _item_exception_seasons(config, meta):
-        item_config = dict(config)
+        item_config = dict(item_config)
         item_config["plex_metadata"] = dict(config.get("plex_metadata", {}))
         if {"all", "metadata", "plex_metadata"} & exception_scopes:
             item_config["plex_metadata"]["enabled"] = False
             effective_flags["plex_metadata"] = False
         item_config["_excluded_seasons"] = _item_exception_seasons(config, meta)
+    if premiere_seasons and meta.get("child_inventory_complete"):
+        item_config = {**item_config, "_premiere_seasons": premiere_seasons}
     artwork_gaps = config.get("_artwork_gaps")
     gap_start = len(artwork_gaps) if isinstance(artwork_gaps, list) else 0
     if work_reasons is not None:
@@ -493,6 +505,7 @@ async def process_item(
             effective_flags.get("metadata_enhanced", False)
             and "metadata" in work_reasons
         )
+        effective_flags["plex_metadata"] = bool(effective_flags.get("plex_metadata") and "metadata" in work_reasons)
         effective_flags["poster"] = bool(
             effective_flags.get("poster", False) and "poster" in work_reasons
         )
@@ -503,30 +516,44 @@ async def process_item(
             effective_flags.get("season", False) and "season" in work_reasons
         )
 
+        if {"repair_only_poster", "repair_only_season"} & work_reasons:
+            vacant = repair_paths(item_config, meta, work_reasons, get_asset_path)
+            if "repair_only_poster" in work_reasons:
+                effective_flags["poster"] &= "poster" in vacant
+            if "repair_only_season" in work_reasons:
+                seasons = {int(output.split()[1]) for output in vacant if output.startswith("season ")}
+                effective_flags["season"] &= bool(seasons)
+                item_config = {**item_config, "_repair_seasons": seasons}
+
+    notices = {}
     try:
-        if library_type == "movie":
-            stats = await build_movie(
-                item_config, consolidated_metadata,
-                existing_yaml_data=existing_yaml_data, session=session,
-                ignored_fields=ignored_fields, existing_assets=existing_assets,
-                meta=meta, feature_flags=effective_flags
-            )
-        elif library_type in ("show", "tv"):
-            stats = await build_tv(
-                item_config, consolidated_metadata,
-                existing_yaml_data=existing_yaml_data, session=session,
-                ignored_fields=ignored_fields, existing_assets=existing_assets,
-                meta=meta, feature_flags=effective_flags
-            )
-        else:
-            raise ItemProcessingError(f"Unsupported library type: {library_type}")
+        with capture_item_notices() as notices:
+            if library_type == "movie":
+                stats = await build_movie(
+                    item_config, consolidated_metadata,
+                    existing_yaml_data=existing_yaml_data, session=session,
+                    ignored_fields=ignored_fields, existing_assets=existing_assets,
+                    meta=meta, feature_flags=effective_flags
+                )
+            elif library_type in ("show", "tv"):
+                stats = await build_tv(
+                    item_config, consolidated_metadata,
+                    existing_yaml_data=existing_yaml_data, session=session,
+                    ignored_fields=ignored_fields, existing_assets=existing_assets,
+                    meta=meta, feature_flags=effective_flags
+                )
+            else:
+                raise ItemProcessingError(f"Unsupported library type: {library_type}")
     except asyncio.CancelledError:
         raise
     except Exception as e:
         failure_label = _item_failure_label(plex_item)
-        log_processing_event(
-            "processing_failed_item", full_title=failure_label, error=str(e)
-        )
+        identity = f"{library_name} · {failure_label}"
+        record_item_notices(identity, {("error", "Processing failed"), *((level, cause) for level, cause, _ in notices)})
+        details = ["Errors", "  Processing failed", f"    Reason: {e}", *item_notice_lines(notices, "error")]
+        if warnings := list(item_notice_lines(notices, "warning")):
+            details.extend(["Warnings", *warnings])
+        log_block(logging.getLogger(), "Item", identity, details, level="error")
         raise ItemProcessingError(f"Failed to process {failure_label}") from e
     failed_actions = []
     deferred_actions = []
@@ -543,7 +570,7 @@ async def process_item(
         )
         deferred_actions.extend(
             stats.get(name)
-            for name in ("poster_action", "background_action")
+            for name in ("metadata_action", "poster_action", "background_action")
             if stats.get(name) == "deferred"
         )
         deferred_actions.extend(
@@ -553,19 +580,59 @@ async def process_item(
         )
     if not isinstance(stats, dict):
         raise ItemProcessingError(f"Builder returned no result for {full_title}")
-    plex_result = await apply_plex_metadata(
-        plex_item,
-        stats.pop("plex_candidate", None),
-        item_config,
-        meta,
-    )
+    candidate = stats.pop("plex_candidate", None)
+    recoveries = stats.get("_episode_recoveries") or {}
+    if recoveries and candidate and effective_flags.get("plex_metadata"):
+        if not effective_flags.get("dry_run", False):
+            item_config["_provider_retry_state"].checkpoint(receipt for receipt, _ in recoveries.values())
+        candidate["_episode_recovery_slots"] = {
+            f"episode:{season}:{episode}": {
+                ("originallyAvailableAt" if field == "originally_available" else field): value
+                for field, value in proof.items()
+            }
+            for (season, episode), (_, proof) in recoveries.items()
+        }
+    with capture_item_notices(notices):
+        plex_result = await apply_plex_metadata(plex_item, candidate, item_config, meta)
+    if recoveries and mode_check(item_config, "plex"):
+        stats.pop("_episode_recoveries", None)
+        queue = item_config["_provider_retry_state"].episodes
+        confirmed = plex_result.get("confirmed_episode_recoveries", set())
+        held = plex_result.get("held_episode_recoveries", {})
+        for (season, episode), (receipt, proof) in recoveries.items():
+            child = f"episode:{season}:{episode}"
+            if child in confirmed:
+                queue.acknowledge((receipt,))
+            elif child in held:
+                reasons = held[child]
+                if queue.hold_output(
+                    receipt, proof, reasons, plex_recovery_policy(item_config),
+                    meta.get("episode_evidence", {}).get((season, episode), {}), meta.get("updatedAt"),
+                ):
+                    log_processing_event(
+                        "processing_episode_policy_hold", library_name=library_name, full_title=full_title,
+                        episode=f"S{season:02d}E{episode:02d}",
+                        reasons=", ".join(sorted({
+                            "locked_skipped": "Locked Plex field",
+                            "existing_skipped": "Existing Plex value",
+                            "policy_excluded": "Excluded by Plex metadata settings",
+                            "conflict": "Plex value was edited",
+                        }[reason] for reason in reasons.values())),
+                    )
     stats["plex_metadata_writes"] = plex_result.get("writes", 0)
-    if effective_flags.get("plex_metadata", False):
+    if "episode_writes" in plex_result:
+        stats["metadata_episodes_updated"] = plex_result["episode_writes"]
+    if stats.get("metadata_action") == "partial" and plex_result.get("failures"):
+        stats["metadata_action"] = "failed"
+        stats["metadata_failure_reason"] += f" | Plex metadata API failures: {plex_result['failures']}"
+    if effective_flags.get("plex_metadata", False) and stats.get("metadata_action") not in {"deferred", "failed", "partial"}:
         stats["metadata_action"] = (
             "failed"
             if plex_result.get("failures")
             else ("upgraded" if plex_result.get("writes") else "skipped")
         )
+        if plex_result.get("failures"):
+            stats["metadata_failure_reason"] = f"Plex metadata API failures: {plex_result['failures']}"
     if plex_result.get("writes") and hasattr(plex_item, "reload"):
         await plex_operation(
             lambda: plex_item.reload(),
@@ -578,7 +645,7 @@ async def process_item(
             if hasattr(updated_at, "isoformat")
             else (str(updated_at) if updated_at is not None else None)
         )
-    if effective_flags.get("plex_metadata", False) and not effective_flags.get(
+    if effective_flags.get("plex_metadata", False) and stats.get("metadata_action") not in {"deferred", "failed", "partial"} and not stats.get("metadata_recovery_only") and not effective_flags.get(
         "dry_run", False
     ):
         normalized_type = "tv" if library_type == "show" else library_type
@@ -600,7 +667,7 @@ async def process_item(
         stats["_retry_error"] = (
             "Plex metadata writes deferred by the per-run safety limit"
             if plex_result.get("deferred")
-            else "Artwork deferred because of disk pressure"
+            else "Output deferred; see provider and storage findings for this item"
         )
     if failed_actions:
         new_gaps = (
@@ -620,7 +687,7 @@ async def process_item(
                 "Identity or output path requires user correction"
             )
         else:
-            stats["_retry_error"] = stats.get("_retry_error") or (
+            stats["_retry_error"] = stats.get("metadata_failure_reason") or stats.get("_retry_error") or (
                 "Builder or Plex metadata action reported a recoverable failure"
             )
     item_cache_key = cache_key_for_meta(meta)
@@ -633,7 +700,7 @@ async def process_item(
     )
     if (
         coverage_value is not None
-        and stats.get("metadata_action") not in {"failed", "not_due"}
+        and stats.get("metadata_action") not in {"failed", "deferred", "not_due", "partial"}
         and not effective_flags.get("dry_run", False)
     ):
         normalized_type = "tv" if library_type == "show" else library_type
@@ -649,7 +716,9 @@ async def process_item(
         )
         cached_entry = load_cache().get(item_cache_key, cached_entry)
     storage_files = []
+    poster_evidence = {}
     artwork_file_counts = Counter()
+    file_counts_by_type = Counter()
     artwork_current_providers = Counter()
     if not effective_flags.get("dry_run", False):
         storage_targets = []
@@ -689,63 +758,84 @@ async def process_item(
                     )
                 )
         for asset_type, season_number, action, path in storage_targets:
+            output = f"season {season_number} poster" if asset_type == "season" else asset_type
+            if asset_type != "background" and action != "not_due":
+                state = "source_missing" if action == "missing" else "policy_protected" if action in {
+                    "policy_missing", "policy_preserved"
+                } else "deferred"
+                poster_evidence[output] = [state, str(path) if path else None]
+            file_counts_by_type[asset_type + "_checked"] += 1
             artwork_file_counts["expected"] += 1
             if path is None:
                 artwork_file_counts["absent"] += 1
                 continue
             try:
-                if not path.is_file():
-                    artwork_file_counts["absent"] += 1
-                    continue
-                size = path.stat().st_size
-                storage_files.append(
-                    {
-                        "asset_type": asset_type,
-                        "path": str(path.resolve()),
-                        "bytes": size,
-                    }
-                )
-                artwork_file_counts["present"] += 1
-                artwork_current_providers[
-                    _current_artwork_provider(
-                        stats,
-                        cached_entry,
-                        asset_type,
-                        action,
-                        path,
-                        season_number=season_number,
-                    )
-                ] += 1
-                _record_artwork_evaluation(
-                    config,
-                    meta,
-                    library_name,
-                    asset_type,
-                    action,
-                    path,
-                    season_number=season_number,
-                )
-            except OSError:
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError("artwork destination is not a regular file")
+                resolved = path.resolve()
+            except (FileNotFoundError, NotADirectoryError):
                 artwork_file_counts["absent"] += 1
                 continue
+            except OSError:
+                artwork_file_counts["unreadable"] += 1
+                file_counts_by_type[asset_type + "_unreadable"] += 1
+                if output in poster_evidence:
+                    poster_evidence[output][0] = "deferred"
+                continue
+            size = info.st_size
+            if output in poster_evidence and size and action not in {"failed", "deferred"}:
+                poster_evidence[output][0] = "policy_protected" if action in {"preserved", "policy_preserved"} else "verified"
+            storage_files.append(
+                {
+                    "asset_type": asset_type,
+                    "path": str(resolved),
+                    "bytes": size,
+                }
+            )
+            file_counts_by_type[asset_type + "_present"] += 1
+            artwork_file_counts["present"] += 1
+            provider = _current_artwork_provider(
+                stats, cached_entry, asset_type, action, path, season_number=season_number
+            )
+            artwork_current_providers[provider] += 1
+            _record_artwork_evaluation(
+                config,
+                meta,
+                library_name,
+                asset_type,
+                action,
+                resolved,
+                provider=provider,
+                season_number=season_number,
+            )
+    if "_coverage_items" in config:
+        child_inventory = meta.get("seasons_episodes")
+        children = None if child_inventory is None or not meta.get("child_inventory_complete", True) else {
+            str(n): list(child_inventory.get(n, child_inventory.get(str(n), [])))
+            for n in set(meta.get("plex_seasons") or []) | set(child_inventory)
+        }
+        config["_coverage_items"][library_name, str(meta.get("ratingKey"))] = {
+            "children": children, "posters": poster_evidence, "exceptions": sorted(exception_scopes),
+            "excluded_seasons": sorted(item_config.get("_excluded_seasons", ())),
+            "metadata_deferred": (
+                stats.get("metadata_action") in {"failed", "deferred", "partial"} or bool(stats.get("metadata_recovery_only"))
+            ),
+        }
     stats["storage_files"] = storage_files
+    stats["file_counts_by_type"] = dict(file_counts_by_type)
     stats["artwork_file_counts"] = dict(artwork_file_counts)
     stats["artwork_current_providers"] = dict(artwork_current_providers)
-    if artwork_file_counts.get("absent", 0):
-        log_processing_event(
-            "processing_artwork_reconciliation",
-            library_name=library_name,
-            full_title=full_title,
-            expected=artwork_file_counts.get("expected", 0),
-            present=artwork_file_counts.get("present", 0),
-            absent=artwork_file_counts.get("absent", 0),
-        )
     log_item_outcomes(
         library_name,
         full_title,
         stats,
         effective_flags,
+        rating_key=meta.get("ratingKey"),
+        work=", ".join(log_code_label(reason) for reason in sorted(work_reasons or ())) or "Configured work",
+        notices=notices,
     )
+    stats.pop("artwork_provider_attempts", None)
     return stats
 
 plex_metadata_dict = {}
@@ -754,15 +844,18 @@ async def process_library(
     season_cache=None, episode_cache=None, movie_cache=None, session=None, ignored_fields=None,
     full_scan=True, rating_keys=None, incremental_fingerprint=None,
     all_items=None, global_identity_counts=None, global_edition_counts=None,
-    explain_selection=False, change_rating_keys=None,
+    explain_selection=False, change_rating_keys=None, collect_item_results=True, unchanged_documents=None,
+    library_available=None, hydrate_planned_items=None,
 ):
     global plex_metadata_dict
 
     library_name = library_section.title
+    timings = config.get("_library_timings", {})
+    processing_started = time.monotonic()
     if ignored_fields is None:
         ignored_fields = {"runtime", "guest"}
     existing_yaml_data = {}
-    original_yaml_data = {}
+    output_changed = False
     normalized_metadata_order = 0
 
     if library_item_counts is not None:
@@ -775,7 +868,9 @@ async def process_library(
     metadata_coverage_improved = metadata_coverage_regressed = 0
     metadata_coverage_first_incomplete = 0
     season_count = episode_count = 0
-    meta_downloaded = meta_upgraded = meta_skipped = meta_failed = 0
+    meta_downloaded = meta_upgraded = meta_skipped = meta_failed = meta_partial = 0
+    meta_not_scheduled = meta_deferred = 0
+    metadata_episodes_held = metadata_episodes_updated = 0
     plex_metadata_writes = 0
     poster_downloaded = poster_upgraded = poster_adopted = poster_skipped = poster_not_due = poster_preserved = poster_missing = poster_deferred = poster_failed = 0
     poster_policy_preserved = poster_policy_missing = 0
@@ -832,32 +927,41 @@ async def process_library(
             else {}
         )
         incremental_cache = load_cache()
+        target_keys = {str(key) for key in (rating_keys or ()) if str(key).strip()}
+        scope_items = all_items if not target_keys else [
+            item for item in all_items if str(getattr(item, "ratingKey", "")) in target_keys
+        ]
+        snapshot = scoped_cache_by_rating_key(
+            incremental_cache, scope_items, server_id=server_id, library_uuid=library_uuid
+        ) if scope_items else {}
         schedule_now = utc_now()
-        planned_items = plan_items(
-            all_items,
-            incremental_cache,
-            incremental_fingerprint,
-            full_scan=full_scan,
-            rating_keys=rating_keys,
-            config=config,
-            feature_flags=feature_flags,
-            server_id=server_id,
-            library_uuid=library_uuid,
-            retry_rating_keys=due_retries,
-            change_rating_keys=change_rating_keys,
-            now=schedule_now,
-        )
-        artwork_schedule = artwork_schedule_summary(
-            all_items,
-            incremental_cache,
-            planned_items,
-            config,
-            feature_flags=feature_flags,
-            rating_keys=rating_keys,
-            now=schedule_now,
-            server_id=server_id,
-            library_uuid=library_uuid,
-        )
+        def build_plan(inventory):
+            return plan_items(
+                inventory,
+                incremental_cache,
+                incremental_fingerprint,
+                full_scan=full_scan and not config.get("_tmdb_selective_planning"),
+                rating_keys=rating_keys,
+                config=config,
+                feature_flags=feature_flags,
+                server_id=server_id,
+                library_uuid=library_uuid,
+                retry_rating_keys=due_retries,
+                change_rating_keys=change_rating_keys,
+                now=schedule_now,
+                cache_by_rating_key=snapshot,
+            )
+        planned_items = build_plan(all_items)
+        if hydrate_planned_items is not None:
+            hydrated, fallback = await hydrate_planned_items([planned.item for planned in planned_items])
+            if fallback is not None:
+                all_items = fallback
+                planned_items = build_plan(all_items)
+            else:
+                planned_items = [
+                    replace(planned, item=item)
+                    for planned, item in zip(planned_items, hydrated, strict=True)
+                ]
         metadata_schedule = metadata_schedule_summary(
             all_items,
             incremental_cache,
@@ -866,6 +970,7 @@ async def process_library(
             feature_flags=feature_flags,
             rating_keys=rating_keys,
             now=schedule_now,
+            cache_by_rating_key=snapshot,
             server_id=server_id,
             library_uuid=library_uuid,
         )
@@ -898,6 +1003,7 @@ async def process_library(
                 library_uuid,
                 started_items,
             )
+        log_section(logging.getLogger(), "Processing", library_name)
         log_processing_event(
             "processing_library_items",
             library_name=library_name,
@@ -905,6 +1011,17 @@ async def process_library(
             total_items=total_items,
             scan_mode="full" if full_scan else "incremental",
         )
+        selection_reports = config.get("_run_selection")
+        if selection_reports is not None:
+            selection_reports[library_name] = {
+                "scan": "targeted" if target_keys or config.get("_execution", {}).get("tmdb_ids")
+                else "full" if full_scan else "incremental",
+                "available": total_library_items if library_available is None else library_available,
+                "eligible": len(scope_items),
+                "selected": total_items,
+                "causes": dict(Counter(cause for planned in planned_items for cause in planned.selection_causes)),
+                "operations": dict(Counter(reason for planned in planned_items for reason in planned.reasons)),
+            }
         if explain_selection:
             target_keys = {
                 str(value) for value in (rating_keys or []) if str(value).strip()
@@ -925,18 +1042,15 @@ async def process_library(
                     library_name=library_name,
                     rating_key=getattr(planned.item, "ratingKey", "unknown"),
                     title=getattr(planned.item, "title", "Unknown"),
-                    causes=", ".join(sorted(planned.selection_causes)),
-                    work=", ".join(sorted(planned.reasons)),
+                    causes=", ".join(map(log_code_label, sorted(planned.selection_causes))),
+                    work=", ".join(map(log_code_label, sorted(planned.reasons))),
                 )
             log_processing_event(
                 "processing_selection_summary",
                 library_name=library_name,
                 selected=len(planned_items),
                 skipped=max(0, candidate_count - len(planned_items)),
-                causes=(
-                    format_fields(*sorted(cause_counts.items()))
-                    or "none"
-                ),
+                causes=format_log_counts(cause_counts),
             )
             return []
 
@@ -967,8 +1081,29 @@ async def process_library(
                     "ratingKey": getattr(item, "ratingKey", None),
                 })
                 metadata_errors.append((item, e))
-                log_processing_event("processing_failed_metadata", title=title, year=year, media_type=media_type, error=str(e))
+                identity = f"{library_name} · {_item_failure_label(item)}"
+                record_item_notices(identity, {("error", "Plex metadata read failed")})
+                log_block(logging.getLogger(), "Item", identity, (
+                    "Errors", "  Could not read Plex metadata", f"    Reason: {e}",
+                ), level="error")
 
+        artwork_schedule = artwork_schedule_summary(
+            all_items,
+            incremental_cache,
+            planned_items,
+            config,
+            feature_flags=feature_flags,
+            rating_keys=rating_keys,
+            now=schedule_now,
+            cache_by_rating_key=snapshot,
+            server_id=server_id,
+            library_uuid=library_uuid,
+            live_seasons={
+                str(meta.get("ratingKey")): meta["plex_seasons"]
+                for meta in preloaded_metadata
+                if meta.get("child_inventory_complete") and "plex_seasons" in meta
+            },
+        )
         if metadata_errors:
             if persistent_recovery:
                 for failed_item, failure in metadata_errors:
@@ -1023,6 +1158,13 @@ async def process_library(
                     touch=False,
                     record_mismatch=not feature_flags.get("dry_run", False),
                 )
+        retry_state = config.get("_provider_retry_state")
+        if full_scan and not metadata_errors and retry_state and config.get("_provider_retry_scope"):
+            retry_state.episodes.note_inventory(
+                config["_provider_retry_scope"], preloaded_metadata,
+                {str(item.ratingKey): vars(item)["leafCount"] for item in items
+                 if isinstance(vars(item).get("leafCount"), int)},
+            )
         if feature_flags.get("cleanup", False):
             inventory_errors = cleanup_inventory_errors(
                 preloaded_metadata, feature_flags
@@ -1040,8 +1182,7 @@ async def process_library(
                 "library_type": (getattr(item, "type", None) or "").lower(),
                 "library_name": library_name,
                 "ratingKey": getattr(item, "ratingKey", None),
-                "edition_title": getattr(item, "editionTitle", None)
-                or getattr(item, "edition", None),
+                "edition_title": plex_listed_edition(item),
             }
             for item in all_items
         ]
@@ -1130,33 +1271,35 @@ async def process_library(
             if not feature_flags["dry_run"]:
                 metadata_dir.mkdir(parents=True, exist_ok=True)
             output_path = metadata_dir / f"{library_type}_metadata.yml"
-            output_snapshot = await asyncio.to_thread(_output_snapshot, output_path)
-            if output_path.exists():
-                try:
-                    existing_yaml_data = await asyncio.to_thread(
-                        _read_existing_metadata,
-                        output_path,
-                        config.get("output", {}).get("validate_schema", True),
-                    )
-                except Exception as e:
-                    log_processing_event("processing_failed_parse_yaml", output_path=output_path, error=str(e))
-                    raise LibraryProcessingError(
-                        f"Unable to parse existing metadata file: {output_path}"
-                    ) from e
-            original_yaml_data = copy.deepcopy(existing_yaml_data)
-            remove_deprecated_metadata_fields(existing_yaml_data, library_type)
+            if unchanged_documents is not None:
+                unchanged_documents.pop(output_path, None)
+            try:
+                existing_yaml_data, output_snapshot = await asyncio.to_thread(
+                    _read_existing_metadata, output_path, config.get("output", {}).get("validate_schema", True)
+                )
+            except Exception as e:
+                log_processing_event("processing_failed_parse_yaml", output_path=output_path, error=str(e))
+                raise LibraryProcessingError(f"Unable to parse existing metadata file: {output_path}") from e
+            removed_fields = remove_deprecated_metadata_fields(existing_yaml_data, library_type)
             normalized_metadata_order = normalize_metadata_order(existing_yaml_data)
-            consolidated_metadata = existing_yaml_data if existing_yaml_data else {"metadata": {}}
+            output_changed = bool(removed_fields or normalized_metadata_order or not existing_yaml_data)
+            consolidated_metadata = existing_yaml_data or {"metadata": {}}
 
         existing_assets = set()
+        failure_examples = []
+        partial_examples = []
+        file_counts_by_type = Counter()
         all_stats = []
         successful_retry_keys = set()
         pending_incremental = []
+        kometa_episode_recoveries = []
 
         async def process_and_collect(planned):
-            nonlocal poster_size, background_size, season_poster_size, total_asset_size
+            nonlocal consolidated_metadata, output_changed, poster_size, background_size, season_poster_size, total_asset_size
             nonlocal completed, incomplete, season_count, episode_count
-            nonlocal meta_downloaded, meta_upgraded, meta_skipped, meta_failed
+            nonlocal meta_downloaded, meta_upgraded, meta_skipped, meta_failed, meta_partial
+            nonlocal meta_not_scheduled, meta_deferred
+            nonlocal metadata_episodes_held, metadata_episodes_updated
             nonlocal metadata_coverage_improved, metadata_coverage_regressed
             nonlocal metadata_coverage_first_incomplete
             nonlocal plex_metadata_writes
@@ -1174,6 +1317,7 @@ async def process_library(
             item = planned.item
             item_metadata = {"metadata": {}}
             item_started = time.monotonic()
+            episode_gap_only = planned.selection_causes == {"episode_gap_retry_due"}
             rating_key = getattr(item, "ratingKey", None)
             plex_updated_at = getattr(item, "updatedAt", None)
             plex_updated_at = (
@@ -1183,13 +1327,25 @@ async def process_library(
             )
             writable_state = persistent_recovery
             try:
+                # A worker may edit nested season, episode or tag values. Give it
+                # an isolated title only when it actually has metadata work.
+                working_entries = {}
+                entries = existing_yaml_data.get("metadata", {})
+                if entries and "metadata" in planned.reasons:
+                    item_meta = meta_by_rating_key.get(str(getattr(item, "ratingKey", item)))
+                    if item_meta:
+                        title_key = metadata_key_for_meta(item_meta)
+                        if title_key in entries:
+                            working_entries[title_key] = copy.deepcopy(entries[title_key])
                 stats = await process_item(
                     plex_item=item, consolidated_metadata=item_metadata, config=config,
-                    feature_flags=feature_flags, existing_yaml_data=existing_yaml_data,
+                    feature_flags=feature_flags, existing_yaml_data={"metadata": working_entries},
                     library_name=library_name, existing_assets=existing_assets,
                     session=session, ignored_fields=ignored_fields,
                     incremental_fingerprint=incremental_fingerprint,
                     work_reasons=planned.reasons,
+                    premiere_seasons=getattr(planned, "premiere_seasons", ()),
+                    episode_gap_only=episode_gap_only,
                 )
             except asyncio.CancelledError:
                 if writable_state and rating_key is not None:
@@ -1221,11 +1377,9 @@ async def process_library(
             finally:
                 performance = tracker_for(config)
                 if performance:
-                    performance.record_item(
-                        library_name,
-                        getattr(item, "ratingKey", None),
-                        time.monotonic() - item_started,
-                    )
+                    duration = time.monotonic() - item_started
+                    performance.record_item(library_name, getattr(item, "ratingKey", None), duration)
+                    performance.record_episode_gap_item(episode_gap_only, duration)
             if stats and isinstance(stats, dict):
                 # Third-party/test builders predating the private marker are
                 # successful unless they explicitly report a deferred action.
@@ -1251,11 +1405,25 @@ async def process_library(
                     elif incremental_success:
                         successful_retry_keys.add(str(rating_key))
                 generated_entries = item_metadata.get("metadata", {})
+                # Include in-place edits even when a builder returns no replacement.
+                # No worker has a reference into the shared output document.
+                working_entries = {name: entry for name, entry in working_entries.items() if entry != entries[name]}
                 if isinstance(generated_entries, dict):
-                    consolidated_metadata.setdefault("metadata", {}).update(
-                        generated_entries
-                    )
-                all_stats.append(stats)
+                    working_entries.update(generated_entries)
+                for name, entry in working_entries.items():
+                    destination = consolidated_metadata.get("metadata", {})
+                    if name not in destination or destination[name] != entry:
+                        if consolidated_metadata is existing_yaml_data:
+                            destination = destination.copy()
+                            consolidated_metadata = {**existing_yaml_data, "metadata": destination}
+                        destination[name] = copy.deepcopy(entry)
+                        output_changed = True
+                recovery_title = stats.pop("_episode_recovery_title", None)
+                if verified := stats.pop("_episode_recoveries", None):
+                    kometa_episode_recoveries.append((recovery_title, verified))
+                if collect_item_results:
+                    all_stats.append(stats)
+                file_counts_by_type.update(stats.get("file_counts_by_type", {}))
                 file_counts = stats.get("artwork_file_counts") or {}
                 artwork_file_expected += int(file_counts.get("expected", 0) or 0)
                 artwork_file_present += int(file_counts.get("present", 0) or 0)
@@ -1274,18 +1442,18 @@ async def process_library(
                     incremental_success
                     and not feature_flags.get("dry_run", False)
                 ):
-                    pending_count = (
-                        stats.get("metadata_pending_count", 0)
-                        if "metadata" in planned.reasons
-                        else None
-                    )
+                    metadata_planned = "metadata" in planned.reasons and not stats.get("metadata_recovery_only")
+                    metadata_action = stats.get("metadata_action")
+                    metadata_evaluated = metadata_planned and metadata_action in {None, "downloaded", "upgraded", "skipped", "partial"}
+                    pending_count = stats.get("metadata_pending_count", 0) if metadata_planned else None
+                    item_identity = meta_by_rating_key.get(str(getattr(item, "ratingKey", "")))
                     pending_incremental.append(
                         (
-                            meta_by_rating_key.get(
-                                str(getattr(item, "ratingKey", ""))
-                            ),
+                            item_identity,
                             pending_count,
-                            child_inventory_fingerprint(item),
+                            stats.get("metadata_pending_signature"),
+                            metadata_evaluated,
+                            child_inventory_fingerprint(item, config, item_identity),
                         )
                     )
 
@@ -1296,8 +1464,18 @@ async def process_library(
                     meta_upgraded += 1
                 elif action == "skipped":
                     meta_skipped += 1
+                elif action == "partial":
+                    meta_partial += 1
+                    partial_examples.append((_item_failure_label(item), stats.get("metadata_failure_reason", "See item log")))
                 elif action == "failed":
                     meta_failed += 1
+                    failure_examples.append((_item_failure_label(item), stats.get("metadata_failure_reason", "See item log")))
+                elif action == "deferred":
+                    meta_deferred += 1
+                elif action == "not_due" or (action is None and "metadata" not in planned.reasons):
+                    meta_not_scheduled += 1
+                metadata_episodes_held += stats.get("metadata_episodes_held", 0)
+                metadata_episodes_updated += stats.get("metadata_episodes_updated", 0)
                 plex_metadata_writes += stats.get("plex_metadata_writes", 0)
                 coverage_transition = stats.get("metadata_coverage_transition")
                 if coverage_transition == "improved":
@@ -1447,9 +1625,10 @@ async def process_library(
                             "plex_metadata",
                         )
                     )
-                    and stats.get("metadata_action") != "not_due"
+                    and stats.get("metadata_action") not in {"not_due", "partial"}
+                    and not stats.get("metadata_recovery_only")
                 ):
-                    is_complete = stats.get("is_complete", False)
+                    is_complete = stats.get("field_coverage_met", stats.get("is_complete", False))
                     if is_complete:
                         completed += 1
                     else:
@@ -1468,20 +1647,15 @@ async def process_library(
         for planned in planned_items:
             queue.put_nowait(planned)
         processed_items = len(metadata_errors)
-        plex_progress = None
+        library_progress = None
         progress_task = None
-        if (
-            total_items
-            and mode_check(config, "plex")
-            and feature_flags.get("plex_metadata", False)
-        ):
-            plex_progress = PlexMetadataProgress(library_name, total_items)
-            plex_progress.start()
+        direct_plex_progress = mode_check(config, "plex") and feature_flags.get("plex_metadata", False)
+        if total_items:
+            library_progress = PlexMetadataProgress(library_name, total_items, direct_plex=direct_plex_progress)
+            library_progress.start()
 
-        def update_plex_progress(*, force=False):
-            if plex_progress is None:
-                return False
-            return plex_progress.update(
+        def update_library_progress(*, force=False):
+            library_progress.update(
                 processed_items,
                 changed=meta_upgraded,
                 api_batches=plex_metadata_writes,
@@ -1494,15 +1668,15 @@ async def process_library(
             check_seconds = max(
                 1.0,
                 min(
-                    plex_progress.minimum_seconds,
-                    plex_progress.heartbeat_seconds,
+                    library_progress.minimum_seconds,
+                    library_progress.heartbeat_seconds,
                 ),
             )
             while processed_items < total_items:
                 await asyncio.sleep(check_seconds)
                 if processed_items >= total_items:
                     return
-                update_plex_progress()
+                update_library_progress()
 
         async def worker():
             nonlocal processed_items
@@ -1517,14 +1691,17 @@ async def process_library(
                     item_errors.append((_item_failure_label(planned.item), error))
                 finally:
                     processed_items += 1
-                    update_plex_progress(force=processed_items >= total_items)
+                    if processed_items < total_items or direct_plex_progress:
+                        update_library_progress(force=processed_items >= total_items)
                     queue.task_done()
 
+        queue_started = time.monotonic()
+        timings["Loading and planning"] = queue_started - processing_started
         workers = [
             asyncio.create_task(worker())
             for _ in range(min(max_concurrency, total_items))
         ]
-        if plex_progress is not None:
+        if library_progress is not None:
             progress_task = asyncio.create_task(progress_heartbeat())
         worker_cancelled = False
         try:
@@ -1542,6 +1719,7 @@ async def process_library(
             if progress_task is not None:
                 pending_tasks.append(progress_task)
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+            timings["Item processing (metadata and artwork)"] = time.monotonic() - queue_started
         if worker_cancelled:
             raise asyncio.CancelledError
 
@@ -1584,47 +1762,48 @@ async def process_library(
         if library_filesize is not None:
             library_filesize[library_name] = total_asset_size
 
-        output_changed = (
-            consolidated_metadata != original_yaml_data
-            or normalized_metadata_order > 0
-        )
-        if (
-            mode_check(config, "kometa")
-            and not feature_flags["dry_run"]
-            and items
-            and output_changed
-        ):
-            try:
-                output_config = config.get("output", {})
-                write_kometa_metadata(
-                    output_path,
-                    consolidated_metadata,
-                    validate_schema=output_config.get("validate_schema", True),
-                    backup_count=output_config.get("backup_count", 3),
-                    library_type=library_type,
-                    expected_snapshot=output_snapshot,
-                )
-                log_processing_event(
-                    "processing_metadata_saved",
-                    library_name=library_name,
-                    output_path=output_path,
-                    changed_items=meta_downloaded + meta_upgraded,
-                    normalized_entries=normalized_metadata_order,
-                )
-            except Exception as e:
-                log_processing_event(
-                    "processing_failed_write_metadata",
-                    library_name=library_name,
-                    output_path=output_path,
-                    error=str(e),
-                )
-                raise LibraryProcessingError(
-                    f"Unable to save metadata file: {output_path}"
-                ) from e
+        if mode_check(config, "kometa") and not feature_flags["dry_run"] and items:
+            if output_changed or kometa_episode_recoveries:
+                try:
+                    receipts = list(_confirmed_yaml_recoveries(consolidated_metadata, kometa_episode_recoveries))
+                    if receipts:
+                        config["_provider_retry_state"].checkpoint(receipts)
+                    if output_changed:
+                        output_config = config.get("output", {})
+                        output_started = time.monotonic()
+                        write_kometa_metadata(
+                            output_path, consolidated_metadata,
+                            validate_schema=output_config.get("validate_schema", True),
+                            backup_count=output_config.get("backup_count", 3),
+                            library_type=library_type,
+                            expected_snapshot=output_snapshot,
+                        )
+                        timings["Kometa YAML write"] = time.monotonic() - output_started
+                        log_processing_event(
+                            "processing_metadata_saved",
+                            library_name=library_name, output_path=output_path,
+                            changed_items=meta_downloaded + meta_upgraded,
+                            normalized_entries=normalized_metadata_order,
+                        )
+                    else:
+                        verify_kometa_snapshot(output_path, output_snapshot)
+                except Exception as e:
+                    log_processing_event(
+                        "processing_failed_write_metadata", library_name=library_name,
+                        output_path=output_path, error=str(e),
+                    )
+                    raise LibraryProcessingError(
+                        f"Unable to save metadata file: {output_path}"
+                    ) from e
+                if receipts:
+                    config["_provider_retry_state"].episodes.acknowledge(receipts)
         elif mode_check(config, "kometa") and feature_flags["dry_run"]:
             log_processing_event("processing_metadata_dry_run", library_name=library_name)
 
-        for meta, metadata_pending_count, plex_child_fingerprint in pending_incremental:
+        if unchanged_documents is not None and output_snapshot and output_snapshot[0] and not output_changed:
+            unchanged_documents[output_path] = (output_snapshot, existing_yaml_data)
+
+        for meta, metadata_pending_count, pending_signature, metadata_evaluated, plex_child_fingerprint in pending_incremental:
             if not meta:
                 continue
             media_type = (meta.get("library_type") or "unknown").lower()
@@ -1642,10 +1821,12 @@ async def process_library(
                 tvdb_id=meta.get("tvdb_id"),
                 edition=meta.get("edition_title"),
                 identity_source=meta.get("identity_source"),
-                plex_updated_at=meta.get("updatedAt"),
+                plex_updated_at=normalize_plex_updated_at(meta.get("updatedAt")),
                 plex_child_fingerprint=plex_child_fingerprint,
                 config_fingerprint=incremental_fingerprint,
                 metadata_pending_count=metadata_pending_count,
+                metadata_pending_signature=pending_signature,
+                **({"metadata_provider_checked_at": schedule_now.isoformat()} if metadata_evaluated else {}),
             )
 
         if (
@@ -1665,6 +1846,12 @@ async def process_library(
                 successful_retry_keys,
             )
 
+            config.setdefault("_native_observations", []).extend(
+                ({"server_id": server_id, "library_uuid": library_uuid, "library": library_name,
+                  "rating_key": key}, "item_processing", "retry_succeeded", True, {})
+                for key in successful_retry_keys
+            )
+
         run_metadata = feature_flags["metadata_basic"] or feature_flags["metadata_enhanced"]
         percent_complete = round((completed / total_items) * 100, 2) if total_items else 100.0
         percent_incomplete = round((incomplete / total_items) * 100, 2) if total_items else 0.0
@@ -1678,6 +1865,12 @@ async def process_library(
         library_summary = {
             "meta_downloaded": meta_downloaded, "meta_upgraded": meta_upgraded,
             "meta_skipped": meta_skipped, "meta_failed": meta_failed + len(item_errors),
+            "meta_partial": meta_partial,
+            "meta_not_scheduled": meta_not_scheduled,
+            "meta_deferred": meta_deferred,
+            "metadata_episodes_held": metadata_episodes_held,
+            "metadata_episodes_updated": metadata_episodes_updated,
+            "metadata_partial_examples": partial_examples[:5],
             "metadata_complete": completed,
             "metadata_incomplete": incomplete,
             "metadata_coverage_improved": metadata_coverage_improved,
@@ -1694,6 +1887,8 @@ async def process_library(
             "season_poster_preserved": season_poster_preserved, "season_poster_failed": season_poster_failed, "season_poster_missing": season_poster_missing, "season_poster_deferred": season_poster_deferred,
             "artwork_provider_writes": dict(sorted(artwork_provider_writes.items())),
             "incremental_skipped": total_library_items - total_items,
+            "file_counts_by_type": dict(file_counts_by_type),
+            "metadata_failure_examples": sorted(failure_examples + [(label, error.__class__.__name__) for label, error in item_errors])[:5],
             "item_failures": len(item_errors),
             "artwork_deferred": artwork_deferred,
             "artwork_automatic_relaxed": artwork_automatic_relaxed,
@@ -1701,6 +1896,7 @@ async def process_library(
             "artwork_file_expected": artwork_file_expected,
             "artwork_file_present": artwork_file_present,
             "artwork_file_absent": artwork_file_absent,
+            "artwork_file_unreadable": sum(file_counts_by_type[k + "_unreadable"] for k in ("poster", "background", "season")),
             "artwork_current_providers": dict(sorted(artwork_current_provider_counts.items())),
             "poster_bytes": poster_size,
             "background_bytes": background_size,
@@ -1730,6 +1926,11 @@ async def process_library(
                 "status": "failed" if item_errors else "success",
             }
 
+        log_processing_event(
+            "processing_library_finished", library_name=library_name, checked=processed_items,
+            created=meta_downloaded, updated=meta_upgraded, partial=meta_partial,
+            failed=meta_failed + len(item_errors),
+        )
         if item_errors:
             raise LibraryProcessingError(
                 f"{len(item_errors)} of {total_items} items failed in {library_name}; "

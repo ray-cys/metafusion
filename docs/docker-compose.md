@@ -16,9 +16,9 @@ cd metafusion
 mkdir -p config kometa
 ```
 
-Create a short `.env` in step 3 for the recommended YAML-based setup. Copy
-`.env.example` only when you intentionally want the exhaustive environment-only
-surface.
+Create a short `.env` in step 3 for the recommended YAML-based setup.
+Use `.env.example` as the reference for available variables. The Compose
+service forwards only the variables listed in its `environment` section.
 
 The image runs with a read-only root filesystem. Persistent state belongs in
 `/config`; temporary files and the health heartbeat use `/tmp`.
@@ -96,10 +96,10 @@ comma-separated Plex library names when only part of the server should be in
 scope. A connection can use an IP address, Docker DNS name, or another URL
 reachable from the MetaFusion container.
 
-The complete variable list is in [Configuration](configuration.md). Compose
-passes omitted application variables as blank values, which MetaFusion ignores;
-this allows YAML and built-in defaults to work without accidental overrides.
-Keep
+The complete variable list is in [Configuration](configuration.md). For
+variables that the Compose service forwards, an omitted application value
+usually arrives as a blank value. MetaFusion ignores blank application values
+so YAML or a built-in default can supply the value. Keep
 `PLEX_TOKEN` and `TMDB_API_KEY` out of screenshots and support attachments.
 The optional `*_FILE` settings can read credentials from mounted secret files.
 
@@ -126,10 +126,10 @@ setting bypasses the image's `PUID`/`PGID` startup handling. Startup adjusts
 only MetaFusion-managed state under `/config`; it does not recursively change
 ownership or permissions across Kometa or media trees.
 
-New MetaFusion files use mode `0664`. Existing metadata and artwork retain
-their current ownership and permissions until MetaFusion atomically replaces
-an eligible file; the replacement is created by the configured runtime
-identity.
+New metadata and artwork outputs use mode `0664` and the configured runtime
+identity. Atomic replacement preserves the existing destination's owner,
+group, and permissions. If the runtime identity cannot preserve ownership,
+MetaFusion refuses the replacement and reports the permission error.
 
 ## 5. Start and validate
 
@@ -163,13 +163,34 @@ reports, cleanup, and health checks.
 
 ## Choose environment-only or YAML
 
-Environment-only installations need no YAML. Copy `.env.example` to `.env` and
-edit its values when you want the exhaustive environment surface; variables
-you remove fall back to built-in defaults. MetaFusion never generates active
-configuration from environment values.
+Environment-only installations need no YAML. Compose uses the project
+`.env` to substitute values in the service definition. Adding a setting
+to `.env` takes effect inside MetaFusion only if the service forwards it
+to the container. A value omitted from the container environment falls back
+to the built-in default when no active YAML supplies it.
+[Docker Compose environment variables](https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/)
 
-For the recommended split configuration, retain connection/container values in
-`.env` and copy one complete mode profile after the first container start:
+For an optional variable absent from the bundled Compose service, either
+set its YAML key in the active profile or add a forwarding rule to your
+local Compose override. For example, this forwards a quarantine retention
+override from `.env`:
+
+```yaml
+# docker-compose.override.yml
+services:
+  metafusion:
+    environment:
+      CLEANUP_QUARANTINE_DAYS: ${CLEANUP_QUARANTINE_DAYS-}
+```
+
+An explicit `CLEANUP_QUARANTINE_DAYS=7` in `.env` then reaches the container.
+MetaFusion synchronizes inactive template references at startup and reads
+active configuration from the file you choose.
+
+For the recommended split configuration, retain connection and container
+values in `.env` and copy one complete mode profile after the first container
+start. The commands below use the default host mount `./config`. If you set
+`CONFIG_PATH`, use that host directory instead:
 
 - Download or review the [Kometa profile](../config/examples/kometa.yml).
 - Download or review the [Plex profile](../config/examples/plex.yml).

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 
 from helper.state_db import (
     STATE_DATABASE,
@@ -11,10 +12,14 @@ from helper.state_db import (
     load_application_record,
     save_application_record,
 )
-from helper.tmdb import tmdb_api_request
+from helper.tmdb import CHANGE_REFRESH_REUSE_SECONDS, tmdb_api_request
+from helper.tmdb_change_details import classify_change_work
 
 CHANGE_STATE_KEY = "tmdb_change_feed_v1"
+CLOSED_FEED_KEY = "tmdb_closed_change_feed_v1"
 MAX_CHANGE_PAGES = 1000
+CLOSED_DAY_GRACE_HOURS = 2
+CLOSED_DAY_RECHECK_HOURS = 8
 
 
 class TMDbChangeFeedError(RuntimeError):
@@ -38,6 +43,7 @@ def prepare_tmdb_change_plan(
     scan_decisions,
     *,
     targeted=False,
+    force_provider_baseline=False,
     now=None,
     path=None,
 ):
@@ -62,7 +68,7 @@ def prepare_tmdb_change_plan(
         return plan
 
     plan["checkpoint_candidate"] = current.isoformat()
-    if scan_decisions and all(bool(value) for value in scan_decisions.values()):
+    if force_provider_baseline:
         plan["status"] = "baseline_full_scan"
         return plan
 
@@ -71,11 +77,15 @@ def prepare_tmdb_change_plan(
     except StateDatabaseError:
         saved = None
     try:
-        completed = _utc((saved or {}).get("completed_at"))
+        stamp = saved.get("completed_at") if isinstance(saved, dict) else None
+        completed = _utc(stamp) if stamp else None
     except (TypeError, ValueError):
         completed = None
     if completed is None or completed > current:
-        plan.update(status="baseline_required", force_full_scan=True)
+        if scan_decisions and all(scan_decisions.values()):
+            plan["status"] = "baseline_full_scan"
+        else:
+            plan.update(status="baseline_required", force_full_scan=True)
         return plan
 
     # TMDb accepts at most a 14-day change window. Date parameters are inclusive,
@@ -84,20 +94,52 @@ def prepare_tmdb_change_plan(
         plan.update(status="checkpoint_stale", force_full_scan=True)
         return plan
 
+    end_date = current.date().isoformat()
+    previous_probes = saved.get("unclassified_change_probes")
+    if not isinstance(previous_probes, dict) or previous_probes.get("date") != end_date:
+        previous_probes = {}
     plan.update(
         status="ready",
+        unclassified_probes=dict.fromkeys(previous_probes.get("endpoints", [])),
         start_date=completed.date().isoformat(),
-        end_date=current.date().isoformat(),
+        end_date=end_date,
         previous_checkpoint=completed.isoformat(),
+        refresh_window={
+            "end_date": current.date().isoformat(),
+            "previous": {
+                key: stamp for key, stamp in saved["refresh_queries"].items()
+                if isinstance(stamp, (int, float)) and 0 <= current.timestamp() - stamp < CHANGE_REFRESH_REUSE_SECONDS
+            } if isinstance(saved.get("refresh_queries"), dict) else {},
+            "day_start": current.replace(hour=0, minute=0, second=0, microsecond=0).timestamp(),
+            "verified": set(),
+            "refreshed": {},
+            "evidence": {},
+        },
     )
+    previous_day = (current.date() - timedelta(days=1)).isoformat()
+    grace_passed = current.timestamp() >= plan["refresh_window"]["day_start"] + CLOSED_DAY_GRACE_HOURS * 3600
+    finalized = saved.get("finalized_closed_day")
+    plan["finalized_closed_day"] = finalized
+    day_gap = (current.date() - completed.date()).days
+    if day_gap == 1 or (day_gap == 0 and grace_passed and finalized != previous_day):
+        plan["start_date"] = previous_day
+        try:
+            closed = load_application_record(CLOSED_FEED_KEY, path=path or STATE_DATABASE) or {}
+        except StateDatabaseError:
+            closed = {}
+        plan["closed_day"] = {
+            "checked_at": current.timestamp(),
+            "midnight": plan["refresh_window"]["day_start"],
+            "previous": closed,
+            "snapshots": {},
+            "path": path or STATE_DATABASE,
+            "reused": 0,
+        }
     return plan
 
 
-async def _changed_ids_for_type(config, media_type, local_ids, plan, session):
-    local = {str(value) for value in local_ids or [] if str(value).strip()}
-    if not local:
-        return set(), 0
-    matched = set()
+async def _fetch_change_window(config, media_type, plan, session):
+    changed = set()
     page = 1
     total_pages = 1
     while page <= total_pages:
@@ -128,11 +170,43 @@ async def _changed_ids_for_type(config, media_type, local_ids, plan, session):
         total_pages = max(total_pages, advertised_pages)
         for record in response["results"]:
             if isinstance(record, dict) and record.get("id") is not None:
-                candidate = str(record["id"])
-                if candidate in local:
-                    matched.add(candidate)
+                changed.add(str(record["id"]))
         page += 1
-    return matched, total_pages
+    return changed, total_pages
+
+
+async def _changed_ids_for_type(config, media_type, local_ids, plan, session):
+    local = {str(value) for value in local_ids or [] if str(value).strip()}
+    if not local:
+        return set(), 0
+    closed = plan.get("closed_day")
+    if closed is None:
+        ids, pages = await _fetch_change_window(config, media_type, plan, session)
+        return local & ids, pages
+
+    day = plan["start_date"]
+    now = closed["checked_at"]
+    previous = closed["previous"].get(media_type, {})
+    if (
+        previous.get("date") == day
+        and isinstance(previous.get("ids"), list)
+        and 0 <= now - previous["checked_at"] < CLOSED_DAY_RECHECK_HOURS * 3600
+    ):
+        old_ids, old_pages = set(previous["ids"]), 0
+        closed["snapshots"][media_type] = previous
+        closed["reused"] += previous["pages"]
+    else:
+        old_ids, old_pages = await _fetch_change_window(
+            config, media_type, {**plan, "end_date": day}, session
+        )
+        if now >= closed["midnight"] + CLOSED_DAY_GRACE_HOURS * 3600:
+            closed["snapshots"][media_type] = {
+                "date": day, "checked_at": now, "ids": sorted(old_ids), "pages": old_pages,
+            }
+    active_ids, active_pages = await _fetch_change_window(
+        config, media_type, {**plan, "start_date": plan["end_date"]}, session
+    )
+    return local & (old_ids | active_ids), old_pages + active_pages
 
 
 async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, session):
@@ -157,6 +231,13 @@ async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, sessi
         _changed_ids_for_type(config, "movie", local_ids["movie"], plan, session),
         _changed_ids_for_type(config, "tv", local_ids["tv"], plan, session),
     )
+    closed = plan.get("closed_day")
+    if closed and closed["snapshots"] and closed["snapshots"] != closed["previous"]:
+        try:
+            save_application_record(CLOSED_FEED_KEY, closed["snapshots"], path=closed["path"])
+        except StateDatabaseError:
+            # The complete in-memory result is still usable for this job.
+            pass
     changed_ids = {"movie": movie_result[0], "tv": tv_result[0]}
     rating_keys = {}
     selected_items = {"movie": set(), "tv": set()}
@@ -178,8 +259,16 @@ async def collect_tmdb_change_rechecks(config, plan, inventory_by_library, sessi
                 selected_items[media_type].add((str(library), str(rating_key)))
         if selected:
             rating_keys[str(library)] = selected
+    change_work, detail_probes = await classify_change_work(config, plan, inventory_by_library, rating_keys, session)
     return {
         "rating_keys": rating_keys,
+        "change_work": change_work,
+        "detail_probes": detail_probes,
+        "closed_pages_reused": closed["reused"] if closed else 0,
+        "finalized_closed_day": (
+            plan["start_date"] if closed and closed["snapshots"] else plan.get("finalized_closed_day")
+        ),
+        "probe_outcomes": plan.get("probe_outcomes", {}),
         "changed_ids": {media_type: sorted(values) for media_type, values in changed_ids.items()},
         "pages": {"movie": movie_result[1], "tv": tv_result[1]},
         "selected_items": {
@@ -206,4 +295,17 @@ def commit_tmdb_change_checkpoint(plan, summary, *, path=None):
         "movie_matches": len((summary or {}).get("changed_ids", {}).get("movie", [])),
         "tv_matches": len((summary or {}).get("changed_ids", {}).get("tv", [])),
     }
+    window = plan.get("refresh_window")
+    if plan["status"] == "ready" and window:
+        record["finalized_closed_day"] = (summary or {}).get("finalized_closed_day") or plan.get("finalized_closed_day")
+        record["unclassified_change_probes"] = {
+            "date": plan["end_date"],
+            "endpoints": list(plan.get("unclassified_probes", {}))[-72:],
+        }
+        cutoff = time.time() - CHANGE_REFRESH_REUSE_SECONDS
+        fresh_queries = {
+            key: stamp for key, stamp in {**window["previous"], **window["refreshed"]}.items()
+            if isinstance(stamp, (int, float)) and stamp >= cutoff
+        }
+        record["refresh_queries"] = dict(sorted(fresh_queries.items(), key=lambda pair: pair[1], reverse=True)[:4096])
     return save_application_record(CHANGE_STATE_KEY, record, path=path or STATE_DATABASE)

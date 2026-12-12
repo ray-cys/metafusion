@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from datetime import datetime, timezone
 from pathlib import Path
 
 from helper.config import BASE_CONFIG_DIR
 from helper.io import sha256_file
-from helper.plex import get_plex_metadata, load_plex_library_inventory
-from helper.reporting import retain_diagnostic_reports, write_diagnostic_report
+from helper.plex import get_plex_metadata, load_plex_library_inventory, plex_operation
+from helper.reporting import write_diagnostic_report
 from helper.state_db import find_media_state, load_asset_ownership
 from modules.utils import analyze_image_content
 
@@ -19,6 +20,35 @@ def _hash_distance(left, right):
         return (int(str(left), 16) ^ int(str(right), 16)).bit_count()
     except (TypeError, ValueError):
         return None
+
+
+def has_kometa_overlay(node):
+    return node is not None and any(
+        str(label.get("tag") or "").casefold() == "overlay" for label in node.findall("Label")
+    )
+
+
+def overlay_preserves_poster(local, remote):
+    """Verify the underlying picture on an explicitly overlay-labelled poster."""
+    from PIL import Image, ImageChops, ImageOps, ImageStat
+
+    with Image.open(io.BytesIO(local)) as first, Image.open(io.BytesIO(remote)) as second:
+        first = ImageOps.exif_transpose(first)
+        second = ImageOps.exif_transpose(second)
+        if abs(first.width / first.height - second.width / second.height) > 0.03:
+            return False
+        for bounds in ((0.20, 0.20, 0.80, 0.80), (0.25, 0.28, 0.75, 0.67)):
+            regions = [
+                image.crop(tuple(round(value * size) for value, size in zip(
+                    bounds, image.size * 2, strict=True,
+                ))).convert("RGB").resize((64, 64), Image.Resampling.LANCZOS)
+                for image in (first, second)
+            ]
+            if ImageStat.Stat(regions[0].convert("L")).stddev[0] < 20:
+                return False
+            if max(ImageStat.Stat(ImageChops.difference(*regions)).mean) > 4:
+                return False
+        return True
 
 
 async def _download_plex_image(config, path, session):
@@ -122,6 +152,7 @@ async def verify_plex_artwork(sections, config, rating_keys, session):
             for claim in claims:
                 destination = Path(claim["destination"])
                 record = {
+                    "server_id": str(server_id), "library_uuid": str(library_uuid),
                     "library": section.title,
                     "plex_rating_key": rating_key,
                     "tmdb_id": state.get("tmdb_id"),
@@ -182,11 +213,32 @@ async def verify_plex_artwork(sections, config, rating_keys, session):
                 )
                 exact = local_analysis.get("content_sha256") == plex_analysis.get("content_sha256")
                 selected = exact or (distance is not None and distance <= 8)
+                overlay_match = False
+                if (
+                    not selected and config.get("settings", {}).get("mode") == "kometa"
+                    and claim.get("asset_type") == "poster"
+                    and await asyncio.to_thread(overlay_preserves_poster, local_content, plex_content)
+                ):
+                    # Bulk Plex library responses can omit labels. Only request
+                    # them when the underlying image has already matched.
+                    try:
+                        labels = await plex_operation(
+                            lambda item=item: getattr(item, "labels", []) or [],
+                            config.get("runtime", {}),
+                            description="Read Plex artwork labels",
+                        )
+                    except RuntimeError:
+                        record.update(reason="Plex artwork labels could not be verified")
+                        records.append(record)
+                        continue
+                    overlay_match = any(str(label.tag).casefold() == "overlay" for label in labels)
                 record.update(
-                    status="selected" if selected else "not_selected",
+                    status="selected" if selected or overlay_match else "not_selected",
+                    overlay_match=overlay_match,
                     reason=(
                         "Plex-selected artwork matches the managed local image"
                         if selected
+                        else "Plex exposes the managed poster with a Kometa overlay" if overlay_match
                         else "Plex currently exposes a different selected image"
                     ),
                     exact_match=exact,
@@ -236,5 +288,4 @@ def write_plex_artwork_verification_report(records, *, base_dir=None, retention=
         data={"entries": records},
         generated_at=generated,
     )
-    retain_diagnostic_reports(report_dir, "plex-artwork-verification", retention)
     return path

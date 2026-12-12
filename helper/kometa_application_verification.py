@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ from helper.plex import get_plex_metadata, load_plex_library_inventory
 from helper.plex_artwork_verification import verify_plex_artwork
 from helper.plex_metadata import TAG_ATTRIBUTES, _existing_children
 from helper.report_identity import item_report_record, item_report_records
-from helper.reporting import retain_diagnostic_reports, write_diagnostic_report
+from helper.reporting import write_diagnostic_report
 from modules.kometa import validate_metadata_document
 
 SCALAR_ATTRIBUTES = {
@@ -47,6 +48,13 @@ def _scalar(value):
     if isinstance(value, date):
         return value.isoformat()
     return " ".join(str(value or "").split())
+
+
+def scalar_matches(field, expected, actual, title):
+    # Plex can omit titleSort when its effective sort value is the item title.
+    if field == "sort_title" and actual is None:
+        actual = title
+    return _scalar(expected) == _scalar(actual)
 
 
 def _tags(values):
@@ -121,7 +129,7 @@ def compare_kometa_entry(entry, item, item_type):
             reason = "one or more generated values are absent from Plex"
         else:
             attribute = SCALAR_ATTRIBUTES[field]
-            field_matches = _scalar(expected) == _scalar(getattr(target, attribute, None))
+            field_matches = scalar_matches(field, expected, getattr(target, attribute, None), getattr(target, "title", None))
             reason = "generated value differs from Plex"
         if field_matches:
             matched += 1
@@ -150,6 +158,21 @@ def compare_kometa_entry(entry, item, item_type):
     }
 
 
+def audio_language_warnings(config):
+    """Extract only language codes and Plex keys from the latest 1 MiB of Kometa output."""
+    path = Path(config.get("settings", {}).get("path", "/kometa")) / "logs" / "meta.log"
+    try:
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 1048576))
+            lines = stream.read(1048576).decode(errors="replace")
+    except OSError:
+        return {}
+    return {key: language for language, key in re.findall(
+        r"\baudio_language\s+([a-z]{2,3}(?:-[a-z]{2,4})?)\s+Not Found[^\r\n]*?rating key\D{0,8}(\d+)",
+        lines, re.IGNORECASE,
+    )}
+
+
 def _load_documents(config):
     root = Path(config.get("settings", {}).get("path", "/kometa")) / "metadata"
     documents = {}
@@ -176,6 +199,7 @@ def _load_documents(config):
 async def verify_kometa_application(sections, config, rating_keys, session):
     """Compare generated YAML and managed artwork with current Plex selections."""
     requested = {str(value) for value in rating_keys or [] if str(value).strip()}
+    language_warnings = await asyncio.to_thread(audio_language_warnings, config)
     documents = await asyncio.to_thread(_load_documents, config)
     identity_counts = Counter()
     edition_counts = Counter()
@@ -263,11 +287,14 @@ async def verify_kometa_application(sections, config, rating_keys, session):
                 item_report_record(
                     {
                         "library": section.title,
+                        "server_id": getattr(getattr(section,"_server",None),"machineIdentifier",None),
+                        "library_uuid": getattr(section,"uuid",None),
                         "media_type": item_type,
                         "title": meta.get("title"),
                         "year": meta.get("year"),
                         "yaml_entry": entry_key,
                         "yaml_path": documents[item_type]["path"],
+                        **({"kometa_audio_language_warning": language_warnings[rating_key]} if rating_key in language_warnings else {}),
                         **result,
                     },
                     identity,
@@ -329,6 +356,8 @@ def write_kometa_application_report(
             f"{record.get('title')} | rating key={record.get('plex_rating_key')} | "
             f"fields={record.get('fields_matched', 0)}/{record.get('fields_checked', 0)}"
         )
+        if record.get("kometa_audio_language_warning"):
+            lines.append(f"  - Plex item exists. Kometa reported an unsupported audio_language value: {record['kometa_audio_language_warning']}.")
         for mismatch in (record.get("mismatches") or [])[:10]:
             lines.append(
                 f"  - {mismatch.get('child')} | {mismatch.get('field')}: {mismatch.get('reason')}"
@@ -357,7 +386,6 @@ def write_kometa_application_report(
         data=data,
         generated_at=generated,
     )
-    retain_diagnostic_reports(report_dir, "kometa-application-audit", retention)
     return path
 
 

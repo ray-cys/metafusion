@@ -107,7 +107,7 @@ def write_upgrade_canary_report(result, *, base_dir=None, retention=10):
         )
     lines.extend(("", "Deterministic samples"))
     if not result.get("samples"):
-        lines.append("- No items were available; connector and contract checks passed.")
+        lines.append("- No items were available for sampling. See compatibility checks above.")
     for sample in result.get("samples", []):
         lines.append(
             f"- [{sample.get('status')}] {sample.get('library')} | "

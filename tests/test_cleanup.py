@@ -27,7 +27,6 @@ def test_cleanup_preserves_disabled_and_unmanaged_assets(monkeypatch, tmp_path):
         },
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -56,13 +55,8 @@ def test_cleanup_preserves_disabled_and_unmanaged_assets(monkeypatch, tmp_path):
 
 
 def test_cleanup_dry_run_does_not_persist_cache(monkeypatch, tmp_path):
-    dirty_calls = []
-    monkeypatch.setattr(
-        cleanup_module,
-        "load_cache",
-        lambda: {"movie:Old Movie:2000": {"title": "Old Movie", "year": 2000}},
-    )
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: dirty_calls.append(True))
+    cache = {"movie:Old Movie:2000": {"title": "Old Movie", "year": 2000}}
+    monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -80,7 +74,7 @@ def test_cleanup_dry_run_does_not_persist_cache(monkeypatch, tmp_path):
         )
     )
 
-    assert dirty_calls == []
+    assert "movie:Old Movie:2000" in cache
     assert result.dry_run is True
     assert result.titles == 1
     assert result.cache_entries == 1
@@ -88,11 +82,7 @@ def test_cleanup_dry_run_does_not_persist_cache(monkeypatch, tmp_path):
 
 def test_cleanup_requires_an_explicit_complete_inventory(monkeypatch, tmp_path):
     cache = {"movie:Old Movie:2000": {"media_type": "movie"}}
-    dirty_calls = []
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(
-        cleanup_module, "mark_cache_dirty", lambda: dirty_calls.append(True)
-    )
 
     removed = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -105,7 +95,6 @@ def test_cleanup_requires_an_explicit_complete_inventory(monkeypatch, tmp_path):
     assert removed.titles == 0
     assert removed.skipped_reason
     assert "movie:Old Movie:2000" in cache
-    assert dirty_calls == []
 
 
 def test_cleanup_only_removes_cache_for_safe_library_types(monkeypatch, tmp_path):
@@ -114,7 +103,6 @@ def test_cleanup_only_removes_cache_for_safe_library_types(monkeypatch, tmp_path
         "tv:Old Show:2001": {"media_type": "tv"},
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -156,7 +144,6 @@ def test_cleanup_handles_shared_canonical_asset_owners(monkeypatch, tmp_path):
         },
     }
     monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
-    monkeypatch.setattr(cleanup_module, "mark_cache_dirty", lambda: None)
 
     result = asyncio.run(
         cleanup_module.cleanup_title_orphans(
@@ -179,3 +166,48 @@ def test_cleanup_handles_shared_canonical_asset_owners(monkeypatch, tmp_path):
     assert result.assets == 1
     assert result.titles == 1
     assert not cache
+
+
+def test_cleanup_scope_protects_unselected_live_titles_and_unknown_children(monkeypatch, tmp_path):
+    import yaml
+
+    from helper import state_db
+
+    movie = "movie:plex:10"
+    tv = "tv:plex:20"
+    cache = {
+        movie: {"title": "Movie", "year": 2020, "rating_key": "10", "media_type": "movie"},
+        tv: {"title": "Show", "year": 2022, "rating_key": "20", "media_type": "tv",
+             "seasons": {"2": {}}},
+    }
+    metadata = tmp_path / "metadata"
+    metadata.mkdir()
+    (metadata / "movie_metadata.yml").write_text(yaml.safe_dump({"metadata": {
+        "Movie (2020) [Extended]": {"title": "Alternate title"},
+    }}))
+    (metadata / "tv_metadata.yml").write_text(yaml.safe_dump({"metadata": {
+        "Show (2022)": {"seasons": {2: {"episodes": {1: {"title": "Still here"}}}}},
+    }}))
+    monkeypatch.setattr(cleanup_module, "load_cache", lambda: cache)
+    db = tmp_path / "cleanup.sqlite3"
+    state_db.observe_cleanup_candidate("false-candidate", {"cache_key": movie, **cache[movie]}, "title", path=db)
+    state_db.observe_cleanup_candidate("unknown-child", {"cache_key": tv, **cache[tv]}, "season", season_number=2, path=db)
+    monkeypatch.setattr(cleanup_module, "load_cleanup_candidates", lambda: state_db.load_cleanup_candidates(path=db))
+    monkeypatch.setattr(cleanup_module, "cancel_live_cleanup_candidates", lambda keys: state_db.cancel_live_cleanup_candidates(keys, path=db))
+    result = asyncio.run(cleanup_module.cleanup_title_orphans(
+        cleanup_config("kometa", tmp_path), {},
+        preloaded_plex_metadata={"selected-show": {
+            "library_type": "tv", "ratingKey": "20", "title": "Show", "year": 2022,
+            "seasons_episodes": {}, "child_inventory_complete": False,
+        }},
+        safe_library_types={"movie", "tv"},
+        verified_inventory=[
+            {"media_type": "movie", "rating_key": "10", "title": "Movie", "year": 2020},
+            {"media_type": "tv", "rating_key": "20", "title": "Show", "year": 2022},
+        ],
+    ))
+    assert set(cache) == {movie, tv}
+    assert result.live_candidates_cancelled == 1
+    assert [r["candidate_key"] for r in state_db.load_cleanup_candidates(path=db)] == ["unknown-child"]
+    assert state_db.load_cleanup_history(path=db)[0]["status"] == "cancelled"
+    assert result.cache_entries == result.yaml_entries == result.candidates_pending == 0
