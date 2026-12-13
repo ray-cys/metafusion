@@ -377,3 +377,28 @@ def test_actionable_findings_group_episode_slots_and_preserve_raw_records(tmp_pa
     oldest_first = sorted(data["actionable"], key=lambda row: row["last_checked_at"])
     updated = findings._actionable_titles(oldest_first, START + timedelta(days=2), data["run"]["run_id"])
     assert next(group for group in updated if group["plex_rating_key"] == "10")["checked_in_latest_run"]
+
+
+def test_unscoped_source_gaps_reconcile_only_against_trusted_unique_matches(tmp_path):
+    old = {**ITEM, "library": "Unknown", "server_id": "unknown", "library_uuid": "Unknown",
+           "field_path": "summary", "action": "source_missing"}
+    scoped = {**old, **ITEM}
+    ambiguous = {**scoped, "library": "Other", "library_uuid": "other"}
+    duplicate = {**old, "field_path": "content_rating"}
+    cfg = {"_metadata_provenance_records": [
+        old, scoped, ambiguous, duplicate, {**duplicate, **ITEM},
+    ]}
+    assert publish(tmp_path, 0, cfg)["provider_field_gaps"] == 5
+    cfg["_findings_inventory"] = {("plex", "tv"): {"12"}}
+    cfg["_metadata_provenance_records"] = []
+    assert publish(tmp_path, 1, cfg, ok=False)["provider_field_gaps"] == 5
+    report = publish(tmp_path, 2, cfg)
+    assert report["provider_field_gaps"] == 4
+    assert {r["operation"] for r in report["open"] if r["library"] == "Unknown"} == {"field/summary"}
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(tmp_path / "state")) as db:
+        rows = [json.loads(row[0]) for row in db.execute("SELECT payload FROM native_findings WHERE resolved_at IS NOT NULL")]
+    (resolved,) = [r for r in rows if r.get("resolution") == "reconciled_to_scoped_finding"]
+    assert resolved["operation"] == "field/content_rating"

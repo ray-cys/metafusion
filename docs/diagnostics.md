@@ -462,7 +462,10 @@ records, or run history. Unraid scripts can use `open_count`, `open_by_reason`,
 Run `metafusion --export-report findings` for full SQLite evidence or
 `metafusion --export-report action-needed` for findings that need review and
 overdue Plex readbacks. Actionable entries include the age of the last check
-and whether they were checked in the latest run. A finding stays open while it
+and whether they were checked in the latest run. A successful trusted library
+scan can resolve an old unscoped provider-field gap when the live item has
+exactly one matching scoped finding. The resolved record links to the
+current finding during normal history retention. A finding stays open while it
 awaits a recheck. New findings and reason changes rank ahead of older findings
 within the same urgency. Grouped entries show the number of findings,
 episode slots, and the last check for each title. Full records and IDs

@@ -2,14 +2,11 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 from helper.config import get_image_upgrade_days
 from helper.state_db import (
     STATE_DATABASE,
-    load_global_full_scan,
     load_scan_states,
-    mark_global_full_scan,
 )
 from helper.state_db import (
     mark_scan_complete as persist_scan_complete,
@@ -147,14 +144,6 @@ def config_fingerprint(config):
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def load_state(path=None, scopes=None):
-    database = Path(path or STATE_DATABASE)
-    document = {"libraries": load_scan_states(scopes or [], path=database)}
-    if not scopes:
-        document["last_full_scan"] = load_global_full_scan(path=database)
-    return document
-
-
 def _timestamp_is_due(value, interval, now):
     if not value:
         return True
@@ -165,35 +154,6 @@ def _timestamp_is_due(value, interval, now):
     except (TypeError, ValueError):
         return True
     return now - last_full >= interval
-
-
-def should_run_full_scan(
-    config, targeted=False, state=None, now=None, scopes=None, path=None
-):
-    if not config.get("incremental", {}).get("enabled", True):
-        return True
-    if targeted:
-        return False
-    now = utc_now() if now is None else now
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    interval = timedelta(
-        hours=max(
-            1.0,
-            float(config.get("incremental", {}).get("full_scan_interval_hours", 168)),
-        )
-    )
-    if state is not None:
-        return _timestamp_is_due(state.get("last_full_scan"), interval, now)
-
-    decisions = library_full_scan_decisions(
-        config,
-        targeted=targeted,
-        now=now,
-        scopes=scopes,
-        path=path,
-    )
-    return True if not decisions else any(decisions.values())
 
 
 def library_full_scan_decisions(
@@ -211,7 +171,7 @@ def library_full_scan_decisions(
             float(config.get("incremental", {}).get("full_scan_interval_hours", 168)),
         )
     )
-    states = load_state(path=path, scopes=scopes).get("libraries", {})
+    states = load_scan_states(scopes, path=path or STATE_DATABASE)
     decisions = {}
     for scope in scopes:
         key = _scope_key(scope)
@@ -251,18 +211,6 @@ def _scope_key(scope):
         str(scope.get("server_id") or "unknown"),
         str(scope.get("library_uuid") or scope.get("library_name")),
     )
-
-
-def mark_full_scan_complete(dry_run=False, path=None, now=None, scopes=None):
-    if dry_run:
-        return False
-    now = utc_now() if now is None else now
-    value = now.isoformat() if isinstance(now, datetime) else str(now)
-    if scopes:
-        return persist_scan_complete(
-            scopes, full_scan=True, path=path or STATE_DATABASE, now=value
-        )
-    return mark_global_full_scan(value, path=path or STATE_DATABASE)
 
 
 def mark_library_scan_started(scopes, full_scan, dry_run=False, path=None, now=None):
@@ -387,18 +335,6 @@ def same_source_verification_due(
             else cached.get(f"{asset_type}_last_upgraded")
         )
     return timestamp_due(checked_at, interval_days, now=now)
-
-
-def image_upgrade_reasons(cached, media_type, config, feature_flags=None, now=None):
-    """Return the artwork operations due for an otherwise unchanged item."""
-    causes = due_selection_causes(
-        cached,
-        media_type,
-        config,
-        feature_flags=feature_flags,
-        now=now,
-    )
-    return _work_for_due_causes(causes)
 
 
 def _work_for_due_causes(causes):

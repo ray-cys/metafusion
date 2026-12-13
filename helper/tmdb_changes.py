@@ -101,6 +101,7 @@ def prepare_tmdb_change_plan(
     plan.update(
         status="ready",
         unclassified_probes=dict.fromkeys(previous_probes.get("endpoints", [])),
+        empty_detail_probes=previous_probes.get("empty", {}),
         start_date=completed.date().isoformat(),
         end_date=end_date,
         previous_checkpoint=completed.isoformat(),
@@ -301,6 +302,7 @@ def commit_tmdb_change_checkpoint(plan, summary, *, path=None):
         record["unclassified_change_probes"] = {
             "date": plan["end_date"],
             "endpoints": list(plan.get("unclassified_probes", {}))[-72:],
+            "empty": dict(list(plan.get("empty_detail_probes", {}).items())[-72:]),
         }
         cutoff = time.time() - CHANGE_REFRESH_REUSE_SECONDS
         fresh_queries = {

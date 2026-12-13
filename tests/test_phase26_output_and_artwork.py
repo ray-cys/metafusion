@@ -50,7 +50,7 @@ def _claim(path, **updates):
     return value
 
 
-def test_output_target_resolution_and_managed_roots(monkeypatch, tmp_path):
+def test_output_managed_roots(tmp_path):
     config = _config(tmp_path)
     assert output_management._managed_roots(config) == [
         (tmp_path / "kometa" / "assets").resolve()
@@ -60,20 +60,6 @@ def test_output_target_resolution_and_managed_roots(monkeypatch, tmp_path):
         (tmp_path / "media").resolve()
     ]
 
-    monkeypatch.setattr(output_management, "find_media_state", lambda **_kwargs: [])
-    with pytest.raises(output_management.OutputManagementError, match="No durable"):
-        output_management.resolve_output_targets(config)
-    monkeypatch.setattr(
-        output_management, "find_media_state", lambda **_kwargs: [_item(), _item()]
-    )
-    with pytest.raises(output_management.OutputManagementError, match="multiple"):
-        output_management.resolve_output_targets(config)
-    monkeypatch.setattr(
-        output_management, "find_media_state", lambda **_kwargs: [_item()]
-    )
-    assert output_management.resolve_output_targets(
-        config, libraries=["Movies"], rating_keys=["10"], tmdb_ids=["100"]
-    )["rating_key"] == "10"
 
 
 def test_safe_asset_decisions_cover_every_protection(monkeypatch, tmp_path):

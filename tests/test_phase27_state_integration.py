@@ -14,7 +14,6 @@ def _empty_supported_database(path):
 def test_read_only_state_apis_do_not_create_a_missing_database(tmp_path):
     missing = tmp_path / "missing" / "state.sqlite3"
     assert state_db.load_unresolved_work(path=missing) == []
-    assert state_db.load_global_full_scan(path=missing) is None
     assert state_db.load_due_item_retries("server", "library", path=missing) == {}
     assert state_db.retry_queue_summary(path=missing) == {}
     assert state_db.load_item_retries(path=missing) == []
@@ -54,7 +53,7 @@ def test_read_only_state_apis_accept_supported_legacy_database_without_tables(tm
     assert state_db.load_library_rebinding_history(path=database) == []
 
 
-def test_state_store_deleted_pending_and_iterable_replacement_paths(tmp_path):
+def test_state_store_deleted_pending_and_insert_paths(tmp_path):
     database = tmp_path / "state.sqlite3"
     store = state_db.MediaStateStore(path=database)
     store["movie:1"] = {
@@ -69,14 +68,8 @@ def test_state_store_deleted_pending_and_iterable_replacement_paths(tmp_path):
         _ = store["movie:1"]
     assert store.flush() is True
 
-    assert store.replace_all(
-        [
-            (
-                "movie:2",
-                {"title": "Two", "year": 2021, "media_type": "movie"},
-            )
-        ]
-    ) is True
+    store["movie:2"] = {"title": "Two", "year": 2021, "media_type": "movie"}
+    assert store.flush() is True
     assert set(store) == {"movie:2"}
     store.close()
 

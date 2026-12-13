@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+from conftest import seed_media_cache
 
 from helper import cache as cache_module
 from helper.asset_registry import AssetDestinationRegistry
@@ -27,7 +28,7 @@ def test_same_persisted_plex_owner_is_not_a_collision_after_restart(tmp_path):
     checksum = sha256_file(destination)
     database = tmp_path / "meta_db.sqlite3"
     cache_module.begin_cache_session(database_path=database)
-    cache_module.save_cache(
+    seed_media_cache(
         {
             "movie:plex:49591": {
                 "server_id": "server",
@@ -70,7 +71,7 @@ def test_shared_editions_reuse_verified_artwork_after_restart(tmp_path):
     checksum = sha256_file(destination)
     database = tmp_path / "meta_db.sqlite3"
     cache_module.begin_cache_session(database_path=database)
-    cache_module.save_cache(
+    seed_media_cache(
         {
             f"movie:plex:{number}": {
                 "server_id": "server",
@@ -212,7 +213,7 @@ def test_global_preload_includes_ownership_from_unselected_libraries(tmp_path):
     store = cache_module.begin_cache_session(
         database_path=tmp_path / "meta_db.sqlite3"
     )
-    cache_module.save_cache(
+    seed_media_cache(
         {
             "movie:plex:1": {
                 "server_id": "server",
@@ -279,7 +280,7 @@ def test_indexed_registry_query_for_2000_movies_uses_one_select(tmp_path):
     store = cache_module.begin_cache_session(
         database_path=tmp_path / "meta_db.sqlite3"
     )
-    cache_module.save_cache(
+    seed_media_cache(
         {
             f"movie:plex:{number}": {
                 "server_id": "server",

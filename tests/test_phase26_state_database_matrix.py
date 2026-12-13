@@ -143,7 +143,9 @@ def test_media_store_mapping_scope_assets_replace_and_read_only_memory(tmp_path)
     same = store["tv:1"]
     store["tv:1"] = same
     assert store.flush() is False
-    store.replace_all({"movie:2": _entry("2"), "bad": []})
+    del store["tv:1"]
+    store["movie:2"] = _entry("2")
+    assert store.flush()
     assert set(store) == {"movie:2"}
     store.close()
     store.close()
@@ -176,12 +178,11 @@ def test_plex_ownership_pruning_and_scan_state_round_trip(tmp_path):
     assert state_db.save_plex_metadata_ownership(records, path=database)
     loaded = state_db.load_plex_metadata_ownership("server", "uuid", "1", path=database)
     assert loaded[("season:1", "summary")]["original_value"] == {"value": "old"}
-    assert state_db.prune_plex_metadata_children(
-        "server", "uuid", "1", ["season:1"], path=database
-    ) == 1
-    assert state_db.prune_plex_metadata_children(
-        "server", "uuid", "1", ["season:1"], path=database
-    ) == 0
+    for _ in range(2):
+        assert state_db.save_plex_metadata_ownership(
+            [], prune_scope=("server", "uuid", "1"), valid_child_keys=["season:1"], path=database,
+        )
+        assert set(state_db.load_plex_metadata_ownership("server", "uuid", "1", path=database)) == {("season:1", "summary")}
     assert state_db.prune_plex_metadata_library(
         "server", "uuid", ["1"], path=database
     ) == 1
@@ -203,8 +204,6 @@ def test_plex_ownership_pruning_and_scan_state_round_trip(tmp_path):
     assert state_db.mark_scan_complete([scope], True, path=database, now="full-end")
     scan = state_db.load_scan_states([scope], path=database)[("server", "uuid")]
     assert scan["last_full_scan_completed"] == "full-end"
-    assert state_db.mark_global_full_scan("global", path=database)
-    assert state_db.load_global_full_scan(path=database) == "global"
 
 
 def test_identity_binding_history_mismatch_touch_and_replacement(tmp_path):

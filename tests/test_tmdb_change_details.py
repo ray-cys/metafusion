@@ -387,3 +387,30 @@ def test_probe_cost_ignores_invalid_counts_and_prefers_actual_seasons():
     assert details._show_probe_cost({"seasonCount": "0", "childCount": 4, "leafCount": 370}) == 4
     assert details._show_probe_cost({"seasonCount": "invalid", "leafCount": "0"}) == 0
     assert details._show_probe_cost({"seasonCount": "-4", "leafCount": "٣٠"}) == 0
+
+
+def test_empty_detail_backoff_persists_without_changing_fallback_or_other_windows(monkeypatch, tmp_path):
+    now = datetime(2026, 12, 13, 10, tzinfo=timezone.utc)
+    path = tmp_path / "state"
+    state_db.save_application_record(tmdb_changes.CHANGE_STATE_KEY, {"completed_at": now.isoformat()}, path=path)
+    request = AsyncMock(return_value={"changes": []})
+    monkeypatch.setattr(details, "tmdb_api_request", request)
+    monkeypatch.setattr(details.time, "time", lambda: now.timestamp())
+    inventory = {"TV": [{"rating_key": "1", "tmdb_id": "2", "media_type": "tv"}]}
+    scope = {"TV": {"1"}}
+
+    def run(when):
+        plan = tmdb_changes.prepare_tmdb_change_plan({}, {("s", "u"): False}, now=when, path=path)
+        work, count = asyncio.run(details.classify_change_work({}, plan, inventory, scope, None))
+        assert work == {} and not plan["refresh_window"]["verified"]
+        return plan, count
+
+    first, count = run(now)
+    assert count == 1
+    tmdb_changes.commit_tmdb_change_checkpoint(first, {}, path=path)
+    deferred, count = run(now + timedelta(hours=2))
+    assert count == 0 and deferred["probe_outcomes"] == {"deferred_empty": 1}
+    changed_window = {**deferred, "start_date": "2026-12-11"}
+    assert asyncio.run(details.classify_change_work({}, changed_window, inventory, scope, None)) == ({}, 1)
+    now += timedelta(hours=6)
+    assert run(now)[1] == 1

@@ -983,3 +983,29 @@ def test_run_history_comparison_explains_scope_triggers_and_changes(monkeypatch,
     assert "No comparable successful run" in run_history.write_run_history_report({}, base_dir=tmp_path).read_text()
     monkeypatch.setattr(run_history, "recent_job_runs", lambda limit: [])
     assert "No durable jobs" in run_history.write_run_history_report({}, base_dir=tmp_path).read_text()
+
+
+def test_run_history_scheduled_comparison_requires_same_slot_build_scope_and_prior_day(monkeypatch, tmp_path):
+    def record(day, hour="01:40", commit="abc123", **updates):
+        return {
+            "status": "success", "started_at": f"2026-12-{day}T{hour}:00+00:00",
+            "library_results": {"Movies": {}},
+            "metrics": {"elapsed_seconds": 42, "build": {"commit": commit},
+                        "run_trigger": {"kind": "scheduled", "slot": "09:40"},
+                        "counters": {"tmdb_requests": 100, "tmdb_response_json_bytes": 2000}, **updates},
+        }
+
+    latest = record("13", elapsed_seconds=30,
+                    counters={"tmdb_requests": 75, "tmdb_response_json_bytes": 1000})
+    runs = [record("09"), record("10", commit="older-build"),
+            {**record("11"), "library_results": {"Other": {}}},
+            record("12", run_trigger={"kind": "catch_up", "slot": "09:40"}),
+            {**record("12"), "started_at": "invalid"}, record("13"), latest]
+    monkeypatch.setattr(run_history, "recent_job_runs", lambda limit: runs)
+    (comparison,) = run_history.analyze_run_history({})["scheduled_slot_comparisons"]
+    assert comparison["previous"]["started_at"] == runs[0]["started_at"]
+    assert comparison["delta"] == {"runtime_seconds": -12, "tmdb_requests": -25, "tmdb_response_bytes": -1000}
+    report = run_history.write_run_history_report({}, base_dir=tmp_path).read_text()
+    assert "09:40 | Build: abc123" in report and "TMDb requests: 100 → 75 (-25)" in report
+    runs[:] = [latest]
+    assert "No comparable earlier day is retained" in run_history.write_run_history_report({}, base_dir=tmp_path).read_text()

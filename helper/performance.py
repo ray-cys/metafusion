@@ -105,6 +105,9 @@ def log_performance_summary(logger, tracker):
     data = tracker.snapshot()
     counters = data["counters"]
     durations = data["durations"]
+    cache_hits = data["tmdb_regular_cache_hits"]
+    cache_misses = int(counters.get("tmdb_cache_misses", 0))
+    cache_rate = f"{data['tmdb_cache_hit_percent']:.1f}%" if cache_hits + cache_misses else "N/A"
     stages = {
         "Formula 1": durations.get("formula1_processing", 0),
         "Library processing": durations.get("library_processing", 0),
@@ -124,8 +127,8 @@ def log_performance_summary(logger, tracker):
             ("Duration", f"{data['elapsed_seconds']:.1f}s"),
             ("Slowest measured stage", f"{slowest} ({stages[slowest]:.1f}s)" if stages[slowest] else "None measured"),
             ("TMDb requests", int(counters.get("tmdb_requests", 0))),
-            ("TMDb cache hit rate", f"{data['tmdb_cache_hit_percent']:.1f}%"),
-            ("Refresh lookups avoided", int(counters.get("tmdb_refresh_reused", 0))),
+            ("Ordinary cache hit rate", f"{cache_rate} ({cache_hits} hits, {cache_misses} misses)"),
+            ("Refreshes reused", int(counters.get("tmdb_refresh_reused", 0))),
             ("TMDb retries", int(counters.get("tmdb_retries", 0))),
             ("TMDb rate limits", int(counters.get("tmdb_rate_limits", 0))),
         ),
@@ -151,7 +154,7 @@ def log_performance_summary(logger, tracker):
         format_fields(
             ("Requests", int(counters.get("tmdb_requests", 0))),
             ("Ordinary cache hits", data["tmdb_regular_cache_hits"]),
-            ("Ordinary cache hit rate", f"{data['tmdb_cache_hit_percent']:.1f}%"),
+            ("Ordinary cache hit rate", cache_rate),
             ("Ordinary cache misses", int(counters.get("tmdb_cache_misses", 0))),
             ("Forced refreshes", int(counters.get("tmdb_forced_refreshes", 0))),
             ("Refresh lookups avoided", int(counters.get("tmdb_refresh_reused", 0))),

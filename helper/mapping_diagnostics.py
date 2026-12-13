@@ -11,6 +11,7 @@ from helper.episode_identity import (
     anthology_sources,
     episode_layout_holds,
     episode_target,
+    local_bonus_episodes,
     normalize_episode,
     numbered_episode_rows,
     reciprocal_episode_ids,
@@ -152,6 +153,7 @@ async def diagnose_mapping(item, config, session=None):
     conflicts = {}
     swaps = {}
     layouts = {}
+    extras = {}
     held_layouts = {}
     decisions = []
     missing_pairs = set()
@@ -169,10 +171,20 @@ async def diagnose_mapping(item, config, session=None):
             source_id, season, number = target
             key = (source_id, season)
             if key not in indexes:
-                rows, conflicts[key] = numbered_episode_rows(await season_data(source_id, season))
+                details = await season_data(source_id, season)
+                rows, conflicts[key] = numbered_episode_rows(details)
                 indexes[key] = {n: normalize_episode(episode) for n, episode in rows.items()}
                 swaps[key] = reciprocal_episode_ids(meta, season, indexes[key], overrides, split_mapping)
-                layouts[key] = episode_layout_holds(meta, season, indexes[key], overrides, split_mapping, reviews)
+                extras[key] = set() if overrides or split_mapping else local_bonus_episodes(
+                    meta, season, details, details.get("episode_count"), reviews,
+                )
+                layouts[key] = episode_layout_holds(
+                    meta, season, indexes[key], overrides, split_mapping, reviews, bonus_episodes=extras[key],
+                )
+            if pair[1] in extras[key]:
+                preserved.add(pair)
+                decisions.append({"plex": _pair_label(pair), "tmdb": None, "evidence": "local_bonus_material"})
+                continue
             if layout := layouts[key].get(pair[1]):
                 held_layouts[_pair_label(pair)] = layout
                 decisions.append({"plex": _pair_label(pair), "tmdb": None, "evidence": "episode_layout_conflict", **layout})
@@ -209,6 +221,9 @@ async def diagnose_mapping(item, config, session=None):
         return record
     if not missing_pairs and not conflicting_pairs:
         status = "split_series" if split_mapping else "configured_override" if overrides else "aligned"
+        if any(extras.values()):
+            record.update(status="local_bonus_material", explanation="Verified episodes can update. Labelled extras beyond the provider season keep their own metadata.")
+            return record
         if preserved:
             record.update(status="split_broadcast", explanation="Verified episodes can update. Separate Plex parts of a combined broadcast keep their own metadata.")
             return record

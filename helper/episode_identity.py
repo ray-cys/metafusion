@@ -22,14 +22,27 @@ def has_local_bonus_label(plex):
     ))
 
 
-def local_bonus_episode(plex, episode_number, season, expected_count):
-    """Preserve explicitly labelled extras beyond a complete numbered season."""
-    if not has_local_bonus_label(plex) or not isinstance(season, dict):
-        return False
-    rows, conflicts = numbered_episode_rows(season)
-    return bool(rows and not conflicts and len(season["episodes"]) == len(rows)
-                and expected_count in (None, len(rows)) and min(rows) == 1
-                and max(rows) == len(rows) and episode_number > len(rows))
+def local_bonus_episodes(meta, season, details, expected_count, reviews):
+    """Recognize explicitly labelled extras beyond a complete numbered season."""
+    if season <= 0 or not meta.get("child_inventory_complete") or (
+        str(meta.get("episode_ordering") or "").casefold() not in TMDB_AIRED
+    ):
+        return set()
+    inventory = Counter((meta.get("seasons_episodes") or {}).get(season, ()))
+    evidence = meta.get("episode_evidence") or {}
+    candidates = {
+        number for number, count in inventory.items()
+        if count == 1 and (season, number) not in reviews
+        and has_local_bonus_label(evidence.get((season, number), {}))
+    }
+    if not candidates:
+        return set()
+    rows, conflicts = numbered_episode_rows(details)
+    if not rows or conflicts or len(details["episodes"]) != len(rows) or (
+        expected_count not in (None, len(rows)) or min(rows) != 1 or max(rows) != len(rows)
+    ):
+        return set()
+    return {number for number in candidates if number > len(rows)}
 
 
 def episode_evidence(plex, source):
@@ -389,14 +402,14 @@ def _matches_combined_parts(source, first, second):
     return bool(numbered_first and numbered_second and int(numbered_first[1]) + 1 == int(numbered_second[1]))
 
 
-def episode_layout_holds(meta, season, indexed, overrides=None, mapping=None, reviews=None):
+def episode_layout_holds(meta, season, indexed, overrides=None, mapping=None, reviews=None, *, bonus_episodes=()):
     """Hold unsafe Plex destinations before any numbered TMDb write."""
     if (season <= 0 or overrides or mapping or not meta.get("child_inventory_complete")
             or str(meta.get("episode_ordering") or "").casefold() not in TMDB_AIRED):
         return {}
     inventory = Counter((meta.get("seasons_episodes") or {}).get(season, ()))
     evidence = meta.get("episode_evidence", {})
-    plex = {number: evidence.get((season, number), {}) for number, count in inventory.items() if count == 1}
+    plex = {number: evidence.get((season, number), {}) for number, count in inventory.items() if count == 1 and number not in bonus_episodes}
     holds = {}
     shifted_from = None
     for number, current in sorted(plex.items()):

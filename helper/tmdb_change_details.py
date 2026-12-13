@@ -2,12 +2,14 @@
 
 import asyncio
 import hashlib
+import time
 from collections import Counter
 from datetime import datetime, timezone
 
 from helper.tmdb import tmdb_api_request
 
 DETAIL_BUDGET = 12
+EMPTY_DETAIL_BACKOFF_SECONDS = 6 * 3600
 METADATA_KEYS = {
     "overview",
     "tagline",
@@ -201,10 +203,20 @@ async def classify_change_work(config, plan, inventories, selected, session):
                 costs[endpoint] = max(costs.get(endpoint, 0), cost)
 
     unclassified = plan.setdefault("unclassified_probes", {})
+    now = time.time()
+    empty_history = plan.get("empty_detail_probes")
+    empty_history = empty_history if isinstance(empty_history, dict) else {}
+    deferred = {
+        endpoint: entry for endpoint, entry in empty_history.items()
+        if isinstance(entry, dict)
+        and entry.get("start_date") == plan["start_date"]
+        and isinstance(entry.get("until"), (int, float)) and entry["until"] > now
+    }
+    plan["empty_detail_probes"] = deferred
     probed_order = {endpoint: index for index, endpoint in enumerate(unclassified)}
     # TV commonly has multiple season requests to avoid. Leave some capacity
     # for movies when both libraries have eligible changes.
-    ranked = sorted(candidates, key=lambda key: (
+    ranked = sorted(candidates.keys() - deferred.keys(), key=lambda key: (
         probed_order.get(key, -1), -costs[key], -len(candidates[key]),
         hashlib.sha256((plan["end_date"] + key).encode()).digest(),
     ))
@@ -271,6 +283,8 @@ async def classify_change_work(config, plan, inventories, selected, session):
         results.extend(await asyncio.gather(*(lookup(endpoint) for endpoint in extra), return_exceptions=True))
     work = {}
     outcomes = Counter()
+    if skipped := len(candidates.keys() & deferred.keys()):
+        outcomes["deferred_empty"] = skipped
     for endpoint, result in zip(endpoints, results, strict=True):
         if isinstance(result, BaseException):
             outcomes["timeout" if isinstance(result, TimeoutError) else "request_error"] += 1
@@ -278,6 +292,8 @@ async def classify_change_work(config, plan, inventories, selected, session):
         else:
             lanes, reason = result
             outcomes[reason] += 1
+            if reason == "empty":
+                deferred[endpoint] = {"start_date": plan["start_date"], "until": now + EMPTY_DETAIL_BACKOFF_SECONDS}
         unclassified.pop(endpoint, None)
         if lanes:
             for library, rating in candidates[endpoint]:

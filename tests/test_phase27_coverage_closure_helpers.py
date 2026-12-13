@@ -42,9 +42,6 @@ def test_incremental_naive_time_and_early_decision_paths(monkeypatch):
         },
     }
     assert incremental._timestamp_is_due(naive_old, timedelta(hours=1), aware_now)
-    assert incremental.should_run_full_scan(
-        config, now=naive_now, state={"last_full_scan": naive_old}
-    )
     assert incremental.library_full_scan_decisions(config, scopes=[]) == {}
     scope = {"server_id": "server", "library_uuid": "library"}
     disabled = {"incremental": {"enabled": False}}
@@ -56,13 +53,9 @@ def test_incremental_naive_time_and_early_decision_paths(monkeypatch):
     }
     monkeypatch.setattr(
         incremental,
-        "load_state",
-        lambda **_kwargs: {
-            "libraries": {
-                ("server", "library"): {
-                    "last_full_scan_completed": naive_old,
-                }
-            }
+        "load_scan_states",
+        lambda *_args, **_kwargs: {
+            ("server", "library"): {"last_full_scan_completed": naive_old},
         },
     )
     assert incremental.library_full_scan_decisions(config, now=naive_now, scopes=[scope]) == {

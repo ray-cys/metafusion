@@ -1553,21 +1553,6 @@ class MediaStateStore(MutableMapping):
                 f"Unable to flush durable media state {self.path}: {error}"
             ) from error
 
-    def replace_all(self, entries):
-        if not isinstance(entries, dict):
-            entries = dict(entries)
-        existing = set(self)
-        replacement = {
-            str(key): copy.deepcopy(value)
-            for key, value in entries.items()
-            if isinstance(value, dict)
-        }
-        for key in existing - set(replacement):
-            del self[key]
-        for key, value in replacement.items():
-            self[key] = value
-        return self.flush()
-
     def close(self):
         if self._connection is None:
             return
@@ -1594,16 +1579,6 @@ def load_scan_states(scopes, path=None):
             if row is not None:
                 states[(server_id, library_uuid)] = dict(row)
         return states
-    finally:
-        connection.close()
-
-
-def load_global_full_scan(path=None):
-    connection = _connect(path, writable=False)
-    if connection is None:
-        return None
-    try:
-        return _state_value(connection, "global_last_full_scan")
     finally:
         connection.close()
 
@@ -1684,16 +1659,6 @@ def mark_scan_complete(scopes, full_scan, path=None, now=None):
                         1 if full_scan else 0,
                     ),
                 )
-        return True
-    finally:
-        connection.close()
-
-
-def mark_global_full_scan(value, path=None):
-    connection = _connect(path, writable=True)
-    try:
-        with connection:
-            _set_state_value(connection, "global_last_full_scan", value)
         return True
     finally:
         connection.close()
@@ -1992,35 +1957,6 @@ def save_plex_metadata_ownership(
         connection.close()
 
 
-def prune_plex_metadata_children(
-    server_id, library_uuid, rating_key, valid_child_keys, path=None
-):
-    """Drop ownership for seasons or episodes no longer present in Plex."""
-    connection = _connect(path, writable=True)
-    valid = {str(value) for value in valid_child_keys}
-    try:
-        rows = connection.execute(
-            "SELECT DISTINCT child_key FROM plex_metadata_ownership "
-            "WHERE server_id = ? AND library_uuid = ? AND rating_key = ?",
-            (str(server_id), str(library_uuid), str(rating_key)),
-        ).fetchall()
-        stale = [row[0] for row in rows if row[0] not in valid]
-        if not stale:
-            return 0
-        with connection:
-            connection.executemany(
-                "DELETE FROM plex_metadata_ownership WHERE server_id = ? "
-                "AND library_uuid = ? AND rating_key = ? AND child_key = ?",
-                (
-                    (str(server_id), str(library_uuid), str(rating_key), child_key)
-                    for child_key in stale
-                ),
-            )
-        return len(stale)
-    finally:
-        connection.close()
-
-
 def prune_plex_metadata_library(
     server_id, library_uuid, valid_rating_keys, path=None
 ):
@@ -2076,34 +2012,6 @@ def classify_item_failure(error):
     if isinstance(error, (TimeoutError, ConnectionError, OSError)):
         return "transient"
     return "transient"
-
-
-def mark_item_started(
-    server_id,
-    library_uuid,
-    rating_key,
-    *,
-    library_name=None,
-    media_type=None,
-    plex_updated_at=None,
-    path=None,
-    now=None,
-):
-    """Persist an in-flight marker so abrupt container stops are recoverable."""
-    return mark_items_started(
-        server_id,
-        library_uuid,
-        [
-            {
-                "rating_key": rating_key,
-                "library_name": library_name,
-                "media_type": media_type,
-                "plex_updated_at": plex_updated_at,
-            }
-        ],
-        path=path,
-        now=now,
-    )
 
 
 def mark_items_started(
@@ -2287,15 +2195,6 @@ def record_item_failure(
         return result
     finally:
         connection.close()
-
-
-def clear_item_retry(server_id, library_uuid, rating_key, path=None):
-    return clear_item_retries(
-        server_id,
-        library_uuid,
-        [rating_key],
-        path=path,
-    )
 
 
 def clear_item_retries(server_id, library_uuid, rating_keys, path=None):

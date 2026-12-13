@@ -6,17 +6,16 @@ from helper.incremental import (
     artwork_schedule_summary,
     child_inventory_fingerprint,
     config_fingerprint,
-    image_upgrade_reasons,
+    due_selection_causes,
     item_updated_at,
     library_full_scan_decisions,
-    load_state,
-    mark_full_scan_complete,
+    mark_library_scan_complete,
     metadata_schedule_summary,
     plan_items,
     same_source_verification_days,
     same_source_verification_due,
-    should_run_full_scan,
 )
+from helper.state_db import load_scan_states
 
 
 def _selected_items(*args, **kwargs):
@@ -255,13 +254,13 @@ def test_pending_canonical_change_gets_bounded_follow_up_recheck():
         },
     }
 
-    assert image_upgrade_reasons(
+    assert due_selection_causes(
         cached,
         "tv",
         config,
         feature_flags={"poster": True, "season": True},
         now=now,
-    ) == {"poster", "season"}
+    ) == {"poster_refresh_due", "season_refresh_due"}
 
     cached["poster_canonical_pending_at"] = (
         now - timedelta(hours=23)
@@ -269,7 +268,7 @@ def test_pending_canonical_change_gets_bounded_follow_up_recheck():
     cached["seasons"]["1"]["season_canonical_pending_at"] = (
         now - timedelta(hours=23)
     ).isoformat()
-    assert not image_upgrade_reasons(
+    assert not due_selection_causes(
         cached,
         "tv",
         config,
@@ -284,7 +283,7 @@ def test_pending_canonical_change_gets_bounded_follow_up_recheck():
     cached["seasons"]["1"]["season_canonical_pending_at"] = (
         now - timedelta(hours=25)
     ).isoformat()
-    assert not image_upgrade_reasons(
+    assert not due_selection_causes(
         cached,
         "tv",
         config,
@@ -306,21 +305,22 @@ def test_full_scan_schedule_and_state_are_persistent(tmp_path):
     config = incremental_config()
     now = datetime(2026, 1, 2, tzinfo=timezone.utc)
 
-    assert should_run_full_scan(config, state={}, now=now) is True
-    assert mark_full_scan_complete(path=state_path, now=now) is True
-    state = load_state(state_path)
-    assert should_run_full_scan(config, state=state, now=now + timedelta(hours=23)) is False
-    assert should_run_full_scan(config, state=state, now=now + timedelta(hours=25)) is True
-    assert should_run_full_scan(config, targeted=True, state={}, now=now) is False
+    scopes = [{"server_id": "server", "library_uuid": "movies"}]
+    key = ("server", "movies")
+    assert library_full_scan_decisions(config, now=now, scopes=scopes, path=state_path)[key]
+    assert mark_library_scan_complete(scopes, True, path=state_path, now=now)
+    assert not library_full_scan_decisions(config, now=now + timedelta(hours=23), scopes=scopes, path=state_path)[key]
+    assert library_full_scan_decisions(config, now=now + timedelta(hours=25), scopes=scopes, path=state_path)[key]
+    assert not library_full_scan_decisions(config, targeted=True, now=now, scopes=scopes, path=state_path)[key]
 
     config["incremental"]["enabled"] = False
-    assert should_run_full_scan(config, targeted=True, state=state, now=now) is True
+    assert library_full_scan_decisions(config, targeted=True, now=now, scopes=scopes, path=state_path)[key]
 
 
 def test_dry_run_does_not_persist_incremental_state(tmp_path):
     state_path = tmp_path / "meta_db.sqlite3"
 
-    assert mark_full_scan_complete(dry_run=True, path=state_path) is False
+    assert mark_library_scan_complete([], True, dry_run=True, path=state_path) is False
     assert not state_path.exists()
     assert item_updated_at(SimpleNamespace(updatedAt=123)) == "123"
 
@@ -337,26 +337,26 @@ def test_per_library_scan_state_and_fingerprint_control_full_scans(tmp_path):
             "item_count": 10,
         }
     ]
-    mark_full_scan_complete(path=state_path, now=now, scopes=scopes)
-    state = load_state(path=state_path, scopes=scopes)
+    mark_library_scan_complete(scopes, True, path=state_path, now=now)
+    state = load_scan_states(scopes, path=state_path)
 
-    assert state["libraries"][("server", "movies")][
+    assert state[("server", "movies")][
         "last_full_scan_completed"
     ] == now.isoformat()
-    assert should_run_full_scan(
+    assert library_full_scan_decisions(
         incremental_config(),
         scopes=scopes,
         now=now + timedelta(hours=23),
         path=state_path,
-    ) is False
+    )[("server", "movies")] is False
 
     changed = [{**scopes[0], "config_fingerprint": "second"}]
-    assert should_run_full_scan(
+    assert library_full_scan_decisions(
         incremental_config(),
         scopes=changed,
         now=now + timedelta(hours=23),
         path=state_path,
-    ) is True
+    )[("server", "movies")] is True
 
 
 def test_full_scan_decisions_are_independent_per_library(tmp_path):
@@ -376,9 +376,7 @@ def test_full_scan_decisions_are_independent_per_library(tmp_path):
             "config_fingerprint": "same",
         },
     ]
-    mark_full_scan_complete(
-        path=state_path, now=now, scopes=[scopes[0]]
-    )
+    mark_library_scan_complete([scopes[0]], True, path=state_path, now=now)
 
     decisions = library_full_scan_decisions(
         incremental_config(),
@@ -409,12 +407,12 @@ def test_legacy_full_scan_json_is_ignored(tmp_path):
         }
     ]
 
-    assert should_run_full_scan(
+    assert library_full_scan_decisions(
         incremental_config(),
         scopes=scopes,
         path=database,
         now=now + timedelta(hours=23),
-    ) is True
+    )[("server", "movies")] is True
 
 
 def test_per_type_artwork_intervals_select_only_due_unchanged_items():
@@ -472,14 +470,14 @@ def test_artwork_schedule_respects_disabled_features_and_zero_intervals():
     )
     missing_timestamps = {"media_type": "tv"}
 
-    assert not image_upgrade_reasons(
+    assert not due_selection_causes(
         missing_timestamps,
         "show",
         config,
         feature_flags={"poster": True, "background": True, "season": True},
         now=now,
     )
-    assert not image_upgrade_reasons(
+    assert not due_selection_causes(
         missing_timestamps,
         "show",
         incremental_config(),
@@ -503,7 +501,7 @@ def test_pending_episode_metadata_uses_short_recheck_queue():
         "metadata_pending_at": (now - timedelta(hours=7)).isoformat(),
     }
 
-    assert image_upgrade_reasons(
+    assert due_selection_causes(
         cached,
         "show",
         config,
@@ -514,10 +512,10 @@ def test_pending_episode_metadata_uses_short_recheck_queue():
             "season": False,
         },
         now=now,
-    ) == {"metadata"}
+    ) == {"metadata_pending_recheck"}
 
     cached["metadata_pending_at"] = (now - timedelta(hours=5)).isoformat()
-    assert image_upgrade_reasons(
+    assert due_selection_causes(
         cached,
         "show",
         config,
@@ -539,7 +537,7 @@ def test_artwork_schedule_uses_legacy_upgrade_timestamp_during_migration():
         "poster_last_upgraded": (now - timedelta(days=29)).isoformat(),
     }
 
-    assert not image_upgrade_reasons(
+    assert not due_selection_causes(
         cached,
         "movie",
         config,
@@ -547,7 +545,7 @@ def test_artwork_schedule_uses_legacy_upgrade_timestamp_during_migration():
         now=now,
     )
     cached["poster_last_upgraded"] = (now - timedelta(days=31)).isoformat()
-    assert image_upgrade_reasons(
+    assert due_selection_causes(
         cached,
         "movie",
         config,
@@ -579,13 +577,13 @@ def test_planner_preserves_independent_artwork_reasons():
         "season_last_checked": (now - timedelta(days=16)).isoformat(),
     }
 
-    assert image_upgrade_reasons(
+    assert due_selection_causes(
         cached,
         "show",
         config,
         feature_flags={"poster": True, "background": True, "season": True},
         now=now,
-    ) == {"season"}
+    ) == {"season_refresh_due"}
     planned = plan_items(
         [item],
         {"show": cached},
@@ -600,6 +598,14 @@ def test_planner_preserves_independent_artwork_reasons():
         now=now,
     )
     assert planned[0].reasons == frozenset({"season"})
+
+    cached["background_last_checked"] = (now - timedelta(days=31)).isoformat()
+    planned = plan_items(
+        [item], {"show": cached}, fingerprint, config=config,
+        feature_flags={"poster": True, "background": True, "season": True},
+        now=now,
+    )
+    assert planned[0].reasons == frozenset({"season", "background"})
 
 
 def test_artwork_schedule_summary_counts_due_required_forced_and_not_due():

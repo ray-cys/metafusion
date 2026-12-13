@@ -11,7 +11,6 @@ from helper.config import BASE_CONFIG_DIR, mode_check
 from helper.io import sha256_file
 from helper.reporting import retain_diagnostic_reports, write_diagnostic_report
 from helper.state_db import (
-    find_media_state,
     load_asset_ownership,
     record_cleanup_history,
     remove_asset_ownership,
@@ -36,21 +35,6 @@ def _managed_roots(config):
         if separator and destination.strip():
             roots.append(Path(destination.strip()).resolve(strict=False))
     return roots
-
-
-def resolve_output_targets(config, *, libraries=None, rating_keys=None, tmdb_ids=None):
-    items = find_media_state(
-        libraries=libraries,
-        rating_keys=rating_keys,
-        tmdb_ids=tmdb_ids,
-    )
-    if not items:
-        raise OutputManagementError("No durable item matches the requested target")
-    if len(items) > 1:
-        raise OutputManagementError(
-            "The target matches multiple items; add --library and --rating-key"
-        )
-    return items[0]
 
 
 def _safe_asset_decision(config, item, ownership, action):

@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,6 @@ from helper.plex import (
 )
 from helper.provider_mappings import resolve_split_series_mapping
 from helper.provider_replay import (
-    load_provider_replay,
     provider_replay_issues,
     sanitize_provider_payload,
 )
@@ -47,6 +47,14 @@ def complete_config():
     config["tmdb"]["fallback"] = ["zh"]
     config["plex_libraries"] = ["Shows"]
     return config
+
+
+def load_provider_replay(path):
+    document = json.loads(path.read_text(encoding="utf-8"))
+    issues = provider_replay_issues(document)
+    if issues:
+        raise ValueError("Unsafe provider replay: " + "; ".join(issues))
+    return document
 
 
 def replay_case(name):

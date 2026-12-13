@@ -2,7 +2,6 @@
 
 import copy
 import hashlib
-import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -153,15 +152,6 @@ def provider_replay_issues(payload):
 
     inspect_value(payload)
     return issues
-
-
-def load_provider_replay(path):
-    """Load a checked replay fixture and reject unsafe committed material."""
-    document = json.loads(Path(path).read_text(encoding="utf-8"))
-    issues = provider_replay_issues(document)
-    if issues:
-        raise ValueError("Unsafe provider replay: " + "; ".join(issues))
-    return document
 
 
 def write_sanitized_replay_capture(records, *, base_dir=None, retention=10):

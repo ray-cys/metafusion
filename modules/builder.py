@@ -24,7 +24,7 @@ from helper.episode_identity import (
     episode_target,
     fill_episode_detail_gaps,
     has_local_bonus_label,
-    local_bonus_episode,
+    local_bonus_episodes,
     matches_episode_detail,
     normalize_episode,
     numbered_episode_rows,
@@ -3761,6 +3761,7 @@ async def _build_tv(
             }
 
         split_pairs = set()
+        local_bonus_pairs = set()
         layout_holds = {}
         conflicting_pairs = {}
         primary_slots: dict[tuple[int, int], tuple[tuple[str, int, int], list[str], Any]] = {}
@@ -3907,9 +3908,24 @@ async def _build_tv(
                 source_id, _ = season_source(season_number)
                 if isinstance(target_details.get("episodes"), list):
                     source_indexes[str(source_id), target_season] = (indexed, conflicts)
-                layout = episode_layout_holds(meta, season_number, indexed, episode_overrides, series_mapping, reviews)
+                bonus_episodes = set()
+                if not (episode_overrides or series_mapping):
+                    bonus_episodes = local_bonus_episodes(
+                        meta, season_number, target_details, season_info.get("episode_count"), reviews,
+                    )
+                layout = episode_layout_holds(
+                    meta, season_number, indexed, episode_overrides, series_mapping, reviews,
+                    bonus_episodes=bonus_episodes,
+                )
                 for plex_episode, target_episode in pairs:
                     pair = (season_number, plex_episode)
+                    if plex_episode in bonus_episodes:
+                        local_bonus_pairs.add(pair)
+                        if queue is not None and queue_item is not None:
+                            key = queue.key(queue_item, pair)
+                            if queue.rows.get(key, {}).get("kind") == "mapping":
+                                queue.finish(key, recovered=True, confirmed=True)
+                        continue
                     if plex_episode in layout:
                         layout_holds[pair] = layout[plex_episode]
                         if queue is not None and queue_item is not None:
@@ -4019,27 +4035,11 @@ async def _build_tv(
             for season, season_data in seasons_data.items()
             for episode in season_data.get("episodes", {})
         }
-        missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys() - layout_holds.keys()
-        local_bonus_pairs = set()
+        missing_pairs = wanted_pairs - generated_pairs - split_pairs - conflicting_pairs.keys() - layout_holds.keys() - local_bonus_pairs
         direct_episode_evidence = (
             meta.get("child_inventory_complete") and not failed_seasons and not series_mapping
             and not episode_overrides and str(meta.get("episode_ordering") or "").casefold() in TMDB_AIRED
         )
-        if missing_pairs and direct_episode_evidence:
-            local_bonus_pairs = {
-                (season, episode) for season, episode in missing_pairs - reviews.keys()
-                if season > 0 and local_bonus_episode(
-                    (meta.get("episode_evidence") or {}).get((season, episode), {}),
-                    episode, season_details_by_number.get((season, str(tmdb_id), season)),
-                    season_info_by_number.get(season, {}).get("episode_count"),
-                )
-            }
-            missing_pairs.difference_update(local_bonus_pairs)
-            if queue is not None and queue_item is not None:
-                for pair in local_bonus_pairs:
-                    key = queue.key(queue_item, pair)
-                    if queue.rows.get(key, {}).get("kind") == "mapping":
-                        queue.finish(key, recovered=True, confirmed=True)
         displaced_sources = {}
         if missing_pairs and direct_episode_evidence:
             direct_seasons = {

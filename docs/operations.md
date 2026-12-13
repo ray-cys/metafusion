@@ -494,7 +494,8 @@ share one in-flight request, response, and cache write.
 INFO shows starting and final lane limits, slowdowns, and circuit recovery.
 Routine healthy increases and lane timing details are at DEBUG. A circuit
 opening remains a warning. The INFO performance line names the slowest
-measured stage, TMDb cache hit rate, and key provider totals. Detailed endpoint
+measured stage, ordinary TMDb cache hits and misses, and refreshes reused.
+If there were no ordinary lookups, the hit rate is shown as N/A. Detailed endpoint
 timings, cache statistics, and measured response sizes are at DEBUG.
 DEBUG also counts why a prior TMDb refresh could not be reused, including missing
 evidence at UTC rollover. Change-detail probes favor titles that have not already
@@ -1134,7 +1135,10 @@ matching part titles, a corroborated TMDb episode, and compatible runtimes.
 When numbering has shifted, the affected slots keep their existing metadata
 until the file layout is corrected or the numbering is verified again.
 An additional Plex slot for the same file is held when it lacks a matching
-TMDb episode. These cases appear in findings as episode layout conflicts.
+TMDb episode, except for explicitly labelled, undated bonus clips beyond a
+verified numbered season. MetaFusion checks for those extras before testing
+the file layout, preserves their metadata, and continues to verify nearby
+numbered episodes. Unresolved slots appear in findings as episode layout conflicts.
 MetaFusion reads this evidence from Plex's inventory without opening media files.
 
 When a dated Plex episode is beyond a complete TMDb season list and has no
@@ -1151,7 +1155,10 @@ successful run already moved the checkpoint into today's feed. A failed job
 leaves that final pass outstanding. At the UTC rollover, the normal
 change-detail budget can expand for large TV libraries after successful
 proof. Reuse still requires complete dated evidence and a verified cached
-response. Empty or incomplete probes take the normal refresh path.
+response. Empty or incomplete probes take the normal refresh path. An empty
+change-detail result puts that title's probe on a six-hour cooldown for the
+same date window. Other titles can use those probe slots, and the affected
+title remains eligible for normal provider refresh.
 
 The `--run-history` report includes 14 calendar days of daily trends from
 retained SQLite jobs, grouped in the container timezone. It reports median
@@ -1161,7 +1168,11 @@ those measurements. The report also compares the latest run with the last
 successful run of the same scope. It shows the recorded trigger and slot,
 TMDb request reasons, change-detail probe outcomes, reused closed change pages,
 metadata outcomes, artwork writes, and findings changes.
-Older records may have an unknown trigger or unavailable counters.
+The scheduled-slot section also compares duration, TMDb requests, and recorded
+response bytes with the most recent successful run from an earlier day at the
+same slot, build, and scan scope. Manual runs and catch-up runs are excluded
+from this section. Older records may lack the build or provider counters
+required for a comparison.
 
 The **TMDb episode recovery** line counts lookups and fields recovered.
 **Queued episode recovery cost** reports show processing time and network

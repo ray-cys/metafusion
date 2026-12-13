@@ -5,6 +5,7 @@ from contextlib import closing
 from stat import S_IMODE
 
 import pytest
+from conftest import seed_media_cache
 
 from helper import cache as cache_module
 from helper.state_db import StateDatabaseError
@@ -43,7 +44,7 @@ def test_cache_is_persisted_as_normalized_sqlite_rows(tmp_path):
         }
     }
 
-    cache_module.save_cache(original)
+    seed_media_cache(original)
     database = tmp_path / "meta_db.sqlite3"
     media_payload = json.loads(database_rows(database, "media_state")[0][-1])
     season_payload = json.loads(database_rows(database, "season_state")[0][-1])
@@ -142,7 +143,7 @@ def test_cache_updates_preserve_identity_and_use_exact_season_number(tmp_path):
 
 def test_obsolete_title_year_cache_key_is_not_promoted(tmp_path):
     configure_cache(tmp_path)
-    cache_module.save_cache(
+    seed_media_cache(
         {
             "movie:Example:2020": {
                 "tmdb_id": "123",
@@ -375,7 +376,7 @@ def test_cache_updates_are_batched_until_flush(tmp_path):
 
 def test_scoped_cache_read_returns_only_requested_library_rows(tmp_path):
     store = configure_cache(tmp_path)
-    cache_module.save_cache(
+    seed_media_cache(
         {
             "movie:1": {
                 "server_id": "server",
@@ -419,7 +420,7 @@ def test_scoped_cache_read_returns_only_requested_library_rows(tmp_path):
 def test_unchanged_entry_does_not_create_pending_write(tmp_path):
     configure_cache(tmp_path)
     value = {"title": "One", "media_type": "movie"}
-    cache_module.save_cache({"movie:one": value})
+    seed_media_cache({"movie:one": value})
     configure_cache(tmp_path)
 
     cache_module.load_cache()["movie:one"] = value

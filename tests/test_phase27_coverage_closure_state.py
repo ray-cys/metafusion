@@ -211,7 +211,7 @@ def test_state_unresolved_filters_asset_backfill_and_flush_failure(tmp_path):
 def test_state_retry_identity_cleanup_rebinding_and_maintenance(monkeypatch, tmp_path):
     database = tmp_path / "state.sqlite3"
     assert state_db.classify_item_failure(OSError("temporary")) == "transient"
-    state_db.mark_item_started("server", "library", "1", library_name="Movies", path=database)
+    state_db.mark_items_started("server", "library", [{"rating_key": "1", "library_name": "Movies"}], path=database)
     state_db.record_item_failure(
         "server",
         "library",

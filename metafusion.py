@@ -1491,7 +1491,8 @@ async def metafusion_main(config, logger):
                                     (label, probe_outcomes.get(key, 0))
                                     for key, label in (
                                         ("classified", "Classified"), ("season_scoped", "Season scoped"),
-                                        ("empty", "Empty"), ("unsupported", "Unsupported"),
+                                        ("empty", "Empty"), ("deferred_empty", "Recent empty results deferred"),
+                                        ("unsupported", "Unsupported"),
                                         ("incomplete", "Incomplete"), ("timeout", "Timeout"),
                                         ("request_error", "Request error"),
                                     )
@@ -2444,6 +2445,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
                 cleanup_result = config.get("_cleanup_result")
                 metrics.update(
                     output_mode=config.get("settings", {}).get("mode", "unknown"),
+                    build=build_info(),
                     run_trigger=config.get("_run_trigger") or {"kind": "manual"},
                     targeted=bool(config.get("_execution", {}).get("targeted")),
                     metadata_updates=config.get("_metadata_updates"),

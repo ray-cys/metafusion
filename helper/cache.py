@@ -52,12 +52,6 @@ def load_cache(force_reload=False):
     return _cache_store
 
 
-def save_cache(cache):
-    store = load_cache()
-    store.replace_all(dict(cache))
-    log_cache_event("cache_saved", count=len(store), cache_file=store.path)
-
-
 def flush_cache():
     store = load_cache()
     metrics: dict[str, int] = {}

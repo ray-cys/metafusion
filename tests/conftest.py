@@ -20,3 +20,12 @@ def close_shared_sqlite_sessions():
     from helper import cache as cache_module
 
     cache_module.close_cache_session()
+
+
+def seed_media_cache(entries):
+    from helper.cache import flush_cache, load_cache
+
+    cache = load_cache()
+    for key, value in entries.items():
+        cache[key] = value
+    flush_cache()

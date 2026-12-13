@@ -646,6 +646,17 @@ def test_layout_holds_protect_output_and_catalogue_gaps_back_off(monkeypatch, tm
     assert report["episode_layout_conflicts"]["S01E03"]["layout"] == "shifted_after_combined_episode"
     assert "proposed_configuration" not in report
 
+    original_meta = meta
+    meta = copy.deepcopy(meta)
+    meta["seasons_episodes"] = {1: [1, 2, 3]}
+    meta["episode_evidence"][(1, 2)]["file_episode_title"] = "elsewhere"
+    meta["episode_evidence"][(1, 3)].update(title="On Location - Bonus", date=None, media_key="part-2")
+    assert ep.local_bonus_episodes(meta, 1, {"episodes": source}, 3, {}) == set()
+    bonus_report = asyncio.run(diagnosis.diagnose_mapping(Obj(), cfg))
+    assert bonus_report["status"] == "local_bonus_material"
+    assert bonus_report["episode_sources"][-1]["evidence"] == "local_bonus_material"
+    meta = original_meta
+
     # On a different library layout the last episode is a true catalogue gap.
     meta = copy.deepcopy(meta)
     meta["seasons_episodes"] = {1: [1, 4]}

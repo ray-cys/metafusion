@@ -85,30 +85,83 @@ def _daily_trends(runs, now):
     return trends
 
 
+def _comparison_scope(row):
+    data = row.get("metrics") or {}
+    return (
+        data.get("output_mode") or row.get("mode"),
+        bool(data.get("dry_run")), bool(data.get("targeted")),
+        sorted(data.get("successful_full_scan_libraries") or ()),
+        sorted(row.get("library_results") or ()),
+    )
+
+
+def _scheduled_slot_comparisons(runs, now):
+    latest = {}
+    baselines = {}
+    for record in reversed(runs):
+        metrics = record.get("metrics") or {}
+        trigger = metrics.get("run_trigger") or {}
+        commit = (metrics.get("build") or {}).get("commit")
+        slot = trigger.get("slot")
+        if (record.get("status") != "success" or trigger.get("kind") != "scheduled"
+                or not slot or not commit or commit == "unknown"):
+            continue
+        try:
+            started = datetime.fromisoformat(record["started_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        day = started.astimezone(now.tzinfo).date()
+        if slot not in latest:
+            latest[slot] = (record, day, commit)
+        else:
+            current, current_day, current_commit = latest[slot]
+            if (slot not in baselines and day < current_day and commit == current_commit
+                    and _comparison_scope(record) == _comparison_scope(current)):
+                baselines[slot] = record
+
+    def sample(run, commit):
+        counters = run["metrics"].get("counters")
+        requests = counters.get("tmdb_requests", 0) if counters is not None else None
+        byte_keys = ("tmdb_response_json_bytes", "tmdb_response_artwork_bytes")
+        measured_bytes = (
+            sum(counters.get(key, 0) for key in byte_keys)
+            if counters is not None and (requests == 0 or any(key in counters for key in byte_keys)) else None
+        )
+        return {
+            "started_at": run["started_at"],
+            "commit": commit,
+            "runtime_seconds": round(_duration(run), 3),
+            "tmdb_requests": requests,
+            "tmdb_response_bytes": measured_bytes,
+        }
+
+    result = []
+    for slot, (record, _day, commit) in sorted(latest.items()):
+        current = sample(record, commit)
+        previous = sample(baselines[slot], commit) if slot in baselines else None
+        result.append({
+            "slot": slot, "latest": current, "previous": previous,
+            "delta": {key: round(current[key] - previous[key], 3)
+                      for key in ("runtime_seconds", "tmdb_requests", "tmdb_response_bytes")
+                      if previous is not None and current[key] is not None and previous[key] is not None},
+        })
+    return result
+
+
 def _run_comparison(runs):
     if not runs:
         return None
     latest = runs[-1]
-
-    def metrics(row):
-        return row.get("metrics") or {}
-
-    def scope(row):
-        data = metrics(row)
-        return (
-            data.get("output_mode") or row.get("mode"),
-            bool(data.get("dry_run")), bool(data.get("targeted")),
-            sorted(data.get("successful_full_scan_libraries") or ()),
-            sorted(row.get("library_results") or ()),
-        )
-
-    previous = next((row for row in reversed(runs[:-1]) if row.get("status") == "success" and scope(row) == scope(latest)), None)
+    previous = next((
+        row for row in reversed(runs[:-1])
+        if row.get("status") == "success" and _comparison_scope(row) == _comparison_scope(latest)
+    ), None)
     comparison = {}
     for label, record in (("latest", latest), ("previous", previous)):
         if record is None:
             comparison[label] = None
             continue
-        data = metrics(record)
+        data = record.get("metrics") or {}
         counters = data.get("counters") or {}
         library_counts = record.get("library_results") or {}
         changes = {
@@ -206,6 +259,7 @@ def analyze_run_history(config, *, limit=JOB_HISTORY_LIMIT, now=None):
         )
     if runs and not advice:
         advice.append("No schedule-capacity or retained-run regression warning was detected.")
+    current = now or datetime.now().astimezone()
     return {
         "summary": {
             "retained_runs": len(runs),
@@ -219,7 +273,8 @@ def analyze_run_history(config, *, limit=JOB_HISTORY_LIMIT, now=None):
         "advice": advice,
         "runs": runs,
         "comparison": _run_comparison(runs),
-        "daily_trends": _daily_trends(runs, now or datetime.now().astimezone()),
+        "daily_trends": _daily_trends(runs, current),
+        "scheduled_slot_comparisons": _scheduled_slot_comparisons(runs, current),
     }
 
 
@@ -260,6 +315,20 @@ def write_run_history_report(
     lines.extend(f"- {value}" for value in analysis["advice"])
     if not advice_only:
         lines.extend(_comparison_lines(analysis.get("comparison")))
+        lines.extend(("", "Scheduled slots | Previous successful run on the same build and scope"))
+        if not analysis["scheduled_slot_comparisons"]:
+            lines.append("No scheduled runs with a recorded build are retained.")
+        for comparison in analysis["scheduled_slot_comparisons"]:
+            latest = comparison["latest"]
+            label = f"- {comparison['slot']} | Build: {latest['commit'][:12]}"
+            if previous := comparison["previous"]:
+                lines.append(f"{label} | Latest: {latest['started_at']} | Previous: {previous['started_at']}")
+                for key, name in (("runtime_seconds", "Seconds"), ("tmdb_requests", "TMDb requests"),
+                                  ("tmdb_response_bytes", "TMDb response bytes")):
+                    if key in comparison["delta"]:
+                        lines.append(f"  {name}: {previous[key]} → {latest[key]} ({comparison['delta'][key]:+g})")
+            else:
+                lines.append(f"{label} | No comparable earlier day is retained")
         lines.extend((
             "", "Daily trends | Last 14 calendar days in container time",
             "Totals use available samples. Fields added by newer builds can have partial daily coverage.",

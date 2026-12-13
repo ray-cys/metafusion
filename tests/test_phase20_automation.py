@@ -19,10 +19,8 @@ from helper.state_db import (
     _connect,
     classify_item_failure,
     clear_item_retries,
-    clear_item_retry,
     load_due_item_retries,
     load_identity_binding,
-    mark_item_started,
     mark_items_started,
     missing_library_inventory,
     reconcile_library_inventory,
@@ -83,18 +81,17 @@ def test_retry_queue_recovers_interrupted_items_and_bounds_failures(tmp_path, ca
         "server", "library", path=database, now=now + timedelta(minutes=16)
     )
 
-    mark_item_started(
+    mark_items_started(
         "server",
         "library",
-        "10",
-        plex_updated_at="one",
+        [{"rating_key": "10", "plex_updated_at": "one"}],
         path=database,
         now=now + timedelta(minutes=16),
     )
     assert "10" in load_due_item_retries(
         "server", "library", path=database, now=now
     )
-    assert clear_item_retry("server", "library", "10", path=database) == 1
+    assert clear_item_retries("server", "library", ["10"], path=database) == 1
     assert retry_queue_summary(path=database) == {}
 
     parked = record_item_failure(
@@ -136,11 +133,10 @@ def test_changed_plex_marker_resets_a_parked_retry(tmp_path):
         )
     assert result["status"] == "parked"
 
-    mark_item_started(
+    mark_items_started(
         "server",
         "library",
-        "12",
-        plex_updated_at="new",
+        [{"rating_key": "12", "plex_updated_at": "new"}],
         path=database,
         now=now + timedelta(days=1),
     )

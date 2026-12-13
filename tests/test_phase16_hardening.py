@@ -120,6 +120,13 @@ def test_performance_summary_is_value_safe(caplog):
     assert slow_record.levelno == logging.DEBUG
     assert "/media" not in caplog.text
     assert tracker_for({"_performance_tracker": tracker}) is tracker
+    with caplog.at_level(logging.INFO):
+        reused = PerformanceTracker()
+        reused.increment("tmdb_cache_hits", 106)
+        reused.increment("tmdb_refresh_reused", 106)
+        log_performance_summary(logging.getLogger("performance-test"), reused)
+    assert "Ordinary cache hit rate: N/A (0 hits, 0 misses)" in caplog.text
+    assert "Refreshes reused: 106" in caplog.text
     assert log_performance_summary(logging.getLogger("none"), None) is None
 
 

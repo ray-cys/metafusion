@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import seed_media_cache
 
 import docker_entrypoint
 from helper import (
@@ -163,10 +164,6 @@ def test_cache_scope_destination_history_and_upgrade_observations(tmp_path, monk
         def flush(self, *, metrics=None):
             return True
 
-        def replace_all(self, values):
-            self.clear()
-            self.update(values)
-
     store = Store()
     monkeypatch.setattr(cache, "_cache_store", store)
     token = cache.set_cache_scope("server", "library", "Movies")
@@ -185,7 +182,7 @@ def test_cache_scope_destination_history_and_upgrade_observations(tmp_path, monk
     assert store["movie:1"]["server_id"] == "server"
     assert store["movie:1"]["poster_missing_checks"] == 1
     assert cache.flush_cache() is True
-    cache.save_cache({"movie:2": {"title": "Other"}})
+    seed_media_cache({"movie:2": {"title": "Other"}})
     assert "movie:2" in store
 
 

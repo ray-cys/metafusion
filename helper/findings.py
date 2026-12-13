@@ -345,6 +345,38 @@ def _provider_gap_summary(records):
     return {"titles": len(ranked), "examples": ranked[:12]}
 
 
+def _scoped_gap_duplicates(opened, inventory, mode):
+    """Match older unscoped source gaps to a unique live, scoped equivalent."""
+    def key(row):
+        return tuple(row.get(name) for name in (
+            "mode", "component", "operation", "media_type", "plex_rating_key",
+            "tmdb_id", "season_number", "episode_number",
+        ))
+
+    scoped = {}
+    unscoped = []
+    live_counts = Counter(rating for ratings in inventory.values() for rating in ratings)
+    for row in opened.values():
+        if (row["reason_code"] != "source_missing" or row["mode"] != mode
+                or row["component"] != "core" or not row["plex_rating_key"] or not row["tmdb_id"]):
+            continue
+        server, library = row["server_id"], row["library_uuid"]
+        if str(server or "").casefold() in {"", "unknown"}:
+            if str(library or "").casefold() in {"", "unknown"}:
+                unscoped.append(row)
+        elif str(library or "").casefold() not in {"", "unknown"}:
+            scoped.setdefault(key(row), []).append(row)
+    for old in unscoped:
+        candidates = scoped.get(key(old), ())
+        if len(candidates) != 1:
+            continue
+        match = candidates[0]
+        scope = match["server_id"], match["library_uuid"]
+        rating = match["plex_rating_key"]
+        if live_counts[rating] == 1 and rating in inventory.get(scope, ()):
+            yield old, match
+
+
 def publish_findings(config, success, *, path, base_dir, now=None):
     current = now or datetime.now(timezone.utc)
     stamp = current.isoformat()
@@ -447,6 +479,13 @@ def publish_findings(config, success, *, path, base_dir, now=None):
             for key in recoveries.keys() - observed:
                 item, code, evidence = recoveries[key]
                 _apply(db, opened, item, code, True, evidence, stamp, run_id, changes)
+            inventory_by_scope = config.get("_findings_inventory", {})
+            if success and inventory_by_scope:
+                for old, match in _scoped_gap_duplicates(
+                    opened, inventory_by_scope, config.get("settings", {}).get("mode", "kometa"),
+                ):
+                    _apply(db, opened, old, "reconciled_to_scoped_finding", True,
+                           {"scoped_finding_id": match["finding_id"]}, stamp, run_id, changes)
             removed_seasons = {
                 tuple(row)
                 for row in db.execute(
