@@ -11,6 +11,7 @@ from uuid import uuid4
 from helper.application_followup import upgrade_queue
 from helper.build_info import build_info
 from helper.config import get_feature_flags
+from helper.episode_identity import EPISODE_LAYOUT_RULE_REVISION
 from helper.extraction_coverage import collect_coverage, prepare_coverage
 from helper.io import atomic_write_json
 from helper.metadata_provenance import value_fingerprint
@@ -375,6 +376,40 @@ def _scoped_gap_duplicates(opened, inventory, mode):
         rating = match["plex_rating_key"]
         if live_counts[rating] == 1 and rating in inventory.get(scope, ()):
             yield old, match
+
+
+def episode_layout_recheck_keys(mode, server_id, library_uuid, live_keys, *, limit, path=None):
+    """Select a few shows with findings established under earlier mapping rules."""
+    db = _connect(path, writable=False)
+    if db is None:
+        return set()
+    try:
+        pending = db.execute(
+            """
+            SELECT json_extract(payload, '$.plex_rating_key') AS rating
+            FROM native_findings
+            WHERE resolved_at IS NULL
+              AND json_extract(payload, '$.operation') = 'episode_mapping'
+              AND json_extract(payload, '$.reason_code') = 'episode_layout_conflict'
+              AND json_extract(payload, '$.component') = 'core'
+              AND json_extract(payload, '$.mode') = ?
+              AND json_extract(payload, '$.server_id') = ?
+              AND json_extract(payload, '$.library_uuid') = ?
+              AND coalesce(json_extract(payload, '$.evidence.layout_rule_revision'), 0) < ?
+            GROUP BY rating
+            ORDER BY min(json_extract(payload, '$.last_checked_at')), rating
+            """,
+            (mode, str(server_id), str(library_uuid), EPISODE_LAYOUT_RULE_REVISION),
+        )
+        selected = set()
+        for (rating,) in pending:
+            if rating in live_keys:
+                selected.add(rating)
+                if len(selected) == limit:
+                    break
+        return selected
+    finally:
+        db.close()
 
 
 def publish_findings(config, success, *, path, base_dir, now=None):

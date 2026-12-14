@@ -15,6 +15,7 @@ from helper.diagnostics import record_kometa_metadata_audit
 from helper.episode_identity import (
     EPISODE_DETAIL_JOB_LIMIT,
     EPISODE_DETAIL_SHOW_LIMIT,
+    EPISODE_LAYOUT_RULE_REVISION,
     TMDB_AIRED,
     anthology_sources,
     displaced_episode_by_guid,
@@ -4244,7 +4245,8 @@ async def _build_tv(
             elif (season, episode) in layout_holds:
                 config.setdefault("_native_observations", []).append((
                     subject, "episode_mapping", "episode_layout_conflict", False,
-                    {**layout_holds[(season, episode)], "existing_metadata_preserved": True},
+                    {**layout_holds[(season, episode)], "existing_metadata_preserved": True,
+                     "layout_rule_revision": EPISODE_LAYOUT_RULE_REVISION},
                 ))
             elif (season, episode) in conflicting_pairs:
                 config.setdefault("_native_observations", []).append(

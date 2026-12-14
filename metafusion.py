@@ -2155,6 +2155,7 @@ def run_metafusion_job(config, logger, runtime_status=None):
     config["_coverage_inventory"] = {}
     config["_coverage_items"] = {}
     config["_tmdb_episode_detail_budget"] = [EPISODE_DETAIL_JOB_LIMIT]
+    config["_episode_layout_recheck_budget"] = [3]
     config["_provider_retry_state"] = ProviderRetryState.load(
         logger, path=STATE_DATABASE, writable=not config.get("settings", {}).get("dry_run", False)
     )

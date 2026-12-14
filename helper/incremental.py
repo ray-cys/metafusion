@@ -804,6 +804,7 @@ def plan_items(
         str(value) for value in (change_rating_keys or []) if str(value).strip()
     }
     due_episode_gaps = (config or {}).get("_episode_gap_due", ())
+    layout_rechecks = (config or {}).get("_episode_layout_recheck_keys", ())
     candidates = [
         item
         for item in items
@@ -873,6 +874,9 @@ def plan_items(
         if rating_key in due_episode_gaps and "metadata" in enabled_work_reasons(media_type, feature_flags):
             reasons.add("metadata")
             selection_causes.add("episode_gap_retry_due")
+        if rating_key in layout_rechecks and "metadata" in enabled_work_reasons(media_type, feature_flags):
+            reasons.add("metadata")
+            selection_causes.add("episode_layout_rules_changed")
         repair_outputs = (config or {}).get("_managed_repairs", {}).get(rating_key, {})
         lanes = {output.split()[0] for output in repair_outputs} & enabled_work_reasons(media_type, feature_flags)
         if lanes:

@@ -3,6 +3,7 @@ import copy
 import hashlib
 import logging
 import math
+import sqlite3
 import stat
 import time
 from collections import Counter
@@ -19,6 +20,7 @@ from helper.cache import (
 )
 from helper.concurrency import concurrency_ceiling, runtime_slot
 from helper.config import mode_check
+from helper.findings import episode_layout_recheck_keys
 from helper.identity import (
     cache_key_for_meta,
     item_identity,
@@ -53,6 +55,7 @@ from helper.plex_metadata import apply_plex_metadata
 from helper.provider_retry import plex_recovery_policy
 from helper.report_identity import item_report_record
 from helper.state_db import (
+    StateDatabaseError,
     clear_item_retries,
     load_due_item_retries,
     load_identity_binding,
@@ -839,6 +842,28 @@ async def process_item(
     return stats
 
 plex_metadata_dict = {}
+def _plan_episode_layout_rechecks(config, section, server_id, library_uuid, items, flags, eligible, full_scan):
+    budget = config.get("_episode_layout_recheck_budget")
+    if (not eligible or not budget or not budget[0]
+            or getattr(section, "type", None) not in {"show", "tv"}
+            or (full_scan and not config.get("_tmdb_selective_planning"))
+            or not (flags.get("metadata_basic") or flags.get("metadata_enhanced"))):
+        return
+    execution = config.get("_execution", {})
+    if execution.get("targeted") or execution.get("plan") or execution.get("library_audit"):
+        return
+    try:
+        keys = episode_layout_recheck_keys(
+            config.get("settings", {}).get("mode", "kometa"), server_id, library_uuid,
+            {str(getattr(item, "ratingKey", "")) for item in items}, limit=budget[0],
+        )
+    except (StateDatabaseError, sqlite3.Error) as error:
+        logging.getLogger(__name__).warning("[Mapping] Episode-layout recheck list unavailable | %s", error)
+        return
+    config["_episode_layout_recheck_keys"] = keys
+    budget[0] -= len(keys)
+
+
 async def process_library(
     library_section, config, feature_flags=None, library_item_counts=None, library_filesize=None, metadata_summaries=None,
     season_cache=None, episode_cache=None, movie_cache=None, session=None, ignored_fields=None,
@@ -931,6 +956,9 @@ async def process_library(
         scope_items = all_items if not target_keys else [
             item for item in all_items if str(getattr(item, "ratingKey", "")) in target_keys
         ]
+        _plan_episode_layout_rechecks(config, library_section, server_id, library_uuid, scope_items,
+                                      feature_flags or {}, persistent_recovery and not target_keys and not explain_selection,
+                                      full_scan)
         snapshot = scoped_cache_by_rating_key(
             incremental_cache, scope_items, server_id=server_id, library_uuid=library_uuid
         ) if scope_items else {}

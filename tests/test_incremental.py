@@ -957,3 +957,21 @@ def test_selective_metadata_verification_and_pending_backoff():
     cached["metadata_pending_backoff"] = 8
     cached["metadata_pending_at"] = (now - timedelta(days=7)).isoformat()
     assert causes() == {"metadata_pending_recheck"}
+
+
+def test_old_episode_layout_findings_select_only_metadata_for_matching_show():
+    now = datetime(2026, 12, 14, tzinfo=timezone.utc)
+    config = incremental_config()
+    config["_episode_layout_recheck_keys"] = {"10"}
+    config["image_upgrades"].update({"series_days": 0, "season_days": 0, "default_days": 0})
+    fingerprint = config_fingerprint(config)
+    items = [SimpleNamespace(title="Show", ratingKey=key, updatedAt=now, type="show") for key in ("10", "20")]
+    cache = {item.ratingKey: {"plex_updated_at": now.isoformat(), "config_fingerprint": fingerprint}
+             for item in items}
+    flags = {"metadata_basic": True, "poster": True, "season": True, "background": True}
+    (selected,) = plan_items(items, {}, fingerprint, config=config, feature_flags=flags,
+                             now=now, cache_by_rating_key=cache)
+    assert selected.item.ratingKey == "10"
+    assert selected.reasons == {"metadata"} and selected.selection_causes == {"episode_layout_rules_changed"}
+    assert not plan_items(items, {}, fingerprint, config=config, feature_flags={**flags, "metadata_basic": False},
+                          now=now, cache_by_rating_key=cache)

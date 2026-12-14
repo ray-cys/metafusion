@@ -402,3 +402,58 @@ def test_unscoped_source_gaps_reconcile_only_against_trusted_unique_matches(tmp_
         rows = [json.loads(row[0]) for row in db.execute("SELECT payload FROM native_findings WHERE resolved_at IS NOT NULL")]
     (resolved,) = [r for r in rows if r.get("resolution") == "reconciled_to_scoped_finding"]
     assert resolved["operation"] == "field/content_rating"
+
+
+def test_episode_layout_rechecks_are_scoped_bounded_and_revision_aware(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from helper.episode_identity import EPISODE_LAYOUT_RULE_REVISION
+    from modules.processing import _plan_episode_layout_rechecks
+
+    path = tmp_path / "state"
+    cfg = {"settings": {"mode": "kometa"}, "_episode_layout_recheck_budget": [2]}
+    settings = {"metadata_basic": True}
+    section = SimpleNamespace(type="show")
+    live = [SimpleNamespace(ratingKey=str(i)) for i in range(1, 6)]
+    assert not findings.episode_layout_recheck_keys("kometa", "plex", "tv", {"1"}, limit=2, path=path)
+    events = []
+    for rating, evidence in (
+        ("0", {}), ("1", {}), ("2", {}), ("3", {}),
+        ("4", {"layout_rule_revision": EPISODE_LAYOUT_RULE_REVISION}),
+    ):
+        events.append(({**ITEM, "rating_key": rating, "episode_number": 2}, "episode_mapping",
+                       "episode_layout_conflict", False, evidence))
+    events.append(({**ITEM, "rating_key": "5", "library_uuid": "other"}, "episode_mapping",
+                   "episode_layout_conflict", False, {}))
+    publish(tmp_path, 0, {"_native_observations": events})
+    assert findings.episode_layout_recheck_keys(
+        "kometa", "plex", "tv", {item.ratingKey for item in live}, limit=2, path=path,
+    ) == {"1", "2"}
+
+    def select(mode, server, library, keys, *, limit):
+        return findings.episode_layout_recheck_keys(mode, server, library, keys, limit=limit, path=path)
+
+    from unittest.mock import patch
+    with patch("modules.processing.episode_layout_recheck_keys", side_effect=select):
+        _plan_episode_layout_rechecks(cfg, section, "plex", "tv", live, settings, True, True)
+        assert "_episode_layout_recheck_keys" not in cfg
+        cfg["_tmdb_selective_planning"] = True
+        cfg["_execution"] = {"targeted": True}
+        _plan_episode_layout_rechecks(cfg, section, "plex", "tv", live, settings, True, True)
+        assert "_episode_layout_recheck_keys" not in cfg
+        cfg.pop("_execution")
+        _plan_episode_layout_rechecks(cfg, section, "plex", "tv", live, settings, True, True)
+        assert cfg["_episode_layout_recheck_keys"] == {"1", "2"}
+        assert cfg["_episode_layout_recheck_budget"] == [0]
+    with patch("modules.processing.episode_layout_recheck_keys", side_effect=sqlite3.OperationalError("busy")):
+        cfg["_episode_layout_recheck_budget"] = [1]
+        _plan_episode_layout_rechecks(cfg, section, "plex", "tv", live, settings, True, True)
+        assert cfg["_episode_layout_recheck_budget"] == [1]
+
+    publish(tmp_path, 1, {"_native_observations": [
+        ({**ITEM, "rating_key": "1", "episode_number": 2}, "episode_mapping", "local_bonus_material", True, {}),
+        ({**ITEM, "rating_key": "2", "episode_number": 2}, "episode_mapping", "episode_layout_conflict", False,
+         {"layout_rule_revision": EPISODE_LAYOUT_RULE_REVISION}),
+    ]})
+    assert select("kometa", "plex", "tv", {item.ratingKey for item in live}, limit=2) == {"3"}

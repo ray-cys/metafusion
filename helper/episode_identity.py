@@ -9,6 +9,7 @@ from pathlib import PurePath
 
 EPISODE_DETAIL_JOB_LIMIT = 24
 EPISODE_DETAIL_SHOW_LIMIT = 2
+EPISODE_LAYOUT_RULE_REVISION = 1
 
 TMDB_AIRED = {"tmdb", "tmdbaired", "tmdbairing", "tmdb_aired"}
 

@@ -1139,7 +1139,11 @@ TMDb episode, except for explicitly labelled, undated bonus clips beyond a
 verified numbered season. MetaFusion checks for those extras before testing
 the file layout, preserves their metadata, and continues to verify nearby
 numbered episodes. Unresolved slots appear in findings as episode layout conflicts.
-MetaFusion reads this evidence from Plex's inventory without opening media files.
+MetaFusion reads this evidence from Plex's inventory without opening media files. When episode-layout
+rules change, a regular run can select up to three live shows with older,
+open layout findings for a metadata recheck. A conclusive result clears the
+finding or records the rules used to confirm the hold. Untouched artwork
+follows its usual schedule.
 
 When a dated Plex episode is beyond a complete TMDb season list and has no
 TMDb episode ID, MetaFusion reports that it is awaiting a provider episode.
