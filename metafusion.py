@@ -21,6 +21,12 @@ from extensions.formula1 import partition_formula1_sections, run_formula1_extens
 from helper.application_followup import verify_changed
 from helper.asset_registry import AssetDestinationRegistry
 from helper.build_info import build_info
+from helper.bulk_output import (
+    apply_bulk_output,
+    plan_bulk_output,
+    validate_bulk_options,
+    write_bulk_output_report,
+)
 from helper.cache import begin_cache_session, flush_cache, load_cache
 from helper.compatibility import evaluate_compatibility, resolve_compatibility_profile
 from helper.concurrency import (
@@ -484,7 +490,7 @@ def parse_cli_args(argv=None):
     parser.add_argument(
         "--output-action",
         choices=["preview", "remove", "forget", "rebuild"],
-        help="Safely inspect or manage output for exactly one recorded item",
+        help="Safely inspect or manage one item’s output, or scope a bulk preview or removal",
     )
     parser.add_argument(
         "--output-type",
@@ -492,6 +498,9 @@ def parse_cli_args(argv=None):
         default="all",
         help="Limit targeted output management to one output type",
     )
+    parser.add_argument("--bulk", action="store_true", help="Select bulk output preview or removal")
+    parser.add_argument("--all-libraries", action="store_true", help="Explicitly select all recorded libraries for bulk output")
+    parser.add_argument("--output-plan", metavar="TOKEN", help="Apply the matching token from a bulk output preview")
     parser.add_argument(
         "--season-number",
         type=int,
@@ -2793,6 +2802,25 @@ def _handle_operator_command(args, config):
             f"{review} entry(s) need review."
         )
         return 0
+    if args.bulk:
+        libraries = sorted(set(_cli_values(args.library)))
+        media_types = sorted({"tv" if kind == "show" else kind for kind in (args.media_type or [])})
+        lock = JobRunLock(Path(BASE_CONFIG_DIR) / ".metafusion-run.lock")
+        if args.output_action == "remove":
+            lock.acquire()
+        try:
+            plan, token = plan_bulk_output(config, args.output_type, libraries, media_types, args.season_number)
+            if args.output_action == "remove":
+                apply_bulk_output(config, plan, token, args.output_plan,
+                                  acknowledge_metadata_loss=args.acknowledge_metadata_loss)
+        finally:
+            if args.output_action == "remove":
+                lock.release()
+        report = write_bulk_output_report(plan, token, retention=retention)
+        print(f"Bulk output report saved to {report}")
+        if args.output_action == "preview":
+            print(f"Preview token: {token}")
+        return int(any(entry["status"] == "failed" for entry in plan["entries"]))
     if args.output_action:
         item = _state_target(args)
         decisions = plan_output_management(
@@ -2953,6 +2981,9 @@ def main(argv=None):
             "Configuration error: --from-library and --to-library require --library-rebind",
             file=sys.stderr,
         )
+        return 2
+    if message := validate_bulk_options(args, _cli_values(args.library)):
+        print(f"Configuration error: {message}", file=sys.stderr)
         return 2
     if args.season_number is not None and not (
         args.output_action or args.exception_action

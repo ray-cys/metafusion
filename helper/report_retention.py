@@ -26,6 +26,7 @@ REPORT_TYPES = (
         "metadata-audit",
         "metafusion-dashboard",
         "output-management",
+        "bulk-output-management",
         "provider-replay-capture",
         "release-qualification",
         "run-history",

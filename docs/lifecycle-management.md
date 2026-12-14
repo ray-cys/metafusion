@@ -38,6 +38,46 @@ metafusion --output-action rebuild --output-type season \
 Successful manual removals or forgets are labelled `manual` in cleanup history
 with relevant Plex/provider IDs, destination, checksum, action, and reason.
 
+## Bulk output removal
+
+Use `--output-action preview --bulk` with one output type and either
+`--library` or `--all-libraries`. A preview lists eligible files, protected
+outputs, estimated bytes, and a token. Repeat the same scope with
+`--output-action remove` and `--output-plan TOKEN` to quarantine eligible files.
+Any changed scope, checksum, ownership claim, or eligibility requires a fresh
+preview. The apply step takes the regular MetaFusion job lock.
+
+```bash
+metafusion --output-action preview --bulk --output-type background --library Movies
+metafusion --output-action remove --bulk --output-type background --library Movies \
+  --output-plan TOKEN
+```
+
+Choose `poster` for movie and show posters or `season` for season posters.
+For seasons, `--season-number 0` selects Specials. Leave the season number out
+to include all seasons. Bulk artwork works in Kometa and Plex modes and
+protects manually modified files, symbolic links, and files with out-of-scope
+ownership claims.
+
+Whole-file Kometa metadata removal requires `--output-type metadata`,
+`--all-libraries`, and `--media-type movie` or `--media-type show`. Repeat
+`--media-type` to select both files. Applying the preview also requires
+`--acknowledge-metadata-loss` because each entire file, including manual
+fields, goes into quarantine.
+
+```bash
+metafusion --output-action preview --bulk --output-type metadata \
+  --all-libraries --media-type show
+metafusion --output-action remove --bulk --output-type metadata \
+  --all-libraries --media-type show --output-plan TOKEN --acknowledge-metadata-loss
+```
+
+The apply report includes each successful file's restore history ID.
+Use `--cleanup-restore ID` while the quarantine copy is retained. Restore
+requires an empty destination. Scheduled runs can regenerate enabled outputs
+once they become eligible. Quarantine uses space in `/config` until its
+copies expire and are purged.
+
 ## Cleanup confirmation, grace, and history
 
 Cleanup requires a verified full inventory for the affected library. A sibling

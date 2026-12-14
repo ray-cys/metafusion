@@ -3486,8 +3486,9 @@ def record_cleanup_quarantine(
     reason="confirmed absent from Plex",
     path=None,
     now=None,
+    history_source="automated",
 ):
-    """Atomically record an automated cleanup history event and restorable file."""
+    """Atomically record a cleanup history event and restorable file."""
     record = record or {}
     current_dt = _as_utc(now)
     current = current_dt.isoformat()
@@ -3502,10 +3503,10 @@ def record_cleanup_quarantine(
                     library_name, rating_key, cache_key, media_type, title, year,
                     tmdb_id, imdb_id, tvdb_id, edition, output_type,
                     season_number, destination, checksum, reason, details
-                ) VALUES (?, 'automated', 'quarantine', 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, 'quarantine', 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    current, record.get("server_id"), record.get("library_uuid"),
+                    current, history_source, record.get("server_id"), record.get("library_uuid"),
                     record.get("library_name"), record.get("rating_key"),
                     record.get("cache_key"), record.get("media_type"),
                     record.get("title"), record.get("year"), record.get("tmdb_id"),

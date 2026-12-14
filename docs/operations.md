@@ -118,12 +118,15 @@ or `config.yml` values.
 | SQLite reports | `--run-history` | None | Write retained run duration, throughput, provider activity, library results, and capacity guidance without contacting Plex/providers. |
 | SQLite reports | `--schedule-advice` | None | Compare retained median/95th-percentile duration with the shortest configured schedule interval. |
 | Cleanup recovery | `--cleanup-quarantine-report` | None | Report active, restored, purged, missing, and protected cleanup quarantine records. |
-| Cleanup recovery | `--cleanup-restore` | History ID | Restore one active checksum-proven quarantined artwork file without overwriting an existing destination. |
+| Cleanup recovery | `--cleanup-restore` | History ID | Restore one active checksum-proven quarantined artwork or Kometa metadata file without overwriting an existing destination. |
 | Cleanup recovery | `--cleanup-purge` | None | Purge only expired, checksum-matching quarantine files; protected mismatches are retained. |
-| Output lifecycle | `--output-action` | `preview`, `remove`, `forget`, or `rebuild` | Inspect or manage only the checksum-proven output of exactly one recorded item. Requires a unique target. |
+| Output lifecycle | `--output-action` | `preview`, `remove`, `forget`, or `rebuild` | Inspect or manage one recorded item, or preview and remove a scoped batch with `--bulk`. |
+| Output lifecycle | `--bulk` | None | Preview or remove one explicit output type for selected libraries. Eligible files move to quarantine. |
+| Output lifecycle | `--all-libraries` | None | Explicitly include all recorded libraries. Required for whole Kometa metadata files, which can contain entries from several libraries. |
+| Output lifecycle | `--output-plan` | Preview token | Apply exactly the scope and file checksums from a bulk preview. Repeat the preview when the token no longer matches. |
 | Output lifecycle | `--output-type` | `all`, `metadata`, `poster`, `background`, or `season` | Limit `--output-action`; defaults to `all`. |
 | Output lifecycle | `--season-number` | Integer | Limit season output management or a season exception to one Plex season, including `0` for Specials. |
-| Output lifecycle | `--acknowledge-metadata-loss` | None | Acknowledge that removing/rebuilding one Kometa YAML entry can also remove manual fields within that entry. |
+| Output lifecycle | `--acknowledge-metadata-loss` | None | Acknowledge that removing a Kometa YAML entry or an entire generated YAML file can also remove manual fields. |
 | Exceptions | `--exception-action` | `list`, `add`, or `remove` | Maintain a durable per-item processing exception selected by library/rating key. |
 | Exceptions | `--exception-output` | `all`, `metadata`, `plex_metadata`, `poster`, `background`, `season`, or `cleanup` | Select the output lane affected by `--exception-action add/remove`. |
 | Identity | `--identity-override-action` | `list`, `set`, or `remove` | Maintain an explicit durable Plex-item to TMDb binding. `set` uses exactly one `--tmdb-id`. |
@@ -704,6 +707,7 @@ Shared reports and logs are:
 /config/reports/schedule-advice-YYYYMMDD-HHMMSSffffff.txt
 /config/reports/identity-review-YYYYMMDD-HHMMSSffffff.txt
 /config/reports/output-management-YYYYMMDD-HHMMSSffffff.txt
+/config/reports/bulk-output-management-YYYYMMDD-HHMMSSffffff.txt
 /config/reports/library-rebinding-YYYYMMDD-HHMMSSffffff.txt
 /config/reports/configuration-impact-YYYYMMDD-HHMMSSffffff.txt
 /config/reports/plex-artwork-verification-YYYYMMDD-HHMMSSffffff.txt

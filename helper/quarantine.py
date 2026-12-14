@@ -1,4 +1,4 @@
-"""Recoverable, checksum-guarded quarantine for automated artwork cleanup."""
+"""Recoverable, checksum-guarded quarantine for managed outputs."""
 
 from __future__ import annotations
 
@@ -46,6 +46,22 @@ def _inside(path, roots):
     return any(resolved.is_relative_to(root) for root in roots)
 
 
+def kometa_metadata_paths(config):
+    if not mode_check(config, "kometa"):
+        return {}
+    root = Path(config.get("settings", {}).get("path", ".")).resolve()
+    metadata = root / "metadata"
+    if metadata.is_symlink():
+        return {}
+    return {kind: metadata / f"{kind}_metadata.yml" for kind in ("movie", "tv")}
+
+
+def _allowed_destination(config, path, output_type):
+    if output_type == "metadata_file":
+        return path.absolute() in kometa_metadata_paths(config).values()
+    return _inside(path, _managed_roots(config))
+
+
 def _copy_verified(source, destination, checksum):
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
@@ -53,12 +69,11 @@ def _copy_verified(source, destination, checksum):
         shutil.copy2(source, temporary)
         if sha256_file(temporary) != checksum:
             raise QuarantineError("quarantine copy checksum did not match the source")
-        os.replace(temporary, destination)
+        with temporary.open("rb") as copied:
+            os.fsync(copied.fileno())
+        os.link(temporary, destination)
     finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+        temporary.unlink(missing_ok=True)
 
 
 def quarantine_managed_asset(
@@ -70,23 +85,28 @@ def quarantine_managed_asset(
     checksum,
     season_number=None,
     base_dir=None,
+    history_source="automated",
 ):
     source = Path(source)
-    roots = _managed_roots(config)
-    if not roots or not _inside(source, roots):
-        raise QuarantineError("artwork destination is outside configured managed roots")
+    if not _allowed_destination(config, source, output_type):
+        raise QuarantineError("output destination is outside configured managed roots")
     if source.is_symlink() or not source.is_file():
-        raise QuarantineError("only a regular managed artwork file can be quarantined")
+        raise QuarantineError("only a regular managed output file can be quarantined")
+    original = source.stat()
     if sha256_file(source) != str(checksum):
-        raise QuarantineError("artwork changed after its cleanup checksum was verified")
+        raise QuarantineError("output changed after its cleanup checksum was verified")
     root = quarantine_root(base_dir)
     root.mkdir(parents=True, exist_ok=True)
     suffix = source.suffix if source.suffix else ".bin"
     destination = root / f"{uuid.uuid4().hex}{suffix}"
-    size_bytes = source.stat().st_size
     _copy_verified(source, destination, str(checksum))
+    removed = False
     try:
+        current = source.lstat()
+        if (current.st_dev, current.st_ino, current.st_ctime_ns) != (original.st_dev, original.st_ino, original.st_ctime_ns):
+            raise QuarantineError("output changed while it was being quarantined")
         source.unlink()
+        removed = True
         history_id = record_cleanup_quarantine(
             record,
             output_type=output_type,
@@ -94,15 +114,17 @@ def quarantine_managed_asset(
             source_path=source,
             quarantine_path=destination,
             checksum=checksum,
-            size_bytes=size_bytes,
+            size_bytes=original.st_size,
+            history_source=history_source,
+            **({"reason": "operator-approved bulk output removal"} if history_source == "manual" else {}),
             retention_days=config.get("cleanup", {}).get(
                 "quarantine_days", DEFAULT_CONFIG["cleanup"]["quarantine_days"]
             ),
         )
     except Exception:
-        if not source.exists() and destination.exists():
+        if removed:
             _copy_verified(destination, source, str(checksum))
-            destination.unlink()
+        destination.unlink()
         raise
     return history_id
 
@@ -119,9 +141,9 @@ def restore_quarantined_asset(config, history_id, *, base_dir=None):
     root = quarantine_root(base_dir).resolve(strict=False)
     if not stored.resolve(strict=False).is_relative_to(root):
         raise QuarantineError("recorded quarantine path is outside the quarantine root")
-    if not _inside(source, _managed_roots(config)):
+    if not _allowed_destination(config, source, record.get("output_type")):
         raise QuarantineError("original destination is outside current managed roots")
-    if source.exists():
+    if source.exists() or source.is_symlink():
         raise QuarantineError("original destination already exists; it was not overwritten")
     if stored.is_symlink() or not stored.is_file():
         raise QuarantineError("quarantined artwork is missing or is not a regular file")
@@ -134,7 +156,7 @@ def restore_quarantined_asset(config, history_id, *, base_dir=None):
         complete_cleanup_quarantine(
             history_id,
             "restore",
-            reason="operator restored checksum-proven quarantined artwork",
+            reason="operator restored checksum-proven quarantined output",
         )
     except Exception:
         if source.exists() and not stored.exists():
