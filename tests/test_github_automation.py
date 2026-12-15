@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -129,7 +130,7 @@ def test_provider_canary_validates_formula1_provider_surface(monkeypatch):
                 {},
                 0.01,
             )
-        return 200, {"query": {"pages": [{"pageid": 1}]}}, {}, 0.01
+        return 200, {"query": {"pages": [{"imageinfo": [{"url": "https://upload.wikimedia.org/example.jpg", "mime": "image/jpeg"}]}]}}, {}, 0.01
 
     def fake_request(provider, _path, **_kwargs):
         if provider == "Formula1.com calendar":
@@ -149,6 +150,42 @@ def test_provider_canary_validates_formula1_provider_surface(monkeypatch):
         "f1-circuits-svg",
         "Wikimedia Commons",
     ]
+
+
+def test_tmdb_canary_distinguishes_valid_missing_id_from_invalid_input(monkeypatch):
+    canary = _load_script("provider_canary.py")
+
+    def response(_provider, path, **kwargs):
+        if path.endswith("/configuration"):
+            return 200, {"images": {"secure_base_url": "https://image.tmdb.org/t/p/"}}, {}, 0
+        if kwargs.get("expected") == (404,):
+            assert path.endswith("/movie/2147483647")
+            return 404, {"status_code": 34}, {}, 0
+        kind, identifier = path.rsplit("/", 2)[-2:]
+        return 200, {"id": int(identifier), "title" if kind == "movie" else "name": "Title",
+                     "images": {"posters": [{"file_path": "/sample.jpg"}]}}, {}, 0
+
+    monkeypatch.setattr(canary, "_request_json", response)
+    monkeypatch.setattr(canary, "_request_image", lambda _url: (10, "image/jpeg", 0))
+    assert any(row["check"] == "controlled-not-found" for row in canary.run_tmdb("fake-key"))
+
+
+def test_commons_canary_distinguishes_empty_season_from_provider_failure(monkeypatch):
+    canary = _load_script("provider_canary.py")
+
+    def response(_provider, _url, *, query):
+        if "generator" in query:
+            return 200, {"batchcomplete": True}, {}, 0
+        assert query["titles"] == canary.COMMONS_REFERENCE
+        return 200, {"query": {"pages": [{"imageinfo": [
+            {"url": "https://upload.wikimedia.org/example.jpg", "mime": "image/jpeg"},
+        ]}]}}, {}, 0
+
+    monkeypatch.setattr(canary, "_request_json", response)
+    assert canary.check_commons(2026)["current_season_empty"] is True
+    monkeypatch.setattr(canary, "_request_json", lambda *_a, **_k: (200, {"error": {"code": "bad"}}, {}, 0))
+    with pytest.raises(canary.CanaryError, match="contract changed"):
+        canary.check_commons(2026)
 
 
 def test_live_canary_bootstraps_without_any_site_packages():

@@ -229,7 +229,8 @@ workflow reaches the default `main` branch and still checks out `develop`.
 The same bounded job also validates the current Jolpica Formula 1 schedule,
 Formula1.com calendar-link markup, a manifest-discovered circuit SVG with an
 attributed mirror fallback, and a current-season
-Wikimedia Commons search. These keyless checks detect extension provider drift
+Wikimedia Commons search. If the search is empty, a known reference image checks
+that Commons can still return usable image metadata. These keyless checks detect extension provider drift
 without requiring another repository secret.
 
 `State and recovery drill` runs weekly against `develop` with synthetic data.
