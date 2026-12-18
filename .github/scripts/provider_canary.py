@@ -26,6 +26,8 @@ FANART_API = "https://webservice.fanart.tv/v3"
 JOLPICA_API = "https://api.jolpi.ca/ergast/f1"
 FORMULA1_CALENDAR = "https://www.formula1.com/en/racing"
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+COMMONS_REFERENCE = "File:2024 Spanish Grand Prix (53810013682).jpg"
+TMDB_MISSING_MOVIE_ID = 2_147_483_647
 CIRCUIT_MANIFESTS = tuple(
     f"https://api.github.com/repos/{repository}/contents/circuits/detailed/black-outline"
     for repository in ("julesr0y/f1-circuits-svg", "f1db/f1-circuits-svg")
@@ -234,7 +236,7 @@ def run_tmdb(api_key):
 
     status, not_found, _headers, elapsed = _request_json(
         "TMDb controlled 404",
-        f"{TMDB_API}/movie/0",
+        f"{TMDB_API}/movie/{TMDB_MISSING_MOVIE_ID}",
         query=query_auth,
         headers=headers,
         expected=(404,),
@@ -385,34 +387,72 @@ def run_formula1():
 
     checks.append(check_circuit_source())
 
-    status, commons, _headers, elapsed = _request_json(
-        "Wikimedia Commons Formula 1",
-        COMMONS_API,
-        query={
-            "action": "query",
-            "format": "json",
-            "formatversion": "2",
-            "generator": "search",
-            "gsrnamespace": "6",
-            "gsrlimit": "3",
-            "gsrsearch": f'intitle:{year} "Formula 1"',
-            "prop": "imageinfo",
-            "iiprop": "url|size|mime|extmetadata",
-        },
-    )
-    pages = commons.get("query", {}).get("pages", [])
-    if not isinstance(pages, list) or not pages:
-        raise CanaryError("Wikimedia Commons returned no current-season image candidates")
-    checks.append(
-        {
-            "provider": "Wikimedia Commons",
-            "check": "current-season-search",
-            "status": status,
-            "duration_ms": round(elapsed * 1000, 1),
-            "candidates": len(pages),
-        }
-    )
+    checks.append(check_commons(year))
     return checks
+
+
+def _commons_image_check(name, parameters):
+    query = {
+        "action": "query", "format": "json", "formatversion": "2",
+        "prop": "imageinfo", "iiprop": "url|size|mime|extmetadata",
+        **parameters,
+    }
+    status, payload, _headers, elapsed = _request_json(
+        "Wikimedia Commons Formula 1", COMMONS_API, query=query,
+    )
+    if "error" in payload:
+        error = payload["error"]
+        code = error.get("code") if isinstance(error, dict) else None
+        reason = code if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", code) else "unknown"
+        raise CanaryError(f"Wikimedia Commons {name} returned API error ({reason})")
+    response = payload.get("query", {})
+    pages = response.get("pages", []) if isinstance(response, dict) else None
+    if not isinstance(pages, list):
+        raise CanaryError(f"Wikimedia Commons {name} response contract changed")
+    for page in pages:
+        images = page.get("imageinfo") if isinstance(page, dict) else None
+        if isinstance(images, list) and any(
+            isinstance(image, dict)
+            and str(image.get("url", "")).startswith("https://upload.wikimedia.org/")
+            and str(image.get("mime", "")).startswith("image/")
+            for image in images
+        ):
+            return {
+                "provider": "Wikimedia Commons", "check": name, "status": status,
+                "duration_ms": round(elapsed * 1000, 1), "candidates": len(pages),
+            }
+    if pages:
+        raise CanaryError(f"Wikimedia Commons {name} returned no usable image metadata")
+    return None
+
+
+def check_commons(year):
+    try:
+        search = _commons_image_check("current-season search", {
+            "generator": "search", "gsrnamespace": "6", "gsrlimit": "3",
+            "gsrsearch": f'intitle:{year} "Formula 1"',
+        })
+    except CanaryError as error:
+        search_warning = str(error)
+        current_season_empty = False
+    else:
+        if search is not None:
+            search["check"] = "current-season-search"
+            search["current_season_empty"] = False
+            return search
+        search_warning = "Wikimedia Commons current-season search returned no results"
+        current_season_empty = True
+
+    try:
+        reference = _commons_image_check("reference image", {"titles": COMMONS_REFERENCE})
+        if reference is None:
+            raise CanaryError("Wikimedia Commons returned no reference image")
+    except CanaryError as error:
+        raise CanaryError(f"{search_warning}; {error}") from error
+    reference["check"] = "reference-image"
+    reference["current_season_empty"] = current_season_empty
+    reference["search_warning"] = search_warning
+    return reference
 
 
 def _write_summary(path, report):
@@ -424,6 +464,9 @@ def _write_summary(path, report):
             f"- **{provider['provider']}**: {provider['status']}"
             + (f" — {provider.get('message')}" if provider.get("message") else "")
         )
+        for check in provider.get("checks", []):
+            if warning := check.get("search_warning"):
+                lines.append(f"  - {warning}. Reference-image check passed.")
     lines.extend(("", f"Overall result: **{report['status']}**"))
     with Path(path).open("a", encoding="utf-8") as stream:
         stream.write("\n".join(lines) + "\n")

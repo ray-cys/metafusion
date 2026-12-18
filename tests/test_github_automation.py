@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -129,7 +130,7 @@ def test_provider_canary_validates_formula1_provider_surface(monkeypatch):
                 {},
                 0.01,
             )
-        return 200, {"query": {"pages": [{"pageid": 1}]}}, {}, 0.01
+        return 200, {"query": {"pages": [{"imageinfo": [{"url": "https://upload.wikimedia.org/example.jpg", "mime": "image/jpeg"}]}]}}, {}, 0.01
 
     def fake_request(provider, _path, **_kwargs):
         if provider == "Formula1.com calendar":
@@ -149,6 +150,72 @@ def test_provider_canary_validates_formula1_provider_surface(monkeypatch):
         "f1-circuits-svg",
         "Wikimedia Commons",
     ]
+
+
+def test_tmdb_canary_distinguishes_valid_missing_id_from_invalid_input(monkeypatch):
+    canary = _load_script("provider_canary.py")
+
+    def response(_provider, path, **kwargs):
+        if path.endswith("/configuration"):
+            return 200, {"images": {"secure_base_url": "https://image.tmdb.org/t/p/"}}, {}, 0
+        if kwargs.get("expected") == (404,):
+            assert path.endswith("/movie/2147483647")
+            return 404, {"status_code": 34}, {}, 0
+        kind, identifier = path.rsplit("/", 2)[-2:]
+        return 200, {"id": int(identifier), "title" if kind == "movie" else "name": "Title",
+                     "images": {"posters": [{"file_path": "/sample.jpg"}]}}, {}, 0
+
+    monkeypatch.setattr(canary, "_request_json", response)
+    monkeypatch.setattr(canary, "_request_image", lambda _url: (10, "image/jpeg", 0))
+    assert any(row["check"] == "controlled-not-found" for row in canary.run_tmdb("fake-key"))
+
+
+@pytest.mark.parametrize("search_error", [False, True])
+def test_commons_canary_falls_back_and_reports_search_result(monkeypatch, tmp_path, search_error):
+    canary = _load_script("provider_canary.py")
+
+    def response(_provider, _url, *, query):
+        if "generator" in query:
+            if search_error:
+                return 200, {"error": {
+                    "code": "cirrussearch-backend-error", "info": "untrusted upstream detail",
+                }}, {}, 0
+            return 200, {"batchcomplete": True}, {}, 0
+        assert query["titles"] == canary.COMMONS_REFERENCE
+        return 200, {"query": {"pages": [{"imageinfo": [
+            {"url": "https://upload.wikimedia.org/example.jpg", "mime": "image/jpeg"},
+        ]}]}}, {}, 0
+
+    monkeypatch.setattr(canary, "_request_json", response)
+    check = canary.check_commons(2026)
+    assert check["check"] == "reference-image"
+    assert check["current_season_empty"] is not search_error
+    expected = "cirrussearch-backend-error" if search_error else "returned no results"
+    assert expected in check["search_warning"]
+    summary = tmp_path / "summary.md"
+    canary._write_summary(summary, {
+        "status": "passed",
+        "providers": [{"provider": "Formula 1 extension", "status": "passed", "checks": [check]}],
+    })
+    contents = summary.read_text()
+    assert expected in contents
+    assert "Reference-image check passed" in contents
+    assert "untrusted upstream detail" not in contents
+
+
+def test_commons_canary_fails_when_search_and_reference_are_unusable(monkeypatch):
+    canary = _load_script("provider_canary.py")
+
+    def response(_provider, _url, *, query):
+        if "generator" in query:
+            return 200, {"error": {"code": "cirrussearch-backend-error"}}, {}, 0
+        return 200, {"query": {"pages": [{"imageinfo": [
+            {"url": "https://example.org/example.jpg", "mime": "image/jpeg"},
+        ]}]}}, {}, 0
+
+    monkeypatch.setattr(canary, "_request_json", response)
+    with pytest.raises(canary.CanaryError, match=r"cirrussearch-backend-error.*reference image.*no usable"):
+        canary.check_commons(2026)
 
 
 def test_live_canary_bootstraps_without_any_site_packages():
