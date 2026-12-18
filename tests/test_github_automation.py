@@ -170,11 +170,16 @@ def test_tmdb_canary_distinguishes_valid_missing_id_from_invalid_input(monkeypat
     assert any(row["check"] == "controlled-not-found" for row in canary.run_tmdb("fake-key"))
 
 
-def test_commons_canary_distinguishes_empty_season_from_provider_failure(monkeypatch):
+@pytest.mark.parametrize("search_error", [False, True])
+def test_commons_canary_falls_back_and_reports_search_result(monkeypatch, tmp_path, search_error):
     canary = _load_script("provider_canary.py")
 
     def response(_provider, _url, *, query):
         if "generator" in query:
+            if search_error:
+                return 200, {"error": {
+                    "code": "cirrussearch-backend-error", "info": "untrusted upstream detail",
+                }}, {}, 0
             return 200, {"batchcomplete": True}, {}, 0
         assert query["titles"] == canary.COMMONS_REFERENCE
         return 200, {"query": {"pages": [{"imageinfo": [
@@ -182,9 +187,34 @@ def test_commons_canary_distinguishes_empty_season_from_provider_failure(monkeyp
         ]}]}}, {}, 0
 
     monkeypatch.setattr(canary, "_request_json", response)
-    assert canary.check_commons(2026)["current_season_empty"] is True
-    monkeypatch.setattr(canary, "_request_json", lambda *_a, **_k: (200, {"error": {"code": "bad"}}, {}, 0))
-    with pytest.raises(canary.CanaryError, match="contract changed"):
+    check = canary.check_commons(2026)
+    assert check["check"] == "reference-image"
+    assert check["current_season_empty"] is not search_error
+    expected = "cirrussearch-backend-error" if search_error else "returned no results"
+    assert expected in check["search_warning"]
+    summary = tmp_path / "summary.md"
+    canary._write_summary(summary, {
+        "status": "passed",
+        "providers": [{"provider": "Formula 1 extension", "status": "passed", "checks": [check]}],
+    })
+    contents = summary.read_text()
+    assert expected in contents
+    assert "Reference-image check passed" in contents
+    assert "untrusted upstream detail" not in contents
+
+
+def test_commons_canary_fails_when_search_and_reference_are_unusable(monkeypatch):
+    canary = _load_script("provider_canary.py")
+
+    def response(_provider, _url, *, query):
+        if "generator" in query:
+            return 200, {"error": {"code": "cirrussearch-backend-error"}}, {}, 0
+        return 200, {"query": {"pages": [{"imageinfo": [
+            {"url": "https://example.org/example.jpg", "mime": "image/jpeg"},
+        ]}]}}, {}, 0
+
+    monkeypatch.setattr(canary, "_request_json", response)
+    with pytest.raises(canary.CanaryError, match=r"cirrussearch-backend-error.*reference image.*no usable"):
         canary.check_commons(2026)
 
 
