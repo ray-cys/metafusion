@@ -67,6 +67,13 @@ candidate, follows the normal protected merge and verifies image publication
 for the merged commit. It tracks the run returned by each dispatch and
 verifies its branch and commit.
 
+The runtime audit records a temporary review for Pillow 13.0.0 and
+[CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9).
+MetaFusion does not call the affected Pillow ImageMath operations. The finding
+remains in the raw audit and workflow summary. The review ends when the scanner
+lists a fixed version, the installed version changes, or 1 February 2027 UTC
+arrives. New findings and incomplete scans remain actionable.
+
 Keep feature work on local branches. Push a temporary branch when a protected
 branch requires a PR. GitHub deletes merged temporary branches automatically.
 `main` and `develop` are the long-lived branches. Security-fix PRs can show a

@@ -53,13 +53,15 @@ jobs:
         run: |
           set -euo pipefail
           audit="${RUNNER_TEMP}/runtime-audit.json"
-          pip-audit -r requirements.txt --require-hashes --disable-pip --no-deps \
-            --format json --output "${audit}" || test -s "${audit}"
+          repairs="${RUNNER_TEMP}/runtime-repair-audit.json"
+          python -m tools.audit_runtime_dependencies --output "${audit}" \
+            --repair-output "${repairs}" --github-summary "${GITHUB_STEP_SUMMARY}"
           manifest="$(docker buildx imagetools inspect python:3.13-slim-bookworm --format '{{json .Manifest}}')"
           digest="$(jq -r '.digest' <<<"${manifest}")"
-          python tools/refresh_runtime_dependencies.py --routine-patches --audit "${audit}" \
+          python tools/refresh_runtime_dependencies.py --routine-patches --audit "${repairs}" \
             --base-image-digest "${digest}" --github-summary "${GITHUB_STEP_SUMMARY}"
-          pip-audit -r requirements.txt --require-hashes --disable-pip --no-deps
+          python -m tools.audit_runtime_dependencies \
+            --output "${RUNNER_TEMP}/runtime-post-repair-audit.json"
           if git diff --quiet -- requirements.in requirements.txt requirements-dev.txt Dockerfile; then
             echo 'changed=false' >>"${GITHUB_OUTPUT}"
             echo 'No eligible runtime patches, security fixes or base-image updates.' >>"${GITHUB_STEP_SUMMARY}"
@@ -194,6 +196,7 @@ jobs:
           name: maintenance-develop-audit
           path: |
             ${{ runner.temp }}/runtime-audit.json
+            ${{ runner.temp }}/runtime-post-repair-audit.json
             ${{ runner.temp }}/maintenance-qualification.json
           if-no-files-found: warn
           retention-days: 14
