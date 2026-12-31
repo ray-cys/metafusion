@@ -152,7 +152,9 @@ jobs:
           python tools/check_provider_coverage.py provider-coverage.json
 
       - name: Audit Python dependencies
-        run: pip-audit -r requirements.txt --require-hashes --disable-pip --no-deps
+        run: |
+          python -m tools.audit_runtime_dependencies --output runtime-audit.json \
+            --github-summary "${GITHUB_STEP_SUMMARY}"
 
       - name: Enforce complete maintenance-qualification coverage
         run: |

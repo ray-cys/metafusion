@@ -420,7 +420,8 @@ def test_nightly_reliability_qualifies_main_and_develop_without_publishing():
     assert "--cov-fail-under=100" in workflow
     assert "provider_compatibility.py verify" in workflow
     assert "performance_regression.py" in workflow
-    assert "pip-audit" in workflow
+    assert "python -m tools.audit_runtime_dependencies" in workflow
+    assert "runtime-audit.json" in workflow
     assert "docker build" in workflow
     assert "--severity CRITICAL" in workflow
     assert "contents: read" in workflow

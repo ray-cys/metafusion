@@ -113,7 +113,9 @@ jobs:
 
       - name: Audit locked runtime dependencies
         if: matrix.python-version == '3.13'
-        run: pip-audit -r requirements.txt --require-hashes --disable-pip --no-deps
+        run: |
+          python -m tools.audit_runtime_dependencies --output runtime-audit.json \
+            --github-summary "${GITHUB_STEP_SUMMARY}"
 
       - name: Measure the representative workload
         if: matrix.python-version == '3.13'
@@ -130,6 +132,7 @@ jobs:
           path: |
             coverage.json
             performance-report.json
+            runtime-audit.json
           if-no-files-found: warn
           retention-days: 14
 
